@@ -31,6 +31,8 @@ The calling agent owns planning, visual judgment and iteration. The skill should
 3. Import available files by path. Check scale, texture channels, skeleton compatibility and frame rate as applicable. Fill only the gaps.
 4. If no assets are available, construct the geometry, author procedural materials or paint textures, build the rig and animate with keyframes as needed.
 
+For animation briefs with only text or still images, include a short reference video in the same optional request. Explain that a clip can show timing, pauses and weight shifts that a still image cannot. The user can share an existing clip or make one with a video generation tool of their choice. If they have no clip, proceed with hand-keyed motion from the brief.
+
 Baku Kit will not call external AI providers, manage their credentials, run an internal agent loop or require MCP.
 
 **Acceptance:** From clean local and Orb environments, create a mesh, reconnect from another shell, edit it, render on CPU, save, close and reopen it. Verify dimensions and part identity. Run without a desktop or an MCP server and document any runtime limitations.
@@ -106,6 +108,8 @@ Plan profiles for games, mobile, web, film, 3D printing and product visualizatio
 **Acceptance:** Produce web and print copies of one asset without altering the source. Reopen each output and report measured budgets, missing dependencies, format losses and failed checks. Compare two materials under identical lighting.
 
 ## Phase 4: Rigging, animation and physics
+
+When a reference video is available, use it as a visual guide for hand-keyed animation. Identify key poses and their timestamps, block out the motion, then compare the preview with the reference at matching times. For a jump, check the crouch, takeoff, apex and landing. This workflow requires no automatic motion extraction.
 
 | Area | Planned capabilities | Acceptance example |
 | --- | --- | --- |
