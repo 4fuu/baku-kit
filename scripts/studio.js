@@ -14,7 +14,7 @@
 //   target?: non-empty string bk_id of one visible MESH part. Required when
 //            the reopened scene has more than one visible MESH; omitted only
 //            when exactly one visible MESH part exists.
-//   resolution?: integer 16..8192, default 512 (square output)
+//   resolution?: integer 16..8192, default 1024 (square output)
 //   samples?: integer 1..65535, default 16 (Cycles CPU, no denoise, no adaptive)
 //   seed?: integer 0..2147483647, default 20261219 (Cycles fixed seed)
 //
@@ -106,7 +106,7 @@ if (req.target !== undefined && req.target !== null) {
   targetParam = req.target;
 }
 
-let resolution = 512;
+let resolution = 1024;
 if (req.resolution !== undefined && req.resolution !== null) {
   if (typeof req.resolution !== "number" || !Number.isInteger(req.resolution) ||
       req.resolution < 16 || req.resolution > 8192) {
@@ -377,6 +377,202 @@ if (!Number.isFinite(targetRadius) || !(targetRadius > 1e-9)) {
 
 const visibleMeshes = meshes.filter((ob) => !ob.hide_render);
 const visibleMeshNames = visibleMeshes.map((ob) => ob.name).sort();
+
+// Opaque-only studio policy: only materials actually used by target/scene
+// polygons are inspected. Transparent, cutout/clipped or transmissive
+// surfaces cannot prove target contribution and are rejected before renders.
+function usedMaterialIndices(ob) {
+  const seen = new Set();
+  const used = [];
+  if (ob.data && ob.data.polygons) {
+    for (const poly of ob.data.polygons) {
+      const index = Number(poly.material_index);
+      if (!Number.isInteger(index) || index < 0) {
+        fail("MESH " + JSON.stringify(ob.name) + " has an invalid polygon material_index");
+      }
+      if (!seen.has(index)) {
+        seen.add(index);
+        used.push(index);
+      }
+    }
+  }
+  used.sort((a, b) => a - b);
+  return used;
+}
+
+function materialForSlotIndex(ob, index) {
+  if (ob.material_slots && index >= 0 && index < ob.material_slots.length) {
+    const slot = ob.material_slots[index];
+    return slot.material || null;
+  }
+  return null;
+}
+
+function safeMaterialProp(mat, key) {
+  try {
+    return mat[key];
+  } catch (err) {
+    return undefined;
+  }
+}
+
+function inspectMaterialOpacity(mat) {
+  if (mat === null || mat === undefined) {
+    return {
+      name: null,
+      opaque: true,
+      default_surface: true,
+      reasons: [],
+      nodes: [],
+      output_source: null,
+      alpha: null,
+      transmission_weight: null,
+    };
+  }
+  const name = String(mat.name);
+  const reasons = [];
+  const blendProp = safeMaterialProp(mat, "blend_method");
+  const surfaceProp = safeMaterialProp(mat, "surface_render_method");
+  const detail = {
+    name: name,
+    opaque: false,
+    default_surface: false,
+    reasons: reasons,
+    use_nodes: !!safeMaterialProp(mat, "use_nodes"),
+    blend_method: blendProp === undefined || blendProp === null ? null : String(blendProp),
+    surface_render_method: surfaceProp === undefined || surfaceProp === null ? null : String(surfaceProp),
+    use_raytrace_refraction: !!safeMaterialProp(mat, "use_raytrace_refraction"),
+    use_screen_refraction: !!safeMaterialProp(mat, "use_screen_refraction"),
+    alpha: null,
+    transmission_weight: null,
+    output_source: null,
+    nodes: [],
+  };
+  if (detail.blend_method === "BLEND" || detail.blend_method === "CLIP") {
+    reasons.push("blend_method=" + detail.blend_method);
+  }
+  if (detail.surface_render_method === "BLENDED") {
+    reasons.push("surface_render_method=BLENDED");
+  }
+  if (detail.use_raytrace_refraction || detail.use_screen_refraction) {
+    reasons.push("refraction enabled");
+  }
+  if (!detail.use_nodes) {
+    reasons.push("nodes disabled; opacity not provable");
+    return detail;
+  }
+  const nt = mat.node_tree;
+  if (!nt) {
+    reasons.push("missing node_tree");
+    return detail;
+  }
+  const nodes = Array.from(nt.nodes);
+  const links = Array.from(nt.links);
+  const forbidden = [];
+  for (const node of nodes) {
+    const type = String(node.type);
+    detail.nodes.push({ name: String(node.name), type: type });
+    if (["BSDF_TRANSPARENT", "BSDF_GLASS", "BSDF_REFRACTION", "HOLDOUT"].includes(type)) {
+      forbidden.push(String(node.name) + ":" + type);
+    }
+  }
+  if (forbidden.length > 0) {
+    reasons.push("transparent/refractive nodes: " + forbidden.join(", "));
+  }
+  const inputLinked = (node, socketName) => {
+    const nodeName = String(node.name);
+    for (const link of links) {
+      if (String(link.to_node.name) === nodeName && String(link.to_socket.name) === socketName) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const outputs = nodes.filter((node) => String(node.type) === "OUTPUT_MATERIAL");
+  if (outputs.length === 0) reasons.push("no Material Output node");
+  for (const outputNode of outputs) {
+    const outputName = String(outputNode.name);
+    const surfaceLinks = links.filter((link) =>
+      String(link.to_node.name) === outputName && String(link.to_socket.name) === "Surface");
+    if (surfaceLinks.length !== 1) {
+      reasons.push("Material Output has " + surfaceLinks.length + " surface links");
+      continue;
+    }
+    const source = surfaceLinks[0].from_node;
+    detail.output_source = { name: String(source.name), type: String(source.type) };
+    if (String(source.type) !== "BSDF_PRINCIPLED") {
+      reasons.push("surface is driven by " + String(source.type) + ", not Principled BSDF");
+    }
+  }
+  const principled = nodes.filter((node) => String(node.type) === "BSDF_PRINCIPLED");
+  if (principled.length === 0) {
+    reasons.push("no Principled BSDF node");
+  } else {
+    for (const node of principled) {
+      const nodeName = String(node.name);
+      const alphaSocket = node.inputs.get("Alpha");
+      if (!alphaSocket) {
+        reasons.push("Principled BSDF " + nodeName + " missing Alpha input");
+      } else {
+        const linked = inputLinked(node, "Alpha");
+        const value = Number(alphaSocket.default_value);
+        detail.alpha = { value: value, linked: linked };
+        if (linked) reasons.push("Principled Alpha input is linked");
+        else if (!Number.isFinite(value) || Math.abs(value - 1.0) > 1e-6) {
+          reasons.push("Principled Alpha=" + value);
+        }
+      }
+      const transSocket = node.inputs.get("Transmission Weight");
+      if (!transSocket) {
+        reasons.push("Principled BSDF " + nodeName + " missing Transmission Weight input");
+      } else {
+        const linked = inputLinked(node, "Transmission Weight");
+        const value = Number(transSocket.default_value);
+        detail.transmission_weight = { value: value, linked: linked };
+        if (linked) reasons.push("Principled Transmission Weight input is linked");
+        else if (!Number.isFinite(value) || Math.abs(value) > 1e-6) {
+          reasons.push("Principled Transmission Weight=" + value);
+        }
+      }
+    }
+  }
+  detail.opaque = reasons.length === 0;
+  return detail;
+}
+
+const opacityFindings = [];
+let visibleMaterialsChecked = 0;
+for (const ob of visibleMeshes) {
+  for (const index of usedMaterialIndices(ob)) {
+    const mat = materialForSlotIndex(ob, index);
+    const detail = inspectMaterialOpacity(mat);
+    opacityFindings.push({
+      object: ob.name,
+      object_id: objectId(ob),
+      material_index: index,
+      ...detail,
+    });
+    if (!detail.opaque) {
+      const scope = ob === targetOb ? "target MESH" : "visible MESH";
+      fail(scope + " " + JSON.stringify(ob.name) + " uses non-opaque material " +
+        JSON.stringify(detail.name) + " at slot " + index + " (" + detail.reasons.join("; ") +
+        "); opaque-only studio capture rejects transparent, cutout/clipped or transmissive materials");
+    }
+    visibleMaterialsChecked++;
+  }
+}
+
+function usedMaterialReport(ob) {
+  const out = [];
+  for (const index of usedMaterialIndices(ob)) {
+    const detail = inspectMaterialOpacity(materialForSlotIndex(ob, index));
+    out.push({ material_index: index, ...detail });
+  }
+  return out;
+}
+
+const targetUsedMaterials = usedMaterialReport(targetOb);
+
 const allMeshSummary = meshes.map((ob) => ({
   id: objectId(ob),
   name: ob.name,
@@ -1051,6 +1247,9 @@ return {
     name: targetOb.name,
     type: String(targetOb.type),
     selection: targetSelection,
+    opaque: true,
+    opacity_policy: "opaque_only",
+    used_materials: targetUsedMaterials,
     bounds_m: { min: targetMin, max: targetMax },
     dimensions_m: targetSpan,
     center_m: targetCenter,
@@ -1059,6 +1258,14 @@ return {
     triangles: targetGeometry.triangles,
     material_slots: baselineTargetSlots,
     material_slots_restored: restoredCheckSlots,
+  },
+  opacity: {
+    policy: "opaque_only",
+    target_materials: targetUsedMaterials,
+    visible_materials_checked: visibleMaterialsChecked,
+    visible_materials: opacityFindings,
+    target_opaque: true,
+    scene_visible_opaque: true,
   },
   scene: {
     name: sc.name,

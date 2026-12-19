@@ -38,7 +38,7 @@ cleanup() {
   for session in build; do
     "$BA" --runtime-dir "$RT_SRC" --session "$session" session.shutdown >/dev/null 2>&1 || true
   done
-  for session in main zero empty; do
+  for session in main zero guard empty; do
     "$BA" --runtime-dir "$RT_FRESH" --session "$session" session.shutdown >/dev/null 2>&1 || true
   done
   if [ "$KEEP" = "1" ]; then
@@ -318,7 +318,7 @@ def compare_images(left, right, mask_info):
     width = left["width"]
     total = width * left["height"]
     a, b = left["rgb"], right["rgb"]
-    changed = changed_sig = inside = outside = 0
+    changed = changed_sig = inside = inside_sig = outside = 0
     max_delta = 0
     delta_sum = 0
     mask = mask_info["mask"]
@@ -350,6 +350,8 @@ def compare_images(left, right, mask_info):
             changed_sig += 1
         if mask[i]:
             inside += 1
+            if delta >= 8:
+                inside_sig += 1
         else:
             outside += 1
             if not dilated[i]:
@@ -360,6 +362,7 @@ def compare_images(left, right, mask_info):
         "changed": changed,
         "changed_significant": changed_sig,
         "inside_mask": inside,
+        "inside_mask_significant": inside_sig,
         "outside_mask": outside,
         "outside_dilated_mask": outside_dilated,
         "outside_dilated_mask_significant": outside_dilated_sig,
@@ -388,6 +391,19 @@ def main():
     target = result["target"]
     need(target["id"] == target_id and target["type"] == "MESH", "target identity")
     need(target["triangles"] > 0 and target["vertices"] > 0, "target geometry counts")
+    need(target["opaque"] is True and target["opacity_policy"] == "opaque_only",
+         "target opacity policy")
+    used_materials = target["used_materials"]
+    need(isinstance(used_materials, list) and len(used_materials) > 0, "target used materials")
+    need(all(item["opaque"] is True for item in used_materials), "non-opaque target material reported")
+    opacity = result["opacity"]
+    need(opacity["policy"] == "opaque_only" and opacity["target_opaque"] is True
+         and opacity["scene_visible_opaque"] is True, "opacity summary")
+    need(all(item["opaque"] is True for item in opacity["visible_materials"]),
+         "non-opaque scene material reported")
+    if mode == "main":
+        need(any(item["name"] == "ShellPaint" for item in used_materials),
+             "main fixture target material must be actually used on the target")
     if expected_dims is not None:
         got = target["dimensions_m"]
         need(len(got) == 3 and all(abs(got[i] - expected_dims[i]) <= 1e-4 for i in range(3)),
@@ -506,8 +522,10 @@ def main():
     need(ab["changed_significant"] >= minimum_changed,
          "material A/B changes are too small: %r" % (ab,))
     need(ab["mean_channel_delta"] >= 2.0, "material A/B mean delta is too small")
-    need(ab["inside_mask"] >= 0.5 * mask_info["pixels"],
-         "material A/B changes are not on the target")
+    need(ab["inside_mask"] * 2 >= mask_info["pixels"],
+         "material A/B changed less than half the target mask: %r" % (ab,))
+    need(ab["inside_mask_significant"] >= minimum_changed,
+         "material A/B target-internal significant changes are too small: %r" % (ab,))
     region_a = region_stats(image_a, mask_info)
     region_b = region_stats(image_b, mask_info)
     distance = color_distance(region_a["mean_rgb"], region_b["mean_rgb"])
@@ -630,6 +648,35 @@ C.view_layer.update();
 return { objects: sc.objects.length };
 JS
 
+cat > "$WORK/build_guard.js" <<'JS'
+// Opaque target in front of a backing cube along the locked isometric view.
+const sc = C.scene;
+const mat = D.materials.new("TargetMat");
+mat.use_nodes = true;
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [0.6, 0.3, 0.1, 1];
+bsdf.inputs.get("Roughness").default_value = 0.4;
+const backerMat = D.materials.new("BackerMat");
+backerMat.use_nodes = true;
+const backerBsdf = backerMat.node_tree.nodes.get("Principled BSDF");
+backerBsdf.inputs.get("Base Color").default_value = [0.1, 0.6, 0.2, 1];
+backerBsdf.inputs.get("Roughness").default_value = 0.5;
+const d = [1 / Math.sqrt(3), -1 / Math.sqrt(3), 1 / Math.sqrt(3)];
+bpy.ops.mesh.primitive_cube_add({ size: 0.35, location: [0, 0, 0] });
+const target = C.active_object;
+target.name = "Target";
+target["bk_id"] = "target";
+target.scale = [0.8, 0.8, 1.2];
+target.data.materials.append(mat);
+bpy.ops.mesh.primitive_cube_add({ size: 0.3, location: [-d[0] * 1.2, -d[1] * 1.2, -d[2] * 1.2] });
+const backer = C.active_object;
+backer.name = "Backer";
+backer["bk_id"] = "backer";
+backer.data.materials.append(backerMat);
+C.view_layer.update();
+return { objects: sc.objects.length };
+JS
+
 # Export a saved .blend via scripts/glb.js in a disposable copy.
 export_glb() {
   local blend="$1" glb_out="$2" copy="$WORK/export-copy.blend"
@@ -711,9 +758,9 @@ for got, want in zip(bounds["min"] + bounds["max"],
 assert ins["triangles"] >= 100, ins["triangles"]
 PY
 
-log "2. Controlled product close-up + material A/B/control + target mask (512, 16 samples)"
+log "2. Controlled product close-up + material A/B/control + target mask (1024, 16 samples)"
 run_studio main "$STAGING/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"shell"}))' "$STAGING/renders")" "$WORK/main-capture.json"
-validate_dir "$STAGING/renders" "$WORK/main-capture.json" shell 512 16 20261219 "0.04,0.06,0.08" main
+validate_dir "$STAGING/renders" "$WORK/main-capture.json" shell 1024 16 20261219 "0.04,0.06,0.08" main
 
 log "3. Reopened scene restored and sources untouched"
 fresh_ba main script.run --path "$INSPECT_JS" > "$WORK/inspect.json"
@@ -769,9 +816,108 @@ assert len(res["scene"]["visible_mesh_objects"]) == 2, res["scene"]["visible_mes
 PY
 
 # ---------------------------------------------------------------------------
-# 5. Negative guards: stale outputs, target errors, scene/param errors
+# 5. Transparent, cutout and transmissive targets or occluders are rejected
 # ---------------------------------------------------------------------------
-log "5. Negative guards leave scenes and files untouched"
+log "5. Opaque-only policy rejects transparent target spoof, transparent occluder, cutout and transmission"
+mkdir -p "$WORK/guard-src" "$WORK/guard"
+src_ba session.reset --width 64 --height 64 >/dev/null
+src_ba script.run --path "$WORK/build_guard.js" > "$WORK/build.guard.json"
+save_result "$WORK/build.guard.json" "$WORK/build.guard.result"
+src_ba session.save --path "$WORK/guard-src/source.blend" >/dev/null
+export_glb "$WORK/guard-src/source.blend" "$WORK/guard/base.glb"
+GUARD_SRC_TREE_BEFORE="$(tree_hash "$WORK/guard-src")"
+python3 - "$WORK/guard/base.glb" "$WORK/guard" <<'PY'
+import copy, json, os, struct, sys
+source, out_dir = sys.argv[1], sys.argv[2]
+raw = open(source, "rb").read()
+magic, version, total = struct.unpack_from("<III", raw, 0)
+assert magic == 0x46546C67 and version == 2 and total == len(raw)
+json_len, json_type = struct.unpack_from("<II", raw, 12)
+assert json_type == 0x4E4F534A and json_len <= len(raw) - 20
+document = json.loads(raw[20:20 + json_len])
+rest = raw[20 + json_len:]
+
+def target_material(doc):
+    matches = [m for m in doc["materials"] if m.get("name") == "TargetMat"]
+    assert len(matches) == 1, matches
+    return matches[0]
+
+def write_variant(name, mutate):
+    doc = copy.deepcopy(document)
+    mutate(doc)
+    body = json.dumps(doc, separators=(",", ":")).encode()
+    body += b" " * ((4 - len(body) % 4) % 4)
+    chunk = struct.pack("<II", len(body), 0x4E4F534A) + body + rest
+    out = struct.pack("<III", 0x46546C67, 2, 12 + len(chunk)) + chunk
+    open(os.path.join(out_dir, name), "wb").write(out)
+
+def blend(doc):
+    mat = target_material(doc)
+    mat["alphaMode"] = "BLEND"
+    mat.setdefault("pbrMetallicRoughness", {}).setdefault("baseColorFactor", [1, 1, 1, 1])[3] = 0.0
+
+def mask(doc):
+    mat = target_material(doc)
+    mat["alphaMode"] = "MASK"
+    mat["alphaCutoff"] = 0.5
+    mat.setdefault("pbrMetallicRoughness", {}).setdefault("baseColorFactor", [1, 1, 1, 1])[3] = 0.25
+
+def transmission(doc):
+    mat = target_material(doc)
+    mat.setdefault("extensions", {})["KHR_materials_transmission"] = {"transmissionFactor": 0.9}
+    used = doc.setdefault("extensionsUsed", [])
+    if "KHR_materials_transmission" not in used:
+        used.append("KHR_materials_transmission")
+
+write_variant("blend.glb", blend)
+write_variant("mask.glb", mask)
+write_variant("trans.glb", transmission)
+PY
+GUARD_GLB_HASHES="$(sha256sum "$WORK/guard/"*.glb)"
+
+import_guard() {
+  local glb="$1"
+  fresh_ba guard session.reset --width 64 --height 64 >/dev/null
+  fresh_ba guard script.run --path "$GLB_JS" --params "$(python3 -c 'import json,sys; print(json.dumps({"action":"import","path":sys.argv[1]}))' "$glb")" > "$WORK/import.json"
+  save_result "$WORK/import.json" "$WORK/import-guard.json"
+}
+
+# Transparent target in front of an opaque backer: previously the backer made
+# the primary image non-blank while white-emission mask and A/B overrides made
+# the transparent target itself visible.
+import_guard "$WORK/guard/blend.glb"
+NEG_BLEND_TARGET="$WORK/neg-blend-target/renders"
+mkdir -p "$NEG_BLEND_TARGET"
+expect_studio_error guard "$NEG_BLEND_TARGET" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":128,"samples":4}))' "$NEG_BLEND_TARGET")" "target MESH \"Target\" uses non-opaque material"
+[ -z "$(ls -A "$NEG_BLEND_TARGET")" ] || fail "transparent target spoof wrote renders"
+
+# Reverse direction: opaque target behind a transparent occluder in the scene.
+NEG_BLEND_OCCLUDER="$WORK/neg-blend-occluder/renders"
+mkdir -p "$NEG_BLEND_OCCLUDER"
+expect_studio_error guard "$NEG_BLEND_OCCLUDER" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"backer","resolution":128,"samples":4}))' "$NEG_BLEND_OCCLUDER")" "visible MESH \"Target\" uses non-opaque material"
+[ -z "$(ls -A "$NEG_BLEND_OCCLUDER")" ] || fail "transparent occluder passed with renders"
+
+# Alpha cutout (alphaMode MASK) target.
+import_guard "$WORK/guard/mask.glb"
+NEG_MASK="$WORK/neg-mask/renders"
+mkdir -p "$NEG_MASK"
+expect_studio_error guard "$NEG_MASK" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":128,"samples":4}))' "$NEG_MASK")" "Principled Alpha=0"
+[ -z "$(ls -A "$NEG_MASK")" ] || fail "cutout target wrote renders"
+
+# Transmissive target (KHR_materials_transmission).
+import_guard "$WORK/guard/trans.glb"
+NEG_TRANS="$WORK/neg-trans/renders"
+mkdir -p "$NEG_TRANS"
+expect_studio_error guard "$NEG_TRANS" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":128,"samples":4}))' "$NEG_TRANS")" "Transmission Weight"
+[ -z "$(ls -A "$NEG_TRANS")" ] || fail "transmissive target wrote renders"
+
+[ "$(tree_hash "$WORK/guard-src")" = "$GUARD_SRC_TREE_BEFORE" ] || fail "guard fixture source changed"
+[ "$(sha256sum "$WORK/guard/"*.glb)" = "$GUARD_GLB_HASHES" ] || fail "guard GLB variants changed during rejection tests"
+
+# ---------------------------------------------------------------------------
+# 6. Negative guards: stale outputs, target errors, scene/param errors
+# ---------------------------------------------------------------------------
+log "6. Negative guards leave scenes and files untouched"
 NEG_MISSING="$WORK/neg-missing/renders"
 mkdir -p "$NEG_MISSING"
 expect_studio_error zero "$NEG_MISSING" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"absent"}))' "$NEG_MISSING")" "no MESH with bk_id"
@@ -818,5 +964,5 @@ save_result "$WORK/inspect.json" "$WORK/zero-inspect-final.json"
 cmp -s "$WORK/zero-inspect-pre.json" "$WORK/zero-inspect-final.json" || fail "negative tests left scene modified"
 [ "$(sha256sum "$WORK/zero/asset.glb" | cut -d' ' -f1)" = "$ZERO_GLB_SHA_BEFORE" ] || fail "negative tests changed zero GLB"
 
-printf 'ok: studio capture, target mask, A/B/control, isolation and negative guards passed\n'
+printf 'ok: studio capture, target mask, A/B/control, opaque-only guards, isolation and negative guards passed\n'
 printf 'sample output: staging/renders/product-closeup.png (in %s)\n' "$WORK"

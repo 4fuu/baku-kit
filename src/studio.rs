@@ -32,8 +32,8 @@ use crate::runtime::commands;
 use crate::runtime::protocol::{
     BkError, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_STATE, EXPECTED_BA_VERSION,
 };
-use crate::runtime::{io_error, resolve_existing_path, resolve_output_path, Config};
-use serde_json::{json, Map, Value};
+use crate::runtime::{Config, io_error, resolve_existing_path, resolve_output_path};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -44,7 +44,7 @@ const STUDIO_CAPTURE_SCHEMA: &str = "bk.studio.capture/1";
 const STUDIO_LOCKED_SCHEMA: &str = "bk.studio.locked/1";
 const SESSION: &str = "studio";
 
-pub const DEFAULT_RESOLUTION: u32 = 512;
+pub const DEFAULT_RESOLUTION: u32 = 1024;
 pub const DEFAULT_SAMPLES: u32 = 16;
 pub const DEFAULT_SEED: u64 = 20261219;
 const MIN_RESOLUTION: u32 = 16;
@@ -75,7 +75,7 @@ pub struct StudioRequest {
     /// Optional target MESH `bk_id`; required unless the reopened scene has
     /// exactly one visible MESH part.
     pub target: Option<String>,
-    /// Square output resolution, default 512, range 16..=8192.
+    /// Square output resolution, default 1024, range 16..=8192.
     pub resolution: Option<u32>,
     /// Cycles CPU samples, default 16, range 1..=65535.
     pub samples: Option<u32>,
@@ -102,6 +102,338 @@ fn verification_error(code: &str, message: impl Into<String>) -> BkError {
 
 fn protocol_error(message: impl Into<String>) -> BkError {
     BkError::new("STUDIO_PROTOCOL_ERROR", message, EXIT_ERROR)
+}
+
+/// Report-local path: relative to the staging/output root when the input lives
+/// inside it, otherwise a basename. Never embeds the staging root's absolute
+/// path so renaming staging as a whole keeps every reported path valid.
+fn report_path(path: &Path, out_root: &Path) -> (String, &'static str) {
+    if let Ok(relative) = path.strip_prefix(out_root) {
+        if !relative.as_os_str().is_empty() {
+            return (
+                relative.to_string_lossy().replace('\\', "/"),
+                "relative_to_out_root",
+            );
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    (name, "basename")
+}
+
+fn parse_glb_json(bytes: &[u8]) -> Result<Value, BkError> {
+    if bytes.len() < 20 {
+        return Err(verification_error(
+            "INVALID_GLB",
+            "GLB input is shorter than its header and first chunk",
+        ));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let total = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if magic != 0x4654_6c67 || version != 2 || total != bytes.len() {
+        return Err(verification_error(
+            "INVALID_GLB",
+            "GLB header magic, version or declared length is invalid",
+        ));
+    }
+    let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let json_type = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let json_end = 20usize.checked_add(json_len).ok_or_else(|| {
+        verification_error(
+            "INVALID_GLB",
+            "GLB JSON chunk length overflows address space",
+        )
+    })?;
+    if json_type != 0x4e4f_534a || json_end > bytes.len() {
+        return Err(verification_error(
+            "INVALID_GLB",
+            "GLB first chunk is not a complete JSON chunk",
+        ));
+    }
+    let mut json = &bytes[20..json_end];
+    while json.last() == Some(&0) {
+        json = &json[..json.len() - 1];
+    }
+    serde_json::from_slice(json).map_err(|err| {
+        verification_error(
+            "INVALID_GLB",
+            format!("Could not parse GLB JSON chunk: {err}"),
+        )
+    })
+}
+
+fn strip_numeric_suffix(name: &str) -> &str {
+    if let Some((base, suffix)) = name.rsplit_once('.') {
+        if !base.is_empty() && suffix.len() == 3 && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return base;
+        }
+    }
+    name
+}
+
+fn glb_material_opacity_reasons(material: &Value) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(mode) = material.get("alphaMode") {
+        match mode.as_str() {
+            Some("OPAQUE") => {}
+            Some("MASK") => reasons.push("alphaMode MASK (alpha cutout/clip)".to_string()),
+            Some("BLEND") => reasons.push("alphaMode BLEND (transparent)".to_string()),
+            Some(other) => reasons.push(format!("alphaMode {other}")),
+            None => reasons.push("alphaMode is not a string".to_string()),
+        }
+    }
+    if let Some(factor) = material.pointer("/pbrMetallicRoughness/baseColorFactor") {
+        match factor.as_array() {
+            Some(values) if values.len() == 4 => match values[3].as_f64() {
+                Some(alpha) if alpha.is_finite() && alpha >= 1.0 - 1e-6 => {}
+                Some(alpha) => reasons.push(format!("baseColorFactor alpha {alpha}")),
+                None => reasons.push("baseColorFactor alpha is not numeric".to_string()),
+            },
+            Some(values) => reasons.push(format!(
+                "baseColorFactor has {} components, expected 4",
+                values.len()
+            )),
+            None => reasons.push("baseColorFactor is not an array".to_string()),
+        }
+    }
+    if let Some(extensions) = material.get("extensions").and_then(Value::as_object) {
+        for (extension, factor_key, texture_key) in [
+            (
+                "KHR_materials_transmission",
+                "transmissionFactor",
+                "transmissionTexture",
+            ),
+            (
+                "KHR_materials_diffuse_transmission",
+                "diffuseTransmissionFactor",
+                "diffuseTransmissionTexture",
+            ),
+        ] {
+            if let Some(extension_value) = extensions.get(extension) {
+                let Some(object) = extension_value.as_object() else {
+                    reasons.push(format!("{extension} is malformed"));
+                    continue;
+                };
+                let has_texture = object
+                    .get(texture_key)
+                    .is_some_and(|value| !value.is_null());
+                if has_texture {
+                    reasons.push(format!("{extension} {texture_key}"));
+                }
+                match object.get(factor_key).and_then(Value::as_f64) {
+                    Some(factor) if factor.is_finite() && factor <= 1e-6 => {}
+                    Some(factor) => reasons.push(format!("{extension} {factor_key}={factor}")),
+                    None if !has_texture => {
+                        reasons.push(format!("{extension} has no numeric {factor_key}"))
+                    }
+                    None => {}
+                }
+            }
+        }
+        if extensions.contains_key("KHR_materials_volume") {
+            reasons.push("KHR_materials_volume".to_string());
+        }
+        if extensions.contains_key("KHR_materials_dispersion") {
+            reasons.push("KHR_materials_dispersion".to_string());
+        }
+    }
+    reasons
+}
+
+fn verify_named_glb_material(
+    glb_materials: &[Value],
+    name: &str,
+    glb: &Path,
+    scope: &str,
+    unresolved_code: &str,
+    non_opaque_code: &str,
+) -> Result<Value, BkError> {
+    let normalized = strip_numeric_suffix(name);
+    let matches: Vec<&Value> = glb_materials
+        .iter()
+        .filter(|material| {
+            material
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|glb_name| {
+                    glb_name == name || strip_numeric_suffix(glb_name) == normalized
+                })
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(verification_error(
+            unresolved_code,
+            format!(
+                "Could not resolve {} material {name:?} in raw GLB JSON; cannot prove opacity",
+                scope.to_ascii_lowercase()
+            ),
+        )
+        .details(json!({
+            "scope": scope.to_ascii_lowercase(),
+            "material": name,
+            "glb_materials": glb_materials.iter().filter_map(|material| material.get("name").and_then(Value::as_str)).collect::<Vec<_>>(),
+        })));
+    }
+    let mut reasons = Vec::new();
+    let mut matched_names = Vec::new();
+    for material in &matches {
+        let glb_name = material
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>");
+        matched_names.push(glb_name.to_string());
+        for reason in glb_material_opacity_reasons(material) {
+            reasons.push(format!("{glb_name}: {reason}"));
+        }
+    }
+    if !reasons.is_empty() {
+        return Err(verification_error(
+            non_opaque_code,
+            format!(
+                "{scope} material {name:?} in {} is not provably opaque: {}",
+                glb.display(),
+                reasons.join("; ")
+            ),
+        )
+        .details(json!({
+            "scope": scope.to_ascii_lowercase(),
+            "material": name,
+            "reasons": reasons,
+            "glb_materials": matched_names,
+        })));
+    }
+    Ok(json!({
+        "name": name,
+        "glb_materials": matched_names,
+        "default_surface": false,
+        "opaque": true,
+    }))
+}
+
+fn validate_target_opacity(
+    capture: &Value,
+    glb: &Path,
+    glb_bytes: &[u8],
+) -> Result<Value, BkError> {
+    let target = capture
+        .get("target")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio capture has no target report"))?;
+    if target.get("opaque").and_then(Value::as_bool) != Some(true)
+        || target.get("opacity_policy").and_then(Value::as_str) != Some("opaque_only")
+    {
+        return Err(verification_error(
+            "TARGET_NOT_OPAQUE",
+            "Studio capture did not prove an opaque target",
+        ));
+    }
+    let opacity = capture
+        .get("opacity")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio capture has no opacity report"))?;
+    if opacity.get("policy").and_then(Value::as_str) != Some("opaque_only")
+        || opacity.get("target_opaque").and_then(Value::as_bool) != Some(true)
+        || opacity.get("scene_visible_opaque").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(verification_error(
+            "TARGET_NOT_OPAQUE",
+            "Studio capture opacity report did not prove opaque target and scene surfaces",
+        ));
+    }
+    let visible_materials = opacity
+        .get("visible_materials")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("Studio capture opacity has no visible_materials report"))?;
+    if visible_materials
+        .iter()
+        .any(|item| item.get("opaque").and_then(Value::as_bool) != Some(true))
+    {
+        return Err(verification_error(
+            "SCENE_NOT_OPAQUE",
+            "Studio capture reported a visible non-opaque material",
+        ));
+    }
+    let used_materials = target
+        .get("used_materials")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("Studio capture target has no used_materials report"))?;
+    let document = parse_glb_json(glb_bytes)?;
+    let glb_materials = document
+        .get("materials")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut verified = Vec::new();
+    let mut target_verified_names: Vec<String> = Vec::new();
+    for used in used_materials {
+        let name = used.get("name").and_then(Value::as_str);
+        if used.get("opaque").and_then(Value::as_bool) != Some(true) {
+            return Err(verification_error(
+                "TARGET_NOT_OPAQUE",
+                format!("Target material {name:?} is not opaque in the reopened scene"),
+            )
+            .details(json!({ "material": used })));
+        }
+        let Some(name) = name else {
+            verified.push(json!({
+                "scope": "target",
+                "name": Value::Null,
+                "default_surface": true,
+                "opaque": true,
+            }));
+            continue;
+        };
+        let mut record = verify_named_glb_material(
+            &glb_materials,
+            name,
+            glb,
+            "Target",
+            "TARGET_MATERIAL_UNRESOLVED",
+            "TARGET_NOT_OPAQUE",
+        )?;
+        if let Some(object) = record.as_object_mut() {
+            object.insert("scope".into(), json!("target"));
+        }
+        verified.push(record);
+        target_verified_names.push(name.to_string());
+    }
+    let mut scene_verified_names: Vec<String> = Vec::new();
+    for item in visible_materials {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if target_verified_names.iter().any(|seen| seen == name)
+            || scene_verified_names.iter().any(|seen| seen == name)
+        {
+            continue;
+        }
+        let mut record = verify_named_glb_material(
+            &glb_materials,
+            name,
+            glb,
+            "Visible scene",
+            "SCENE_NOT_OPAQUE",
+            "SCENE_NOT_OPAQUE",
+        )?;
+        if let Some(object) = record.as_object_mut() {
+            object.insert("scope".into(), json!("visible_scene"));
+        }
+        verified.push(record);
+        scene_verified_names.push(name.to_string());
+    }
+    Ok(json!({
+        "policy": "opaque_only",
+        "target_opaque": true,
+        "scene_visible_opaque": true,
+        "target_used_materials": used_materials,
+        "raw_glb_materials": verified,
+        "visible_materials_checked": opacity.get("visible_materials_checked").cloned().unwrap_or(Value::Null),
+        "visible_materials": opacity.get("visible_materials").cloned().unwrap_or(Value::Null),
+    }))
 }
 
 struct ShutdownGuard<'a> {
@@ -569,6 +901,25 @@ fn compare_pairs(left: &DecodedPng, right: &DecodedPng, mask: &MaskAnalysis) -> 
     }
 }
 
+fn minimum_material_changed_pixels(mask_pixels: u64) -> u64 {
+    (mask_pixels / 4).max(64)
+}
+
+/// Target-internal material comparison gate: at least half the target mask
+/// must change and enough significant changes must occur inside that mask,
+/// independent of any indirect-light spill elsewhere in the frame.
+fn material_change_policy_met(comparison: &PairComparison, color_distance: f64) -> bool {
+    if comparison.mask_pixels == 0 {
+        return false;
+    }
+    let minimum_significant = minimum_material_changed_pixels(comparison.mask_pixels);
+    comparison.inside_mask_changed.saturating_mul(2) >= comparison.mask_pixels
+        && comparison.inside_mask_significant >= minimum_significant
+        && comparison.changed_significant >= minimum_significant
+        && comparison.mean_channel_delta >= 2.0
+        && color_distance >= 20.0
+}
+
 fn pair_comparison_json(comparison: &PairComparison) -> Value {
     json!({
         "total_pixels": comparison.total_pixels,
@@ -715,7 +1066,9 @@ fn check_render_reply(
     {
         return Err(verification_error(
             "RENDER_MODE_MISMATCH",
-            format!("Studio variant {label} render dimensions or samples differ from the locked request"),
+            format!(
+                "Studio variant {label} render dimensions or samples differ from the locked request"
+            ),
         ));
     }
     if render
@@ -885,7 +1238,7 @@ fn validate_capture_spec(
         if camera
             .get(key)
             .and_then(Value::as_f64)
-            .is_none_or(|value| !value.is_finite() || !(value > 0.0))
+            .is_none_or(|value| !value.is_finite() || value <= 0.0)
         {
             return Err(protocol_error(format!(
                 "Studio locked camera {key} is not positive and finite"
@@ -1039,7 +1392,9 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
     if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&resolution) {
         return Err(BkError::usage(
             "INVALID_ARGUMENT",
-            format!("studio resolution must be an integer from {MIN_RESOLUTION} through {MAX_RESOLUTION}; got {resolution}."),
+            format!(
+                "studio resolution must be an integer from {MIN_RESOLUTION} through {MAX_RESOLUTION}; got {resolution}."
+            ),
         ));
     }
     let samples = request.samples.unwrap_or(DEFAULT_SAMPLES);
@@ -1120,7 +1475,11 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         }
     }
 
-    let (input_sha_before, input_bytes_before) = hash_file(&glb)?;
+    let (input_report_path, input_path_kind) = report_path(&glb, &out_root);
+    let input_file_bytes = fs::read(&glb)
+        .map_err(|err| io_error(format!("Could not read {}: {err}", glb.display())))?;
+    let input_sha_before = sha256_hex(&input_file_bytes);
+    let input_bytes_before = input_file_bytes.len() as u64;
 
     let base = config.adapter()?;
     let version = base.version().map_err(|err| {
@@ -1182,7 +1541,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         }),
         true,
     )?;
-    let import_result = commands::script_result(import_reply)?;
+    let mut import_result = commands::script_result(import_reply)?;
     if import_result.get("action").and_then(Value::as_str) != Some("import")
         || import_result
             .get("parts")
@@ -1192,6 +1551,10 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         return Err(protocol_error(
             "Fresh GLB reopen did not return imported parts",
         ));
+    }
+    if let Some(object) = import_result.as_object_mut() {
+        object.insert("path".into(), json!(input_report_path));
+        object.insert("path_kind".into(), json!(input_path_kind));
     }
 
     let inspection_before = commands::inspect_scene(&adapter, SESSION)?;
@@ -1331,6 +1694,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         check_render_reply(variant, label, resolution, samples)?;
     }
     validate_materials(&capture, variants)?;
+    let opacity_evidence = validate_target_opacity(&capture, &glb, &input_file_bytes)?;
     let mask_report = capture
         .get("mask")
         .and_then(Value::as_object)
@@ -1482,18 +1846,24 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         .and_then(|scene| scene.get("visible_mesh_objects"))
         .and_then(Value::as_array)
         .is_some_and(|objects| objects.len() == 1);
-    let minimum_changed = (mask.pixels / 4).max(64);
-    let materials_differ = a_png.sha256 != b_png.sha256
-        && a_vs_b.changed_significant >= minimum_changed
-        && a_vs_b.mean_channel_delta >= 2.0
-        && distance_a_b >= 20.0;
+    let minimum_changed = minimum_material_changed_pixels(mask.pixels);
+    let inside_half_met =
+        mask.pixels > 0 && a_vs_b.inside_mask_changed.saturating_mul(2) >= mask.pixels;
+    let inside_significant_met = a_vs_b.inside_mask_significant >= minimum_changed;
+    let materials_differ =
+        a_png.sha256 != b_png.sha256 && material_change_policy_met(&a_vs_b, distance_a_b);
     if !materials_differ {
         return Err(verification_error(
             "MATERIAL_COMPARISON_FAILED",
-            "Controlled material A and B renders are not sufficiently different",
+            "Controlled material A and B renders do not meet the target-mask change threshold",
         )
         .details(json!({
             "minimum_changed_pixels": minimum_changed,
+            "mask_pixels": mask.pixels,
+            "inside_target_mask_changed": a_vs_b.inside_mask_changed,
+            "inside_target_mask_half_met": inside_half_met,
+            "inside_target_mask_significant": a_vs_b.inside_mask_significant,
+            "inside_target_mask_significant_met": inside_significant_met,
             "region_mean_rgb": { "a": region_a, "b": region_b, "primary": region_primary },
             "region_color_distance": distance_a_b,
             "comparison": pair_comparison_json(&a_vs_b),
@@ -1589,6 +1959,17 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         "material_a_vs_b": {
             "identical": false,
             "minimum_changed_pixels": minimum_changed,
+            "mask_pixels": mask.pixels,
+            "inside_target_mask_half_met": inside_half_met,
+            "inside_target_mask_significant": a_vs_b.inside_mask_significant,
+            "inside_target_mask_significant_met": inside_significant_met,
+            "thresholds": {
+                "inside_target_mask_changed_fraction": 0.5,
+                "inside_target_mask_significant_pixels": minimum_changed,
+                "global_significant_pixels": minimum_changed,
+                "mean_channel_delta": 2.0,
+                "region_color_distance": 20.0,
+            },
             "region_mean_rgb": { "a": region_a, "b": region_b },
             "region_color_distance": distance_a_b,
             "a_red_minus_b_red": region_a[0] - region_b[0],
@@ -1638,7 +2019,8 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         },
         "evidence_path": "renders/product-closeup.json",
         "input": {
-            "path": glb.display().to_string(),
+            "path": input_report_path,
+            "path_kind": input_path_kind,
             "sha256": input_sha_before,
             "bytes": input_bytes_before,
             "sha256_after": input_sha_after,
@@ -1653,6 +2035,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
             "inspection": inspection_before,
         },
         "target": target,
+        "opacity": opacity_evidence,
         "locked": {
             "schema": STUDIO_LOCKED_SCHEMA,
             "sha256": locked_sha,
@@ -1686,7 +2069,9 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
             "target_visible": true,
             "control_matches_material": true,
             "materials_differ": true,
+            "target_and_scene_opaque": true,
             "material_change_on_target": true,
+            "material_change_half_mask": true,
             "material_change_localized_to_target": if single_visible_mesh { json!(true) } else { Value::Null },
             "source_unchanged": true,
             "scene_restored": true,
@@ -1854,10 +2239,12 @@ fn sha256_hex(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
         let mut w = [0u32; 64];
-        for (index, word) in block.chunks_exact(4).take(16).enumerate() {
-            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        let (words, _) = block.as_chunks::<4>();
+        for (index, word) in words.iter().take(16).enumerate() {
+            w[index] = u32::from_be_bytes(*word);
         }
         for index in 16..64 {
             let s0 = w[index - 15].rotate_right(7)
@@ -1936,6 +2323,230 @@ mod tests {
         assert_eq!(dilated, expected.to_vec());
     }
 
+    fn pair(
+        mask_pixels: u64,
+        inside_mask_changed: u64,
+        inside_mask_significant: u64,
+        changed_significant: u64,
+    ) -> PairComparison {
+        PairComparison {
+            total_pixels: 1000,
+            mask_pixels,
+            changed_pixels: changed_significant,
+            changed_significant,
+            inside_mask_changed,
+            inside_mask_significant,
+            outside_mask_changed: 0,
+            outside_dilated_changed: 0,
+            outside_dilated_significant: 0,
+            max_channel_delta: 255,
+            mean_channel_delta: 2.0,
+        }
+    }
+
+    #[test]
+    fn half_mask_material_change_threshold_is_enforced() {
+        let passes = pair(400, 200, 100, 100);
+        assert!(material_change_policy_met(&passes, 20.0));
+        let half_minus_one = pair(400, 199, 100, 100);
+        assert!(!material_change_policy_met(&half_minus_one, 20.0));
+        let inside_significant_low = pair(400, 400, 99, 400);
+        assert!(!material_change_policy_met(&inside_significant_low, 20.0));
+        let outside_only = pair(400, 0, 0, 400);
+        assert!(!material_change_policy_met(&outside_only, 20.0));
+        assert!(!material_change_policy_met(&pair(0, 0, 0, 0), 100.0));
+        let low_distance = pair(400, 400, 400, 400);
+        assert!(!material_change_policy_met(&low_distance, 19.99));
+    }
+
+    #[test]
+    fn glb_material_opacity_reasons_reject_transparency_cutout_and_transmission() {
+        let opaque = json!({
+            "name": "Opaque",
+            "alphaMode": "OPAQUE",
+            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] },
+            "extensions": {
+                "KHR_materials_clearcoat": { "clearcoatFactor": 1.0 }
+            }
+        });
+        assert!(glb_material_opacity_reasons(&opaque).is_empty());
+
+        let blend = json!({
+            "name": "Blend",
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 0.0] }
+        });
+        let blend_reasons = glb_material_opacity_reasons(&blend);
+        assert!(blend_reasons.iter().any(|reason| reason.contains("BLEND")));
+        assert!(
+            blend_reasons
+                .iter()
+                .any(|reason| reason.contains("alpha 0"))
+        );
+
+        let mask = json!({ "name": "Mask", "alphaMode": "MASK", "alphaCutoff": 0.5 });
+        assert!(
+            glb_material_opacity_reasons(&mask)
+                .iter()
+                .any(|reason| reason.contains("MASK"))
+        );
+
+        let transmission = json!({
+            "name": "Glass",
+            "extensions": {
+                "KHR_materials_transmission": { "transmissionFactor": 0.9 }
+            }
+        });
+        assert!(
+            glb_material_opacity_reasons(&transmission)
+                .iter()
+                .any(|reason| reason.contains("transmissionFactor=0.9"))
+        );
+
+        let tex_transmission = json!({
+            "name": "TexGlass",
+            "extensions": {
+                "KHR_materials_transmission": { "transmissionTexture": { "index": 0 } }
+            }
+        });
+        assert!(
+            glb_material_opacity_reasons(&tex_transmission)
+                .iter()
+                .any(|reason| reason.contains("transmissionTexture"))
+        );
+
+        let volume = json!({
+            "name": "Volume",
+            "extensions": { "KHR_materials_volume": { "thicknessFactor": 1.0 } }
+        });
+        assert!(
+            glb_material_opacity_reasons(&volume)
+                .iter()
+                .any(|reason| reason.contains("KHR_materials_volume"))
+        );
+    }
+
+    #[test]
+    fn parse_glb_json_reads_padded_json_chunk() {
+        let document = json!({
+            "asset": { "version": "2.0" },
+            "materials": [{ "name": "Opaque" }]
+        });
+        let mut body = serde_json::to_vec(&document).unwrap();
+        while !body.len().is_multiple_of(4) {
+            body.push(b' ');
+        }
+        let total = 12 + 8 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&0x4654_6c67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4e4f_534au32.to_le_bytes());
+        glb.extend_from_slice(&body);
+        assert_eq!(parse_glb_json(&glb).unwrap(), document);
+        assert!(parse_glb_json(&glb[..12]).is_err());
+    }
+
+    fn test_glb(document: &Value) -> Vec<u8> {
+        let mut body = serde_json::to_vec(document).unwrap();
+        while !body.len().is_multiple_of(4) {
+            body.push(b' ');
+        }
+        let total = 12 + 8 + body.len();
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&0x4654_6c67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4e4f_534au32.to_le_bytes());
+        glb.extend_from_slice(&body);
+        glb
+    }
+
+    fn test_capture(target_materials: &[&str], visible_materials: &[&str]) -> Value {
+        let used: Vec<Value> = target_materials
+            .iter()
+            .enumerate()
+            .map(|(index, name)| json!({"material_index": index, "name": name, "opaque": true}))
+            .collect();
+        let visible: Vec<Value> = visible_materials
+            .iter()
+            .map(|name| json!({"name": name, "opaque": true}))
+            .collect();
+        json!({
+            "target": {
+                "opaque": true,
+                "opacity_policy": "opaque_only",
+                "used_materials": used,
+            },
+            "opacity": {
+                "policy": "opaque_only",
+                "target_opaque": true,
+                "scene_visible_opaque": true,
+                "visible_materials_checked": visible.len(),
+                "visible_materials": visible,
+            }
+        })
+    }
+
+    #[test]
+    fn raw_glb_opacity_gate_checks_target_and_visible_scene_materials() {
+        let document = json!({
+            "asset": { "version": "2.0" },
+            "materials": [
+                { "name": "TargetMat", "alphaMode": "OPAQUE" },
+                { "name": "OpaqueMat", "alphaMode": "OPAQUE" },
+                { "name": "OccluderMat", "alphaMode": "MASK", "alphaCutoff": 0.5,
+                  "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] } }
+            ]
+        });
+        let glb = test_glb(&document);
+        let path = Path::new("/tmp/opaque-guard.glb");
+
+        let ok_capture = test_capture(&["TargetMat"], &["TargetMat", "OpaqueMat"]);
+        let report = validate_target_opacity(&ok_capture, path, &glb).unwrap();
+        assert_eq!(report["raw_glb_materials"].as_array().unwrap().len(), 2);
+        assert_eq!(report["raw_glb_materials"][1]["scope"], "visible_scene");
+
+        let scene_cutout = test_capture(&["TargetMat"], &["TargetMat", "OccluderMat"]);
+        let err = validate_target_opacity(&scene_cutout, path, &glb).unwrap_err();
+        assert_eq!(err.code, "SCENE_NOT_OPAQUE");
+        assert!(err.message.contains("alphaMode MASK"));
+
+        let target_cutout = test_capture(&["OccluderMat"], &["OccluderMat"]);
+        let err = validate_target_opacity(&target_cutout, path, &glb).unwrap_err();
+        assert_eq!(err.code, "TARGET_NOT_OPAQUE");
+        assert!(err.message.contains("alphaMode MASK"));
+
+        let unresolved = test_capture(&["TargetMat"], &["TargetMat", "MissingMat"]);
+        let err = validate_target_opacity(&unresolved, path, &glb).unwrap_err();
+        assert_eq!(err.code, "SCENE_NOT_OPAQUE");
+        assert!(
+            err.message
+                .contains("Could not resolve visible scene material")
+        );
+    }
+
+    #[test]
+    fn report_paths_are_relative_to_the_staging_root() {
+        let staging = Path::new("/tmp/staging-before-rename");
+        assert_eq!(
+            report_path(
+                Path::new("/tmp/staging-before-rename/web/asset.glb"),
+                staging
+            ),
+            ("web/asset.glb".to_string(), "relative_to_out_root")
+        );
+        assert_eq!(
+            report_path(Path::new("/tmp/external/asset.glb"), staging),
+            ("asset.glb".to_string(), "basename")
+        );
+        assert_eq!(strip_numeric_suffix("ShellPaint.001"), "ShellPaint");
+        assert_eq!(strip_numeric_suffix("ShellPaint"), "ShellPaint");
+        assert_eq!(strip_numeric_suffix("ShellPaint.1234"), "ShellPaint.1234");
+    }
+
     #[test]
     fn analyze_image_rejects_blank_and_constant_buffers() {
         let blank = DecodedPng {
@@ -1949,7 +2560,8 @@ mod tests {
         assert!(!stats.non_empty);
 
         let mut all_white = blank.clone();
-        for pixel in all_white.rgba.chunks_exact_mut(4) {
+        let (pixels, _) = all_white.rgba.as_chunks_mut::<4>();
+        for pixel in pixels {
             pixel[0] = 255;
             pixel[1] = 255;
             pixel[2] = 255;
