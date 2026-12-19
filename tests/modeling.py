@@ -13,7 +13,59 @@ ROOT = 'baku-kit/geometry/v1/root/'
 SCREW = GEOMETRY + 'enclosure.screw'
 SCATTER = 'baku-kit/pattern/v1/object/scatter/' + SCREW
 SCATTER_ROOT = 'baku-kit/pattern/v1/root/scatter/' + SCREW
-SESSIONS = ('enclosure', 'vase', 'probe')
+SESSIONS = (
+    'mixed', 'enclosure', 'vase', 'imported', 'probe', 'enclosure-rebuild',
+    'enclosure-default', 'enclosure-size-a', 'enclosure-size-b', 'mixed-partial',
+    'vase-rebuild',
+)
+ENCLOSURE_GEOMETRY = [
+    ('rounded_box', 'enclosure.housing', {
+        'label': 'Enclosure Housing', 'size': [0.36, 0.24, 0.16],
+        'radius': 0.02, 'segments': 4, 'location': [0, 0, 0.08],
+    }),
+    ('extrude', 'enclosure.panel', {
+        'label': 'Inset Panel', 'profile': [[0, 0], [0.18, 0], [0.18, 0.10], [0, 0.10]],
+        'height': 0.006, 'location': [-0.10, -0.05, 0.16],
+    }),
+    ('extrude', 'enclosure.bracket', {
+        'label': 'Mounting Bracket',
+        'profile': [[0, 0], [0.07, 0], [0.07, 0.015], [0.02, 0.015], [0.02, 0.06], [0, 0.06]],
+        'height': 0.014, 'location': [0.10, 0.03, 0.166],
+    }),
+    ('loft', 'enclosure.duct', {
+        'label': 'Tapered Duct',
+        'sections': [
+            [[-0.035, -0.025, 0], [0.035, -0.025, 0], [0.035, 0.025, 0], [-0.035, 0.025, 0]],
+            [[-0.02, -0.012, 0.07], [0.02, -0.012, 0.07], [0.02, 0.012, 0.07], [-0.02, 0.012, 0.07]],
+        ],
+        'location': [-0.13, 0.08, 0.166],
+    }),
+    ('sweep', 'enclosure.handle', {
+        'label': 'Front Handle',
+        'profile': [[-0.006, -0.006], [0.006, -0.006], [0.006, 0.006], [-0.006, 0.006]],
+        'path': [[-0.06, 0, 0], [-0.06, -0.035, 0], [0.06, -0.035, 0], [0.06, 0, 0]],
+        'location': [0, -0.12, 0.10],
+    }),
+    ('curve_mesh', 'enclosure.cable', {
+        'label': 'Rear Cable',
+        'curves': [[[0, 0, 0], [0.02, 0.03, 0.02], [0.04, 0.05, 0.06], [0.06, 0.06, 0.10]]],
+        'radius': 0.006, 'sides': 8, 'location': [0.12, 0.06, 0.16],
+    }),
+    ('revolve', 'enclosure.screw', {
+        'label': 'Panel Screw',
+        'profile': [[0, -0.002], [0.006, -0.002], [0.006, 0.001], [0.004, 0.002], [0, 0.002]],
+        'segments': 12, 'location': [-0.16, -0.10, 0.162],
+    }),
+]
+ENCLOSURE_EXPECTED = {
+    'enclosure.housing': ([0.36, 0.24, 0.16], 1200),
+    'enclosure.panel': ([0.18, 0.10, 0.006], 20),
+    'enclosure.bracket': ([0.07, 0.06, 0.014], 20),
+    'enclosure.duct': ([0.07, 0.05, 0.07], 12),
+    'enclosure.handle': ([0.132, 0.04076, 0.012], 28),
+    'enclosure.cable': ([0.0703170116756778, 0.06991171226206087, 0.107992235464503], 60),
+    'enclosure.screw': ([0.012, 0.012, 0.004], 72),
+}
 
 ENCLOSURE_PREVIEW = {
     'views': ['front', 'isometric'], 'target': '0,0,0.12', 'ortho_scale': '0.55',
@@ -126,51 +178,125 @@ def picking_preview(session, view, target, ortho_scale, out_dir, prefix='picking
     return data
 
 
-def enclosure(root):
-    session = 'enclosure'
-    bk(session, 'session', 'reset')
-    geometry = [
-        ('rounded_box', 'enclosure.housing', {
-            'label': 'Enclosure Housing', 'size': [0.36, 0.24, 0.16],
-            'radius': 0.02, 'segments': 4, 'location': [0, 0, 0.08],
-        }),
-        ('extrude', 'enclosure.panel', {
-            'label': 'Inset Panel', 'profile': [[0, 0], [0.18, 0], [0.18, 0.10], [0, 0.10]],
-            'height': 0.006, 'location': [-0.10, -0.05, 0.16],
-        }),
-        ('extrude', 'enclosure.bracket', {
-            'label': 'Mounting Bracket',
-            'profile': [[0, 0], [0.07, 0], [0.07, 0.015], [0.02, 0.015], [0.02, 0.06], [0, 0.06]],
-            'height': 0.014, 'location': [0.10, 0.03, 0.166],
-        }),
-        ('loft', 'enclosure.duct', {
-            'label': 'Tapered Duct',
-            'sections': [
-                [[-0.035, -0.025, 0], [0.035, -0.025, 0], [0.035, 0.025, 0], [-0.035, 0.025, 0]],
-                [[-0.02, -0.012, 0.07], [0.02, -0.012, 0.07], [0.02, 0.012, 0.07], [-0.02, 0.012, 0.07]],
-            ],
-            'location': [-0.13, 0.08, 0.166],
-        }),
-        ('sweep', 'enclosure.handle', {
-            'label': 'Front Handle',
-            'profile': [[-0.006, -0.006], [0.006, -0.006], [0.006, 0.006], [-0.006, 0.006]],
-            'path': [[-0.06, 0, 0], [-0.06, -0.035, 0], [0.06, -0.035, 0], [0.06, 0, 0]],
-            'location': [0, -0.12, 0.10],
-        }),
-        ('curve_mesh', 'enclosure.cable', {
-            'label': 'Rear Cable',
-            'curves': [[[0, 0, 0], [0.02, 0.03, 0.02], [0.04, 0.05, 0.06], [0.06, 0.06, 0.10]]],
-            'radius': 0.006, 'sides': 8, 'location': [0.12, 0.06, 0.16],
-        }),
-        ('revolve', 'enclosure.screw', {
-            'label': 'Panel Screw',
-            'profile': [[0, -0.002], [0.006, -0.002], [0.006, 0.001], [0.004, 0.002], [0, 0.002]],
-            'segments': 12, 'location': [-0.16, -0.10, 0.162],
-        }),
-    ]
+def near_value(actual, expected, tol=1e-5, label='value'):
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict) and set(actual) == set(expected), label
+        for key in expected:
+            near_value(actual[key], expected[key], tol, f'{label}.{key}')
+    elif isinstance(expected, list):
+        assert isinstance(actual, list) and len(actual) == len(expected), label
+        for index, (left, right) in enumerate(zip(actual, expected)):
+            near_value(left, right, tol, f'{label}[{index}]')
+    elif isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        assert isinstance(actual, (int, float)) and not isinstance(actual, bool), label
+        approx(actual, expected, tol, label)
+    else:
+        assert actual == expected, (label, actual, expected)
+
+
+def compare_inspections(source, rebuilt, label='inspect'):
+    assert source['complete'] is True and rebuilt['complete'] is True
+    assert rebuilt['duplicate_ids'] == []
+    assert rebuilt['scale'] == source['scale']
+    source_parts = parts(source)
+    rebuilt_parts = parts(rebuilt)
+    assert set(source_parts) == set(rebuilt_parts), label
+    for part_id, expected in source_parts.items():
+        actual = rebuilt_parts[part_id]
+        for key in ('id', 'label', 'name', 'parent', 'type', 'evaluated', 'triangles',
+                    'geometry', 'issues'):
+            assert actual[key] == expected[key], (label, part_id, key)
+        if expected['bounds'] is None:
+            assert actual['bounds'] is None, (label, part_id)
+        else:
+            near_value(actual['bounds'], expected['bounds'], 1e-5, f'{label}.{part_id}.bounds')
+        near_value(actual['matrix'], expected['matrix'], 1e-5, f'{label}.{part_id}.matrix')
+    near_value(rebuilt['dimensions'], source['dimensions'], 1e-5, f'{label}.dimensions')
+    assert rebuilt['triangles'] == source['triangles'], label
+
+
+def compare_preview(session, reference, camera, view, changed=False):
+    data = bk(session, 'compare', str(reference), '--no-preset', '--view', view,
+              '--target', camera['target'], '--ortho-scale', camera['ortho_scale'],
+              '--resolution', str(camera['resolution']), '--samples', str(camera['samples']),
+              '--opacity', '1')['data']
+    settings = data['settings']
+    assert settings['views'] == [view]
+    near(settings['target'], [float(value) for value in camera['target'].split(',')], 1e-9)
+    approx(settings['ortho_scale'], float(camera['ortho_scale']), 1e-9)
+    assert settings['resolution'] == camera['resolution'] and settings['samples'] == camera['samples']
+    diff = data['diff']
+    assert diff['total_pixels'] == camera['resolution'] ** 2
+    assert diff['opacity'] == 1
+    if changed:
+        assert diff['changed_pixels'] > 0 and diff['max_channel_delta'] > 0, diff
+    else:
+        assert diff['changed_pixels'] == 0 and diff['max_channel_delta'] == 0, diff
+        assert diff['mean_channel_delta'] == 0, diff
+    paths = {key: data['paths'][key] for key in ('left', 'right', 'overlay', 'difference')}
+    assert all(Path(path).is_file() for path in paths.values())
+    return {'diff': diff, 'paths': paths}
+
+
+def build_geometry(session, geometry):
     for op, part, options in geometry:
         result = bk(session, 'geometry', op, part, json.dumps(options))['data']['result']
         assert result['ok'] is True and result['operation'] == op
+
+
+def replace_once(text, old, new):
+    assert text.count(old) == 1, old
+    return text.replace(old, new, 1)
+
+
+def codegen(session, variant, out_path, error=None, force=False):
+    args = ['codegen', variant, '--out', str(out_path)]
+    if force:
+        args.append('--force')
+    return bk(session, *args, error=error)['data']
+
+
+def run_generated(session, script, overrides=()):
+    bk(session, 'session', 'reset')
+    args = ['run', str(script)]
+    for value in overrides:
+        args += ['--set', value]
+    data = bk(session, *args)['data']
+    assert data['result']['ok'] is True
+    assert data['result']['generated'] is True
+    assert data['result']['changed'] is True
+    return data
+
+
+def edit_enclosure_script(script):
+    edited = replace_once(
+        script,
+        'const bkDefaults = {\n',
+        'const bkDefaults = {\n'
+        '  enclosure_housing_width_scale: 1,\n'
+        '  enclosure_housing_height_scale: 1,\n',
+    )
+    edited = replace_once(
+        edited,
+        '    label: bkParam("enclosure_housing_label"),\n',
+        '    label: bkParam("enclosure_housing_label") + " (hand edited)",\n',
+    )
+    edited = replace_once(
+        edited,
+        '    size: bkParam("enclosure_housing_size"),\n',
+        '    size: bkParam("enclosure_housing_size").map((value, axis) =>\n'
+        '      axis === 0 ? value * bkParam("enclosure_housing_width_scale") :\n'
+        '      axis === 2 ? value * bkParam("enclosure_housing_height_scale") : value),\n',
+    )
+    assert edited != script
+    return edited
+
+
+def mixed(root):
+    session = 'mixed'
+    bk(session, 'session', 'reset')
+    geometry = ENCLOSURE_GEOMETRY
+    build_geometry(session, geometry)
 
     inset = {
         'selection': {'by': 'normal', 'normal': [0, 0, 1], 'min_dot': 0.9},
@@ -205,15 +331,7 @@ def enclosure(root):
     assert scene['triangles'] == 1988
     near(scene['dimensions'], [0.3653247132897377, 0.28660596907138824, 0.26274538040161133],
          1e-4, 'enclosure dimensions')
-    expected = {
-        'enclosure.housing': ([0.36, 0.24, 0.16], 1200),
-        'enclosure.panel': ([0.18, 0.10, 0.006], 20),
-        'enclosure.bracket': ([0.07, 0.06, 0.014], 20),
-        'enclosure.duct': ([0.07, 0.05, 0.07], 12),
-        'enclosure.handle': ([0.132, 0.04076, 0.012], 28),
-        'enclosure.cable': ([0.0703170116756778, 0.06991171226206087, 0.107992235464503], 60),
-        'enclosure.screw': ([0.012, 0.012, 0.004], 72),
-    }
+    expected = ENCLOSURE_EXPECTED
     for key, (dimensions, triangles) in expected.items():
         item = items[GEOMETRY + key]
         assert item['type'] == 'MESH' and item['parent'] == ROOT + key
@@ -244,14 +362,14 @@ def enclosure(root):
     assert ancestry[9]['operation']['params']['seed'] == 20261219
     assert ancestry[9]['operation']['params']['count'] == 8
 
-    blend = root / 'enclosure.blend'
+    blend = root / 'mixed.blend'
     bk(session, 'session', 'save', str(blend))
     bk(session, 'session', 'close')
     bk(session, 'session', 'open', str(blend))
     assert inspect(session) == scene
 
     visual = preview(session, ENCLOSURE_PREVIEW)
-    out_dir = root / 'picking' / 'enclosure'
+    out_dir = root / 'picking' / 'mixed'
     pick_view = picking_preview(session, 'front', [0, 0, 0.12], 0.55, out_dir)
     state = pick_view['state']
     assert state['schema'] == 'bk-picking-state/2'
@@ -288,11 +406,211 @@ def enclosure(root):
     assert selected['summary']['edges'] == {'selected': 13, 'total': 22}
     assert selected['summary']['vertices'] == {'selected': 8, 'total': 12}
     assert bk(session, 'history')['data']['sequence'] == 10
+
+    source_history = bk(session, 'history')['data']
+    out_path = root / 'mixed-history.js'
+    generated = codegen(session, 'main', out_path)
+    assert generated['written'] is True and Path(generated['out']).is_file()
+    assert generated['branch'] == 'main' and generated['empty_start'] is True
+    assert generated['source'] == {'kind': 'branch', 'name': 'main'}
+    report = generated['report']
+    assert report['schema'] == 'bk.codegen.report/1'
+    assert report['status'] == 'partial' and report['complete'] is False
+    assert report['empty_start'] is True and report['branch'] == 'main' and report['tip_branch'] == 'main'
+    assert report['tip'] == 'rev-000010'
+    assert [entry['kind'] for entry in report['emitted']] == ['geometry'] * 7
+    assert [entry['action'] for entry in report['emitted']] == [op for op, _, _ in geometry]
+    assert report['warnings'] == []
+    assert len(report['omitted']) == 2
+    inset_omission, pattern_omission = report['omitted']
+    assert inset_omission['kind'] == 'edit' and inset_omission['action'] == 'inset'
+    assert inset_omission['reason_code'] == 'unsupported_action'
+    assert inset_omission['parts'] == [GEOMETRY + 'enclosure.panel']
+    assert inset_omission['sequence'] == 9 and inset_omission['blocked_by'] == []
+    assert pattern_omission['kind'] == 'pattern' and pattern_omission['action'] is None
+    assert pattern_omission['reason_code'] == 'unsupported_kind'
+    assert pattern_omission['sequence'] == 10 and pattern_omission['blocked_by'] == []
+    script_text = out_path.read_text()
+    assert '// Status: partial (complete=false, empty_start=true); emitted steps: 7; omitted revisions: 2' in script_text
+    assert 'pattern' not in script_text and 'inset' not in script_text
+    assert script_text.count('return await bkMain();') == 1
+
+    partial = run_generated('mixed-partial', out_path)
+    assert partial['result']['steps'] == 7
+    partial_scene = inspect('mixed-partial')
+    partial_items = parts(partial_scene)
+    assert set(partial_items) == {GEOMETRY + key for key in keys} | {ROOT + key for key in keys}
+    assert partial_scene['triangles'] == 1404
+    assert partial_items[GEOMETRY + 'enclosure.panel']['triangles'] == 12
+    assert SCATTER_ROOT not in partial_items
+    for key in keys:
+        if key == 'enclosure.panel':
+            continue
+        assert partial_items[GEOMETRY + key]['geometry'] == items[GEOMETRY + key]['geometry']
+        near_value(partial_items[GEOMETRY + key]['bounds'], items[GEOMETRY + key]['bounds'],
+                   1e-5, key)
+    assert inspect(session) == scene
+    assert bk(session, 'history')['data'] == source_history
     bk(session, 'session', 'close')
     return {
         'blend': str(blend), 'inspect': scene, 'history': history,
         'preview': visual, 'picking': pick_view, 'picked': picked, 'box': box,
         'selection': selected, 'picking_dir': str(out_dir),
+        'codegen': generated, 'partial': {'run': partial, 'inspect': partial_scene},
+    }
+
+
+def enclosure(root):
+    session = 'enclosure'
+    bk(session, 'session', 'reset')
+    geometry = ENCLOSURE_GEOMETRY
+    build_geometry(session, geometry)
+    keys = [part for _, part, _ in geometry]
+
+    scene = inspect(session)
+    items = parts(scene)
+    assert set(items) == {GEOMETRY + key for key in keys} | {ROOT + key for key in keys}
+    assert len(scene['parts']) == 14
+    assert scene['triangles'] == 1404
+    near(scene['dimensions'], [0.3653247132897377, 0.28660596907138824, 0.26274538040161133],
+         1e-4, 'enclosure dimensions')
+    expected = dict(ENCLOSURE_EXPECTED)
+    expected['enclosure.panel'] = ([0.18, 0.10, 0.006], 12)
+    for key, (dimensions, triangles) in expected.items():
+        item = items[GEOMETRY + key]
+        assert item['type'] == 'MESH' and item['parent'] == ROOT + key
+        assert item['triangles'] == triangles
+        near(item['dimensions'], dimensions, 1e-4, key)
+        assert_clean(item)
+        parent = items[ROOT + key]
+        assert parent['type'] == 'EMPTY' and parent['parent'] is None
+
+    history = bk(session, 'history')['data']
+    assert history['sequence'] == 8 and history['pending'] == []
+    assert history['branch'] == 'main'
+    ancestry = history['ancestry']
+    assert [entry['operation']['kind'] for entry in ancestry] == ['baseline'] + ['geometry'] * 7
+    assert all(entry['recorded'] is True and entry['gaps'] == [] for entry in ancestry)
+    assert [entry['operation']['params']['op'] for entry in ancestry[1:]] == [op for op, _, _ in geometry]
+    assert [entry['operation']['params']['part'] for entry in ancestry[1:]] == keys
+
+    visual = preview(session, ENCLOSURE_PREVIEW)
+    source_history = bk(session, 'history')['data']
+    out_path = root / 'enclosure.js'
+    generated = codegen(session, 'main', out_path)
+    assert generated['written'] is True and Path(generated['out']).is_file()
+    assert generated['branch'] == 'main' and generated['empty_start'] is True
+    assert generated['source'] == {'kind': 'branch', 'name': 'main'}
+    report = generated['report']
+    assert report['schema'] == 'bk.codegen.report/1'
+    assert report['status'] == 'complete' and report['complete'] is True
+    assert report['empty_start'] is True and report['branch'] == 'main' and report['tip_branch'] == 'main'
+    assert report['tip'] == 'rev-000008'
+    assert [entry['kind'] for entry in report['emitted']] == ['geometry'] * 7
+    assert [entry['action'] for entry in report['emitted']] == [op for op, _, _ in geometry]
+    assert report['omitted'] == [] and report['warnings'] == []
+    parameter_names = [parameter['name'] for parameter in report['parameters']]
+    assert 'enclosure_housing_size' in parameter_names
+    assert 'enclosure_housing_radius' in parameter_names
+    assert 'enclosure_housing_segments' in parameter_names
+    assert all(key.replace('.', '_') + '_label' in parameter_names for key in keys)
+    script_text = out_path.read_text()
+    assert '// Status: complete (complete=true, empty_start=true); emitted steps: 7; omitted revisions: 0' in script_text
+    assert script_text.count('return await bkMain();') == 1
+    assert script_text.index('const bkDefaults = {') < script_text.index('function bkGeometrySpec_')
+    for entry in report['emitted']:
+        assert f'function {entry["function"]}(' in script_text
+    for key in keys:
+        assert f'// --- Part: {key} ' in script_text
+    assert '  enclosure_housing_size: [0.36, 0.24, 0.16],' in script_text
+    assert inspect(session) == scene and bk(session, 'history')['data'] == source_history
+
+    rebuild = run_generated('enclosure-rebuild', out_path)
+    assert rebuild['result']['steps'] == 7
+    near(rebuild['dimensions'], scene['dimensions'], 1e-5, 'rebuild dimensions')
+    rebuilt_scene = inspect('enclosure-rebuild')
+    compare_inspections(scene, rebuilt_scene, 'enclosure rebuild')
+    rebuilt_history = bk('enclosure-rebuild', 'history')['data']
+    assert rebuilt_history['sequence'] == 2 and rebuilt_history['empty_start'] is True
+    assert [entry['operation']['kind'] for entry in rebuilt_history['ancestry']] == ['baseline', 'script']
+    assert rebuilt_history['ancestry'][1]['recorded'] is False
+    assert rebuilt_history['ancestry'][1]['gaps']
+    rebuild_previews = {
+        view: compare_preview('enclosure-rebuild', visual['images'][view], ENCLOSURE_PREVIEW, view)
+        for view in ENCLOSURE_PREVIEW['views']
+    }
+
+    edited_text = edit_enclosure_script(script_text)
+    edited_path = root / 'enclosure-edited.js'
+    edited_path.write_text(edited_text)
+    edited_hash = sha256(edited_path)
+
+    default = run_generated('enclosure-default', edited_path)
+    assert default['result']['steps'] == 7
+    default_scene = inspect('enclosure-default')
+    edited_label = 'Enclosure Housing (hand edited)'
+    housing_id = GEOMETRY + 'enclosure.housing'
+    default_items = parts(default_scene)
+    for key in keys:
+        source_item = items[GEOMETRY + key]
+        actual = default_items[GEOMETRY + key]
+        for field in ('id', 'name', 'parent', 'type', 'evaluated', 'triangles', 'geometry', 'issues'):
+            assert actual[field] == source_item[field], (key, field)
+        near_value(actual['bounds'], source_item['bounds'], 1e-5, key + '.bounds')
+        near_value(actual['matrix'], source_item['matrix'], 1e-5, key + '.matrix')
+        assert actual['label'] == (edited_label if key == 'enclosure.housing' else source_item['label'])
+    near(default_scene['dimensions'], scene['dimensions'], 1e-5, 'edited default dimensions')
+    default_previews = {
+        view: compare_preview('enclosure-default', visual['images'][view], ENCLOSURE_PREVIEW, view)
+        for view in ENCLOSURE_PREVIEW['views']
+    }
+
+    sizes = [
+        ('enclosure-size-a', ['enclosure_housing_width_scale=1.25',
+                              'enclosure_housing_height_scale=1.15'], 1.25, 1.15),
+        ('enclosure-size-b', ['enclosure_housing_width_scale=0.8',
+                              'enclosure_housing_height_scale=0.85'], 0.8, 0.85),
+    ]
+    size_results = {}
+    for size_session, overrides, width_scale, height_scale in sizes:
+        run_data = run_generated(size_session, edited_path, overrides)
+        assert run_data['result']['steps'] == 7
+        size_scene = inspect(size_session)
+        size_items = parts(size_scene)
+        housing = size_items[housing_id]
+        assert housing['label'] == edited_label
+        near(housing['dimensions'], [0.36 * width_scale, 0.24, 0.16 * height_scale], 1e-4,
+             f'{size_session} housing dimensions')
+        for key in keys:
+            if key == 'enclosure.housing':
+                continue
+            for field in ('label', 'parent', 'triangles', 'geometry', 'issues'):
+                assert size_items[GEOMETRY + key][field] == items[GEOMETRY + key][field], (
+                    size_session, key, field)
+            near_value(size_items[GEOMETRY + key]['bounds'], items[GEOMETRY + key]['bounds'],
+                       1e-5, f'{size_session}.{key}.bounds')
+        size_compare = compare_preview(size_session, visual['images']['front'],
+                                       ENCLOSURE_PREVIEW, 'front', changed=True)
+        size_results[size_session] = {'run': run_data, 'inspect': size_scene, 'compare': size_compare}
+
+    assert sha256(edited_path) == edited_hash
+    refused = bk(session, 'codegen', 'main', '--out', str(edited_path), error='OUTPUT_EXISTS')['error']
+    assert refused['code'] == 'OUTPUT_EXISTS'
+    assert sha256(edited_path) == edited_hash
+    assert inspect(session) == scene and bk(session, 'history')['data'] == source_history
+    bk(session, 'session', 'close')
+    return {
+        'inspect': scene, 'history': history, 'preview': visual, 'codegen': generated,
+        'rebuild': {
+            'run': rebuild, 'inspect': rebuilt_scene, 'history': rebuilt_history,
+            'previews': rebuild_previews,
+        },
+        'hand_edit': {
+            'path': str(edited_path), 'hash': edited_hash,
+            'default': {'run': default, 'inspect': default_scene, 'previews': default_previews},
+            'sizes': size_results,
+        },
+        'source_unchanged': True,
     }
 
 
@@ -375,11 +693,97 @@ def vase(root):
     assert rejected['details']['preview_kind'] == 'section'
     assert rejected['details']['pickable'] is False
     assert bk(session, 'history')['data']['sequence'] == 2
+
+    source_history = bk(session, 'history')['data']
+    out_path = root / 'vase.js'
+    generated = codegen(session, 'main', out_path)
+    assert generated['written'] is True and Path(generated['out']).is_file()
+    assert generated['branch'] == 'main' and generated['empty_start'] is True
+    assert generated['source'] == {'kind': 'branch', 'name': 'main'}
+    report = generated['report']
+    assert report['schema'] == 'bk.codegen.report/1'
+    assert report['status'] == 'complete' and report['complete'] is True
+    assert report['empty_start'] is True and report['branch'] == 'main' and report['tip_branch'] == 'main'
+    assert report['tip'] == 'rev-000002'
+    assert len(report['emitted']) == 1 and report['emitted'][0]['kind'] == 'geometry'
+    assert report['emitted'][0]['action'] == 'revolve'
+    assert report['omitted'] == [] and report['warnings'] == []
+    script_text = out_path.read_text()
+    assert '// Status: complete (complete=true, empty_start=true); emitted steps: 1; omitted revisions: 0' in script_text
+    assert script_text.count('return await bkMain();') == 1
+    assert script_text.index('const bkDefaults = {') < script_text.index('function bkGeometrySpec_')
+    assert f'function {report["emitted"][0]["function"]}(' in script_text
+    assert '// --- Part: vase.body ' in script_text
+    assert '  vase_body_label: "Hollow Vase",' in script_text
+    assert inspect(session) == scene and bk(session, 'history')['data'] == source_history
+
+    rebuild = run_generated('vase-rebuild', out_path)
+    assert rebuild['result']['steps'] == 1
+    near(rebuild['dimensions'], scene['dimensions'], 1e-5, 'vase rebuild dimensions')
+    rebuilt_scene = inspect('vase-rebuild')
+    compare_inspections(scene, rebuilt_scene, 'vase rebuild')
+    rebuild_previews = {
+        view: compare_preview('vase-rebuild', visual['images'][view], VASE_PREVIEW, view)
+        for view in VASE_PREVIEW['views']
+    }
+    glb = root / 'vase.glb'
+    bk(session, 'export', str(glb))
+    assert glb.is_file() and glb.stat().st_size > 1000
+    assert inspect(session) == scene and bk(session, 'history')['data'] == source_history
     bk(session, 'session', 'close')
     return {
         'blend': str(blend), 'inspect': scene, 'history': history,
         'preview': visual, 'picking': top, 'center': center, 'rim': rim,
         'section': section, 'picking_dir': str(out_dir),
+        'codegen': generated,
+        'rebuild': {'run': rebuild, 'inspect': rebuilt_scene, 'previews': rebuild_previews},
+        'glb': str(glb),
+    }
+
+
+def import_only(root, glb):
+    session = 'imported'
+    bk(session, 'session', 'reset')
+    bk(session, 'import', str(glb))
+    scene = inspect(session)
+    assert scene['parts']
+    history = bk(session, 'history')['data']
+    assert history['sequence'] == 2 and history['pending'] == []
+    ancestry = history['ancestry']
+    assert [entry['operation']['kind'] for entry in ancestry] == ['baseline', 'import']
+    assert ancestry[1]['recorded'] is True
+    assert ancestry[1]['operation']['params']['action'] == 'import'
+    assert Path(ancestry[1]['operation']['params']['path']).resolve() == glb.resolve()
+
+    out_path = root / 'imported.js'
+    assert not out_path.exists()
+    generated = codegen(session, 'main', out_path)
+    assert generated['written'] is False and generated['out'] is None
+    assert generated['branch'] == 'main' and generated['empty_start'] is True
+    assert generated['source'] == {'kind': 'branch', 'name': 'main'}
+    report = generated['report']
+    assert report['schema'] == 'bk.codegen.report/1'
+    assert report['status'] == 'nothing' and report['complete'] is False
+    assert report['empty_start'] is True and report['emitted'] == []
+    assert len(report['omitted']) == 1
+    omission = report['omitted'][0]
+    assert omission['kind'] == 'import' and omission['action'] == 'import'
+    assert omission['reason_code'] == 'external_import'
+    assert omission['sequence'] == 2 and omission['blocked_by'] == []
+    assert len(report['warnings']) == 1 and 'external import' in report['warnings'][0]
+    assert not out_path.exists()
+
+    sentinel = root / 'imported-existing.js'
+    sentinel.write_text('// keep existing\n')
+    again = codegen(session, 'main', sentinel)
+    assert again['written'] is False and again['out'] is None
+    assert again['report']['status'] == 'nothing'
+    assert sentinel.read_text() == '// keep existing\n'
+    assert inspect(session) == scene and bk(session, 'history')['data'] == history
+    bk(session, 'session', 'close')
+    return {
+        'inspect': scene, 'history': history, 'codegen': generated,
+        'existing_preserved': True,
     }
 
 
@@ -446,10 +850,16 @@ def modeling(root):
     assert doctor['version']['found'] == '0.7.5'
     assert doctor['version']['matches'] is True
     assert doctor['release_gate']['satisfied'] is True
+    mixed_evidence = mixed(root)
+    enclosure_evidence = enclosure(root)
+    vase_evidence = vase(root)
+    imported_evidence = import_only(root, Path(vase_evidence['glb']))
     evidence = {
         'baku': doctor['version'],
-        'enclosure': enclosure(root),
-        'vase': vase(root),
+        'mixed': mixed_evidence,
+        'enclosure': enclosure_evidence,
+        'vase': vase_evidence,
+        'imported': imported_evidence,
         'probe': probe(root),
     }
     (root / 'modeling-evidence.json').write_text(json.dumps(evidence, indent=2) + '\n')
