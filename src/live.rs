@@ -50,6 +50,8 @@ fn publish(
             crate::modeling::check_live(
                 adapter,
                 session,
+                config.force_no_start,
+                &store,
                 &record,
                 &inspect_scene(adapter, session)?,
             )?;

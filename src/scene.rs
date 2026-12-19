@@ -142,29 +142,38 @@ pub(crate) fn save_copy(adapter: &BaAdapter, session: &str, path: &Path) -> Resu
     Ok(())
 }
 
+pub(crate) fn with_copy<T>(
+    adapter: &BaAdapter,
+    blend: &Path,
+    run: impl FnOnce(&BaAdapter, &str) -> Result<T, BkError>,
+) -> Result<T, BkError> {
+    let runtime = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
+    let isolated = BaAdapter::new(adapter.path.clone(), runtime.path().to_owned());
+    let opened = sync_mutation(&isolated, "x", "session.open", json!({"path":blend}), false);
+    let result = opened.and_then(|_| run(&isolated, "x"));
+    let closed = sync_mutation(&isolated, "x", "session.shutdown", json!({}), true);
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
 pub(crate) fn export_copy(
     adapter: &BaAdapter,
     blend: &Path,
     dest: &Path,
 ) -> Result<Value, BkError> {
-    let runtime = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
-    let isolated = BaAdapter::new(adapter.path.clone(), runtime.path().to_owned());
     let staging =
         tempfile::tempdir_in(dest.parent().unwrap()).map_err(|e| io_error(e.to_string()))?;
     let output = staging.path().join("asset.glb");
-    let result = (|| {
-        sync_mutation(&isolated, "x", "session.open", json!({"path":blend}), false)?;
+    let mut report = with_copy(adapter, blend, |isolated, session| {
         script_result(sync_mutation(
-            &isolated,
-            "x",
+            isolated,
+            session,
             "script.run",
             json!({"code":GLB,"params":{"action":"export","path":output}}),
             true,
         )?)
-    })();
-    let closed = sync_mutation(&isolated, "x", "session.shutdown", json!({}), true);
-    let mut report = result?;
-    closed?;
+    })?;
     if report["action"] != "export" || !output.is_file() {
         return Err(BkError::state(
             "EXPORT_FAILED",

@@ -170,7 +170,7 @@ bk --session imported inspect
 
 ## History, branches, and freeform work
 
-Every successful modeling command publishes an immutable revision in `$BK_HOME/scenes/<session>/`. The first modeling command on a scene first publishes a baseline revision (`operation.kind: "baseline"`, `recorded: false`) and then the operation. Each revision stores its operation metadata, a `.blend` copy, and inspection evidence; validation failures publish nothing.
+Every successful modeling edit publishes an immutable revision in `$BK_HOME/scenes/<session>/` with operation metadata, a `.blend` copy and inspection evidence. The CLI checks arguments such as seat width before creating the initial baseline (`operation.kind: "baseline"`, `recorded: false`). A first edit rejected by Blender can leave this recovery point, but never a recorded edit. Read `bk history` for the current sequence before retrying.
 
 `bk history` reads the store without starting a session and reports `head`, `sequence`, `branch`, `branches` (the latest revision per branch), `pending`, and active `ancestry`. Each ancestry entry includes `revision`, `parent`, `branch`, `operation`, `recorded`, `dimensions`, `changed` part IDs, and `removed` part IDs. `recorded` is `false` for baseline revisions and for sync revisions that record out-of-band changes. Undone revisions and revisions on other branches are excluded from active ancestry.
 
@@ -195,7 +195,9 @@ Freeform work stays on its branch: `bk edit`, `bk label`, `bk import`, and synce
 
 ## Safe recovery
 
-Validation failures happen before publication. On a running chair session, for example, `bk --session chair-demo edit transform baku-kit/chair/v1/object/seat.cushion '{"scale":0}'` returns exit 2 `INVALID_OPTION` and leaves the scene and history unchanged.
+On a running chair session, `bk --session chair-demo edit transform baku-kit/chair/v1/object/seat.cushion '{"scale":0}'` returns exit 2 `INVALID_OPTION` and leaves the scene and history unchanged.
+
+After reopening a saved scene, Baku Kit checks for changes to materials and custom properties as well as geometry. If the revision's temporary snapshot is gone, it compares a copy of the live scene against the stored `.blend` in a disposable session. Omit `--no-start` for this check. If you see `UNTRACKED_CHANGES`, inspect the scene and use `bk sync` to preserve it before switching branches or undoing an edit.
 
 Use `bk undo` to roll back published modeling revisions; it moves the branch head to an ancestor and removes undone steps from active ancestry. Use temporary snapshots as a guard before native scripts or risky experiments:
 

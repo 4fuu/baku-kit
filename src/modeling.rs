@@ -129,6 +129,7 @@ fn check_selection(report: &Value) -> Result<(), BkError> {
 struct Scene<'a> {
     adapter: &'a BaAdapter,
     session: &'a str,
+    no_start: bool,
     store: HistoryStore,
     lock: WriterLock,
 }
@@ -264,20 +265,6 @@ impl Scene<'_> {
         Ok(out)
     }
 
-    fn datablocks_changed(adapter: &BaAdapter, session: &str, id: &str) -> Result<bool, BkError> {
-        let info = sync_read(adapter, session, "session.info", json!({}))?;
-        if !info["snapshots"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["name"] == id))
-        {
-            return Ok(false);
-        }
-        let diff = sync_read(adapter, session, "snapshot.diff", json!({"name":id}))?;
-        Ok(["added", "changed", "removed"]
-            .iter()
-            .any(|key| diff["summary"][*key] != 0))
-    }
-
     fn apply(&self, command: Model, expected: Option<u64>) -> Result<Value, BkError> {
         let mut head = self.store.head()?;
         if expected.is_some_and(|n| n != head.sequence) {
@@ -387,16 +374,27 @@ impl Scene<'_> {
         }
         if let Some(rev) = &head.head {
             let record = self.store.revision(rev)?;
-            check_live(self.adapter, self.session, &record, &live)?;
-        } else {
-            head = self.capture(
-                &head,
+            check_live(
+                self.adapter,
+                self.session,
+                self.no_start,
+                &self.store,
+                &record,
+                &live,
+            )?;
+        }
+        let baseline = |head: &Head| {
+            if head.head.is_some() {
+                return Ok(head.clone());
+            }
+            self.capture(
+                head,
                 json!({"kind":"baseline"}),
                 live,
                 vec![Gap::external("Initial scene")],
                 &request_id(),
-            )?;
-        }
+            )
+        };
         let kind = command.name();
         let labels = |spec: &str| parse_json_object(spec, "labels", &mut false);
         let glb = include_str!("../scripts/glb.js");
@@ -460,10 +458,15 @@ impl Scene<'_> {
                     self.check_out(&head, Model::Branch { name, from })?;
                     head = self.store.head()?;
                 }
-                self.edit(&head, kind, include_str!("../scripts/chair.js"), params)
+                self.edit(
+                    &baseline(&head)?,
+                    kind,
+                    include_str!("../scripts/chair.js"),
+                    params,
+                )
             }
             Model::Backrest { angle } => self.edit(
-                &head,
+                &baseline(&head)?,
                 kind,
                 include_str!("../scripts/backrest.js"),
                 json!({"backrest_angle":angle}),
@@ -482,7 +485,7 @@ impl Scene<'_> {
                 }
                 params["action"] = action.into();
                 params["target"] = target.into();
-                self.edit(&head, kind, EDIT, params)
+                self.edit(&baseline(&head)?, kind, EDIT, params)
             }
             Model::Import { path, labels: spec } => {
                 let path = resolve_existing_path(&path)?;
@@ -495,20 +498,18 @@ impl Scene<'_> {
                 }
                 let labels = spec.as_deref().map(labels).transpose()?;
                 self.edit(
-                    &head,
+                    &baseline(&head)?,
                     kind,
                     glb,
                     json!({"action":"import","path":path,"labels":labels}),
                 )
             }
-            Model::Label { labels: spec } => self.edit(
-                &head,
-                kind,
-                glb,
-                json!({"action":"label","labels":labels(&spec)?}),
-            ),
+            Model::Label { labels: spec } => {
+                let params = json!({"action":"label","labels":labels(&spec)?});
+                self.edit(&baseline(&head)?, kind, glb, params)
+            }
             Model::Switch { .. } | Model::Branch { .. } | Model::Undo { .. } => {
-                self.check_out(&head, command)
+                self.check_out(&baseline(&head)?, command)
             }
             Model::History | Model::Sync { .. } | Model::Select { .. } => unreachable!(),
         }
@@ -518,12 +519,38 @@ impl Scene<'_> {
 pub(crate) fn check_live(
     adapter: &BaAdapter,
     session: &str,
+    no_start: bool,
+    store: &HistoryStore,
     record: &crate::history::RevisionRecord,
     live: &Value,
 ) -> Result<(), BkError> {
-    if record.inspection != *live
-        || Scene::datablocks_changed(adapter, session, &record.request_id)?
-    {
+    let changed = || -> Result<bool, BkError> {
+        let id = &record.request_id;
+        let info = sync_read(adapter, session, "session.info", json!({}))?;
+        let diff = if info["snapshots"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["name"] == *id))
+        {
+            sync_read(adapter, session, "snapshot.diff", json!({"name":id}))?
+        } else {
+            if no_start {
+                return Err(BkError::state("NO_START", "Checking a reopened scene requires a disposable session. Retry without --no-start."));
+            }
+            let temp = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
+            let copy = temp.path().join("live.blend");
+            crate::scene::save_copy(adapter, session, &copy)?;
+            let published = store.blend_path(&record.revision)?;
+            crate::scene::with_copy(adapter, &published, |isolated, name| {
+                sync_mutation(isolated, name, "snapshot.save", json!({"name":id}), true)?;
+                sync_mutation(isolated, name, "session.open", json!({"path":copy}), true)?;
+                sync_read(isolated, name, "snapshot.diff", json!({"name":id}))
+            })?
+        };
+        Ok(["added", "changed", "removed"]
+            .iter()
+            .any(|key| diff["summary"][*key] != 0))
+    };
+    if record.inspection != *live || changed()? {
         return Err(BkError::state("UNTRACKED_CHANGES", "Live scene differs from its published revision. Inspect it and run `bk sync` to preserve changes.")
             .fix_hint("Inspect the scene and run `bk sync` to preserve the changes before editing."));
     }
@@ -535,6 +562,7 @@ pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandRes
         let scene = Scene {
             adapter,
             session,
+            no_start: config.force_no_start,
             lock: acquire_writer_lock(config, session, None)?,
             store: HistoryStore::open(config, session)?,
         };

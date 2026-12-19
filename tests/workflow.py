@@ -7,8 +7,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def run(*args, error=None):
-    process = subprocess.run([os.getenv('BK', 'bk'), '--json', *args], stdout=subprocess.PIPE)
+def run(*args, error=None, script=None):
+    process = subprocess.run([os.getenv('BK', 'bk'), '--json', *args], stdout=subprocess.PIPE,
+                             input=script, text=True)
     result = json.loads(process.stdout)
     assert result['ok'] == (error is None) == (process.returncode == 0), result.get('error')
     if error:
@@ -37,7 +38,9 @@ def workflow(root):
     run('session', 'reset')
     run('viewer', '--refresh')
     assert not frame()['glb']
-    run('chair', '--seat-width', '0.4')
+    run('chair', '--seat-width', '0.2', error='INVALID_ARGUMENT')
+    assert run('history')['data']['sequence'] == 0
+    run('--expect-sequence', '0', 'chair', '--seat-width', '0.4')
     initial = parts(0.4)
     reference = run('compare', image, '--view', 'right', '--resolution', '128',
                     '--samples', '1', '--opacity', '0.35')['data']
@@ -77,6 +80,19 @@ def workflow(root):
     run('session', 'close')
     run('session', 'open', root / 'chair.blend')
     assert parts(0.4) == initial
+    run('switch', 'wide')
+    run('switch', 'main')
+    note = 'D.objects.get("BK_Chair_Root")["designer_note"]'
+    run('script', '-', script=f'{note} = "keep me";')
+    run('switch', 'wide', error='UNTRACKED_CHANGES')
+    run('sync')
+    run('switch', 'wide')
+    run('switch', 'main')
+    assert run('script', '-', script=f'return {note};')['data']['result'] == 'keep me'
+    run('session', 'close')
+    run('session', 'open', root / 'chair.blend')
+    run('undo', error='UNTRACKED_CHANGES')
+    run('sync')
     run('export', root / 'chair.glb')
     run('session', 'reset')
     assert frame()['error']
