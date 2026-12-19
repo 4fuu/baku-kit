@@ -30,7 +30,7 @@ esac
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bk-render-test.XXXXXX")"
 RT="$WORK/runtime"
-mkdir -p "$RT" "$WORK/fixture" "$WORK/fixture-src" "$WORK/renders" "$WORK/hdri"
+mkdir -p "$RT" "$WORK/fixture" "$WORK/fixture-src" "$WORK/black-src" "$WORK/renders" "$WORK/hdri"
 SESSIONS=""
 KEEP="${KEEP:-0}"
 cleanup() {
@@ -76,11 +76,15 @@ tree_hash() {
 }
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
-fresh_import() {
-  local session="$1"
+fresh_import_glb() {
+  local session="$1" glb="$2"
   ba_session "$session" session.reset --width 64 --height 64 >/dev/null
   ba_session "$session" script.run --path "$GLB_JS" \
-    --params "{\"action\":\"import\",\"path\":\"$FIXTURE_GLB\"}" >/dev/null
+    --params "{\"action\":\"import\",\"path\":\"$glb\"}" >/dev/null
+}
+
+fresh_import() {
+  fresh_import_glb "$1" "$FIXTURE_GLB"
 }
 
 # Run scripts/render.js on an already-imported fresh session and save its result.
@@ -236,11 +240,11 @@ def image_info(path, transparent):
     if transparent:
         need(color_type == 6, path + ": transparent render must be RGBA")
         alpha = [data[i * bpp + 3] for i in range(total)]
-        need(min(alpha) == 0 and max(alpha) == 255, path + ": alpha range")
+        need(min(alpha) == 0, path + ": transparent render has no transparent border")
         transparent_pixels = sum(a == 0 for a in alpha)
-        opaque_pixels = sum(a == 255 for a in alpha)
+        subject_pixels = sum(a > 0 for a in alpha)
         need(transparent_pixels >= max(16, total // 100), path + ": no transparent background")
-        need(opaque_pixels >= max(16, total // 1000), path + ": no opaque subject")
+        need(subject_pixels >= max(16, total // 1000), path + ": no visible subject coverage")
         border_bad = 0
         border_total = 0
         for x in range(width):
@@ -260,6 +264,7 @@ def image_info(path, transparent):
         need(min(xs) >= 1 and min(ys) >= 1 and max(xs) <= width - 2 and max(ys) <= height - 2,
              path + ": subject clipped")
         return {"sha256": digest, "transparent_pixels": transparent_pixels,
+                "subject_pixels": subject_pixels, "alpha_max": max(alpha),
                 "border_transparent": True}
     need(color_type in (2, 6), path + ": expected RGB/RGBA PNG")
     if color_type == 6:
@@ -352,7 +357,9 @@ def check_capture(args):
          culling["applied_in_all_shots"] is True and
          culling["source_materials_restored"] is True, "culling report")
     contract_ids = sorted(n["bk_id"] for n in result["asset_contract"]["nodes"])
-    need(contract_ids == ["far", "mid", "near"], "contract node ids %r" % contract_ids)
+    expected_contract_ids = sorted(x for x in args.contract_ids.split(",") if x)
+    need(contract_ids == expected_contract_ids,
+         "contract node ids %r != %r" % (contract_ids, expected_contract_ids))
     target = result["target"]
     if args.target:
         need(target["id"] == args.target and target["selection"] == "explicit",
@@ -560,6 +567,28 @@ def cmd_dof(args):
     print("ok dof blue-edge near_low=%.3f far_low=%.3f near_high=%.3f" % (near, far, high))
 
 
+def cmd_transparent(args):
+    width, height, color_type, data, _ = decode_png(args.path)
+    need(color_type == 6, args.path + ": expected RGBA PNG")
+    alpha = [data[i * 4 + 3] for i in range(width * height)]
+    subject = [i for i, a in enumerate(alpha) if a > 0]
+    need(min(alpha) == 0 and len(subject) >= max(16, width * height // 1000),
+         "transparent fixture has no subject")
+    if args.kind == "semi":
+        need(max(alpha) < 255 and all(alpha[i] < 255 for i in subject),
+             "semi-transparent fixture unexpectedly has opaque pixels")
+        semi = sum(0 < a < 255 for a in alpha)
+        need(semi >= max(16, width * height // 1000),
+             "semi-transparent fixture has too few translucent pixels")
+        print("ok semi-transparent subject pixels=%d alpha_max=%d" % (len(subject), max(alpha)))
+    else:
+        need(max(alpha) == 255, "black silhouette fixture has no opaque subject")
+        need(all(data[i * 4] == 0 and data[i * 4 + 1] == 0 and data[i * 4 + 2] == 0
+                 for i in subject), "black silhouette fixture has non-black subject pixels")
+        print("ok pure-black silhouette pixels=%d isolated=%d" %
+              (len(subject), alpha.count(0)))
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -580,6 +609,7 @@ def main():
     c.add_argument("--target")
     c.add_argument("--hdri", action="store_true")
     c.add_argument("--transparent", action="store_true")
+    c.add_argument("--contract-ids", default="far,mid,near")
     c.set_defaults(func=cmd_capture)
 
     d = sub.add_parser("diff")
@@ -593,6 +623,11 @@ def main():
     f.add_argument("far_sharp")
     f.add_argument("high_fstop")
     f.set_defaults(func=cmd_dof)
+
+    t = sub.add_parser("transparent")
+    t.add_argument("path")
+    t.add_argument("--kind", choices=["semi", "black"], required=True)
+    t.set_defaults(func=cmd_transparent)
 
     args = p.parse_args()
     try:
@@ -645,6 +680,28 @@ return {
   objects: sc.objects.length,
   dims: [["near", 0.38], ["mid", 0.32], ["far", 0.34]],
 };
+JS
+
+cat > "$WORK/build_black.js" <<'JS'
+const sc = C.scene;
+sc.unit_settings.system = "METRIC";
+sc.unit_settings.scale_length = 1.0;
+bpy.ops.mesh.primitive_cube_add({ size: 1.0, location: [0.0, 0.0, 0.5] });
+const ob = C.active_object;
+ob.name = "silhouette";
+ob["bk_id"] = "silhouette";
+ob["bk_label"] = "silhouette";
+const mat = D.materials.new("BlackMat");
+mat.use_nodes = true;
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [0, 0, 0, 1];
+bsdf.inputs.get("Roughness").default_value = 1.0;
+bsdf.inputs.get("Metallic").default_value = 0.0;
+const spec = bsdf.inputs.get("Specular IOR Level") || bsdf.inputs.get("Specular");
+if (spec) spec.default_value = 0.0;
+ob.data.materials.append(mat);
+C.view_layer.update();
+return { objects: sc.objects.length };
 JS
 
 cat > "$WORK/probe_source_light.js" <<'JS'
@@ -707,6 +764,55 @@ PY
 FIXTURE_TREE_BEFORE="$(tree_hash "$WORK/fixture-src")"
 FIXTURE_GLB_SHA="$(sha_of "$FIXTURE_GLB")"
 HDRI_SHA="$(sha_of "$HDRI")"
+
+# Translucent chair-like GLB: every material uses BLEND, alpha 0.15, doubleSided true.
+python3 - "$FIXTURE_GLB" "$WORK/fixture/transparent.glb" <<'PY'
+import json, struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+raw = open(src, "rb").read()
+magic, version, total = struct.unpack_from("<III", raw, 0)
+assert magic == 0x46546C67 and version == 2 and total == len(raw)
+json_len, json_type = struct.unpack_from("<II", raw, 12)
+assert json_type == 0x4E4F534A and json_len <= len(raw) - 20
+doc = json.loads(raw[20:20 + json_len])
+rest = raw[20 + json_len:]
+assert len(doc.get("materials", [])) == 3
+doc["materials"] = [{
+    "doubleSided": True,
+    "alphaMode": "BLEND",
+    "pbrMetallicRoughness": {
+        "baseColorFactor": [1, 0, 0, 0.15],
+        "metallicFactor": 0,
+        "roughnessFactor": 1,
+    },
+} for _ in doc["materials"]]
+body = json.dumps(doc, separators=(",", ":")).encode()
+body += b" " * ((4 - len(body) % 4) % 4)
+chunk = struct.pack("<II", len(body), 0x4E4F534A) + body + rest
+open(dst, "wb").write(struct.pack("<III", 0x46546C67, 2, 12 + len(chunk)) + chunk)
+PY
+
+# Pure-black opaque silhouette fixture for transparent-background acceptance.
+ba_session build session.reset --width 64 --height 64 >/dev/null
+ba_session build script.run --path "$WORK/build_black.js" > "$WORK/build-black.json"
+save_result "$WORK/build-black.json" "$WORK/build-black.result.json"
+python3 - "$WORK/build-black.result.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["objects"] == 1, r
+PY
+ba_session build session.save --path "$WORK/black-src/source.blend" >/dev/null
+cp "$WORK/black-src/source.blend" "$WORK/black-export.blend"
+ba_session build session.reset --width 64 --height 64 >/dev/null
+ba_session build session.open --path "$WORK/black-export.blend" >/dev/null
+ba_session build script.run --path "$GLB_JS" \
+  --params "{\"action\":\"export\",\"path\":\"$WORK/fixture/black.glb\"}" > "$WORK/export-black.json"
+save_result "$WORK/export-black.json" "$WORK/export-black.result.json"
+python3 - "$WORK/export-black.result.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["action"] == "export" and [p["id"] for p in r["parts"]] == ["silhouette"], r
+PY
 
 # Multi-view positive: 3 views in one isolated reopen, distinct cameras/images.
 fresh_import render
@@ -839,6 +945,21 @@ expect_render_error render "$WORK/neg-transparent-flag" \
   "{\"action\":\"render\",\"glb\":\"$FIXTURE_GLB\",\"out_dir\":\"$WORK/neg-transparent-flag\",\"mode\":\"review\",\"resolution\":64,\"samples\":1,\"views\":[\"front\"],\"transparent_background\":\"yes\"}" \
   "params.transparent_background must be a boolean"
 [ -z "$(ls -A "$WORK/neg-transparent-flag")" ] || fail "bad transparency flag wrote outputs"
+
+log "2b. Transparent background accepts semi-transparent and pure-black subjects"
+fresh_import_glb translucent "$WORK/fixture/transparent.glb"
+P="$(json_params action render glb "$WORK/fixture/transparent.glb" out_dir "$WORK/translucent" mode review resolution 128 samples 16 seed 1 views front transparent_background true)"
+run_render translucent "$WORK/translucent" "$P" "$WORK/translucent.json"
+python3 "$WORK/check_render.py" capture "$WORK/translucent.json" "$WORK/translucent" \
+  --mode review --resolution 128 --samples 16 --seed 1 --views front --transparent
+python3 "$WORK/check_render.py" transparent "$WORK/translucent/front.png" --kind semi
+
+fresh_import_glb silhouette "$WORK/fixture/black.glb"
+P="$(json_params action render glb "$WORK/fixture/black.glb" out_dir "$WORK/black_silhouette" mode review resolution 64 samples 4 seed 1 views front transparent_background true)"
+run_render silhouette "$WORK/black_silhouette" "$P" "$WORK/black_silhouette.json"
+python3 "$WORK/check_render.py" capture "$WORK/black_silhouette.json" "$WORK/black_silhouette" \
+  --mode review --resolution 64 --samples 4 --seed 1 --views front --transparent --contract-ids silhouette
+python3 "$WORK/check_render.py" transparent "$WORK/black_silhouette/front.png" --kind black
 
 log "3. Review/final quality, batch/turntable, target framing, source isolation and output protection"
 P="$(json_params action render glb "$FIXTURE_GLB" out_dir "$WORK/review_default" mode review views front)"
@@ -974,7 +1095,15 @@ if [[ -n "${BK:-}" ]]; then
   "$BK" --json studio "$FIXTURE_GLB" --out "$WORK/cli-final" --mode final --resolution 1024 --samples 16 --seed 1 --views front > "$WORK/cli-final.json"
   jq -e '.ok == true and .data.mode == "final" and .data.quality.final_delivery_floor == true and .data.shots[0].readback.non_empty == true and .data.checks.outputs_published_and_read_back == true' "$WORK/cli-final.json" >/dev/null || fail "CLI final evidence wrong"
   [[ -f "$WORK/cli-final/final/renders/front.png" ]] || fail "CLI final output missing"
-  echo "ok wrapper CLI review/final and OUTPUT_EXISTS"
+  "$BK" --json studio "$WORK/fixture/transparent.glb" --out "$WORK/cli-translucent" --mode review --resolution 128 --samples 16 --seed 1 --views front --transparent-background > "$WORK/cli-translucent.json"
+  jq -e '.ok == true and .data.mode == "review" and .data.shots[0].readback.non_empty == true and .data.shots[0].readback.opaque_pixels == 0 and (.data.shots[0].readback.semi_transparent_pixels > 0) and .data.shots[0].readback.border_transparent_fraction >= 0.95 and .data.checks.transparent_policy_verified == true and .data.checks.outputs_published_and_read_back == true' "$WORK/cli-translucent.json" >/dev/null \
+    || fail "CLI translucent transparent-background evidence wrong"
+  [[ -f "$WORK/cli-translucent/review/renders/front.png" ]] || fail "CLI translucent output missing"
+  "$BK" --json studio "$WORK/fixture/black.glb" --out "$WORK/cli-black" --mode review --resolution 64 --samples 4 --seed 1 --views front --transparent-background > "$WORK/cli-black.json"
+  jq -e '.ok == true and .data.shots[0].readback.non_empty == true and .data.shots[0].readback.unique_colors == 1 and .data.shots[0].readback.luma_max == 0 and .data.shots[0].readback.opaque_pixels > 0 and .data.checks.transparent_policy_verified == true' "$WORK/cli-black.json" >/dev/null \
+    || fail "CLI pure-black silhouette evidence wrong"
+  [[ -f "$WORK/cli-black/review/renders/front.png" ]] || fail "CLI black silhouette output missing"
+  echo "ok wrapper CLI review/final, translucent/black transparency and OUTPUT_EXISTS"
 fi
 
 printf 'ok: render focal/DOF/multi-view, studio/three-point lighting, HDRI, transparent background, review/final, batch/turntable, isolation and output guards passed\n'

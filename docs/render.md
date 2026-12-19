@@ -82,6 +82,8 @@ Raw GLB checks are the same strict contract as the product capture: unique non-e
 
 HDRI files are read into memory, copied to the private work directory and loaded as `BK_Studio_Render_HDRI`. The source HDRI is hashed before and after and must stay unchanged. Invalid extension, unreadable file or Baku load failure rejects the render before output publication.
 
+Transparent background renders use RGBA PNG with `film_transparent` enabled. Readback accepts a subject whose coverage is at least `max(16, pixels / 1000)` pixels with `alpha > 0`, with transparent margins of at least one pixel, at least `max(16, pixels / 100)` transparent pixels, an `alpha == 0` border fraction of at least `0.95`, and `alpha_min == 0`. The subject may be entirely semi-transparent, so no fully opaque pixel is required, and a pure-black silhouette is valid even with one RGB color and zero luma variation. A fully transparent frame or an isolated stray alpha speck is still rejected as `TRANSPARENT_BACKGROUND_FAILED`. The fixed product capture keeps its separate opaque-only policy.
+
 ## Isolation, outputs and evidence
 
 A render runs in a private temporary runtime and a fresh reset Baku session. The already-read GLB bytes are copied to `work/input.glb` and imported with `scripts/glb.js`; the original GLB is never opened for writing. `scripts/render.js` runs on that reused session and restores helpers, culling overrides, source lights, camera, world and render settings before returning. Rust compares scene inspection and datablock fingerprints before and after, re-hashes the source GLB and HDRI, and fails with `SCENE_NOT_RESTORED` or `SOURCE_CHANGED` on mismatch.
@@ -136,7 +138,7 @@ KEEP=1 BK_BA=/path/to/ba tests/render_studio.sh
 BK_BA=/path/to/ba BK=/path/to/bk tests/render_studio.sh   # also exercises wired CLI
 ```
 
-The test builds a three-depth cube fixture (`near`, `mid`, `far`, each with a distinct opaque material), exports it through `scripts/glb.js`, and renders it in fresh isolated sessions. It covers positive and negative cases for multi-view, focal length, lens/DOF bounds, DOF focus behavior, studio vs three-point lighting, HDRI loading and source hash preservation, transparent RGBA background, review/final quality floors, batch plus turntable output, explicit target framing, source-light muting and restoration, stale output protection, empty scenes, source tree/GLB/HDRI immutability, reopened scene restoration and optional CLI wiring.
+The test builds a three-depth cube fixture (`near`, `mid`, `far`, each with a distinct opaque material), exports it through `scripts/glb.js`, and renders it in fresh isolated sessions. It also derives a translucent BLEND fixture and builds a pure-black silhouette fixture for transparent-background acceptance. It covers positive and negative cases for multi-view, focal length, lens/DOF bounds, DOF focus behavior, studio vs three-point lighting, HDRI loading and source hash preservation, transparent RGBA backgrounds including semi-transparent and black subjects, review/final quality floors, batch plus turntable output, explicit target framing, source-light muting and restoration, stale output protection, empty scenes, source tree/GLB/HDRI immutability, reopened scene restoration and optional CLI wiring.
 
 Representative measured results at `192 px`, seed `1`:
 
@@ -145,14 +147,14 @@ Representative measured results at `192 px`, seed `1`:
 - DOF `f/0.5` focus `near` vs `far` gave focus distances `1.861 m` and `3.101 m`; blue-edge blur gradient was `5.501` (`near`, `f/0.5`), `9.665` (`far`, `f/0.5`) and `12.253` (`near`, `f/22`), confirming the sharp far edge and off-focus blur.
 - Studio AREA lighting vs three-point SUN lighting changed the front image by mean `12.376`.
 - Adding the synthetic 8x4 HDRI changed the front image by mean `115.108`; the source `.hdr` hash was unchanged.
-- Transparent background produced RGBA color type 6 with transparent border pixels and an opaque subject.
+- Transparent background produced RGBA color type 6 with transparent border pixels and an opaque subject. A chair-like BLEND fixture (`baseColorFactor` alpha `0.15`, `doubleSided: true`) at `128 px / 16 samples` passed with `3,030` semi-transparent subject pixels, `alpha_max = 151` and no opaque pixels. A pure-black opaque silhouette at `64 px / 4 samples` passed with `3,283` subject pixels, one unique color and zero luma. A fully transparent frame and an isolated alpha speck are rejected.
 - Batch `front,right` plus 4-frame turntable produced six distinct images with equal orbit distances; review defaults (`512`/`8`) and final (`1024`/`16`) matched their evidence.
 
-Rust checks in a temporary wired checkout (`pub mod studio` plus the CLI command): `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked studio` passed all 15 studio tests (10 existing product/helper tests plus 5 renderer tests). The optional wrapper block passed `bk studio` review and final runs, verified `bk.studio.render/1` evidence and published readback, refused a repeat with exit `5`/`OUTPUT_EXISTS` without modifying files, and rejected a final below its floor without creating output.
+Rust checks with the CLI module wired (`mod studio;` plus the `studio` command): `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed, and `cargo test --locked studio` passed all 16 studio tests (10 existing product/helper tests plus 6 renderer tests). The optional wrapper block passed `bk studio` review and final runs, verified `bk.studio.render/1` evidence and published readback, refused a repeat with exit `5`/`OUTPUT_EXISTS` without modifying files, rejected a final below its floor without creating output, and accepted translucent and pure-black transparent-background renders.
 
 ## Current limits
 
-- Shared CLI, delivery staging and product profile wiring remain outside this module; the module compiles and was exercised through temporary scratch wiring only.
+- Shared CLI, delivery staging and product profile wiring remain outside this module.
 - Output is square PNG; batch and turntable are sequential and do not parallelize across frames. GPU rendering and `.exr` output are not supported.
 - HDRI is merged only as the world background environment; it does not replace or participate in the three-point/studio light rig.
 - The fixed product evidence API (`render_product`, `bk.studio/1`, material A/B and masks) is unchanged and documented separately in [studio.md](studio.md). General renders do not create the product material-comparison files.

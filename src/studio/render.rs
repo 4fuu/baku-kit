@@ -883,14 +883,11 @@ fn analyze_render_png(
     });
     let min_subject = (total as u64 / 1000).max(16);
     let non_empty = if expected_transparent {
-        alpha_max >= 250
-            && alpha_min == 0
+        alpha_min == 0
             && transparent_pixels >= (total as u64 / 100).max(16)
-            && opaque_pixels >= min_subject
+            && subject_pixels >= min_subject
             && border_transparent_fraction >= 0.95
             && margins.is_some_and(|items| items.iter().all(|value| *value >= 1))
-            && unique.len() >= 2
-            && (luma_max - luma_min) > 0.01
     } else {
         image.bytes > 0
             && alpha_min == 255
@@ -2233,19 +2230,32 @@ fn publish_render_outputs(
     let mut evidence_bytes = serde_json::to_vec_pretty(evidence)
         .map_err(|err| io_error(format!("Could not serialize studio render evidence: {err}")))?;
     evidence_bytes.push(b'\n');
-    if let Err(err) = OpenOptions::new()
+    let mut evidence_file = match OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(evidence_path)
-        .and_then(|mut file| file.write_all(&evidence_bytes).and_then(|_| file.flush()))
     {
+        Ok(file) => file,
+        Err(err) => {
+            cleanup(&created_files, &created_dirs);
+            return Err(io_error(format!(
+                "Could not create studio render evidence {}: {err}",
+                evidence_path.display()
+            )));
+        }
+    };
+    created_files.push(evidence_path.to_path_buf());
+    if let Err(err) = evidence_file
+        .write_all(&evidence_bytes)
+        .and_then(|_| evidence_file.flush())
+    {
+        drop(evidence_file);
         cleanup(&created_files, &created_dirs);
         return Err(io_error(format!(
             "Could not write studio render evidence {}: {err}",
             evidence_path.display()
         )));
     }
-    created_files.push(evidence_path.to_path_buf());
     let _ = created_files; // all outputs stay on success
     Ok(())
 }
@@ -2916,6 +2926,49 @@ mod tests {
                 .code,
             "AUTO_FRAMING_FAILED"
         );
+    }
+
+    #[test]
+    fn transparent_readback_accepts_semi_transparent_and_black_subjects_and_rejects_empty() {
+        use image::{Rgba, RgbaImage};
+
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str, color: [u8; 4], size: u32, span: (u32, u32)| {
+            let path = root.path().join(name);
+            let mut image = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 0]));
+            for y in span.0..span.1 {
+                for x in span.0..span.1 {
+                    image.put_pixel(x, y, Rgba(color));
+                }
+            }
+            image.save(&path).unwrap();
+            path
+        };
+
+        // A chair-like alpha 0.15 material produces only semi-transparent subject pixels.
+        let semi_path = make("semi.png", [255, 0, 0, 38], 64, (16, 48));
+        let semi = analyze_render_png(&semi_path, 64, true, "review/renders/semi.png").unwrap();
+        assert_eq!(semi["non_empty"], json!(true));
+        assert_eq!(semi["opaque_pixels"], json!(0));
+        assert!(semi["semi_transparent_pixels"].as_u64().unwrap() > 0);
+        assert_eq!(semi["alpha_max"], json!(38));
+        assert_eq!(semi["border_transparent_fraction"].as_f64().unwrap(), 1.0);
+
+        // A pure black opaque silhouette has one RGB color and zero luma range.
+        let black_path = make("black.png", [0, 0, 0, 255], 64, (16, 48));
+        let black = analyze_render_png(&black_path, 64, true, "review/renders/black.png").unwrap();
+        assert_eq!(black["non_empty"], json!(true));
+        assert_eq!(black["unique_colors"], json!(1));
+        assert_eq!(black["luma_max"].as_f64().unwrap(), 0.0);
+        assert_eq!(black["opaque_pixels"].as_u64().unwrap(), 1024);
+
+        // An all-transparent frame, and a tiny stray alpha speck, are still empty.
+        let empty_path = make("empty.png", [0, 0, 0, 0], 64, (16, 48));
+        let empty = analyze_render_png(&empty_path, 64, true, "review/renders/empty.png").unwrap();
+        assert_eq!(empty["non_empty"], json!(false));
+        let tiny_path = make("tiny.png", [255, 0, 0, 255], 64, (32, 33));
+        let tiny = analyze_render_png(&tiny_path, 64, true, "review/renders/tiny.png").unwrap();
+        assert_eq!(tiny["non_empty"], json!(false));
     }
 
     #[test]
