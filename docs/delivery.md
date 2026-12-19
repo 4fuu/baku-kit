@@ -1,14 +1,16 @@
 # Phase 3 delivery core
 
-The delivery core freezes a scene once, captures external dependencies as bytes, builds independent web and print outputs, verifies the actual files in fresh sessions, gates publication on required checks, and publishes the whole package atomically. It covers the first dual-format loop: a centimeter scene with an external texture and one closed shell delivered as a metric GLB that keeps part IDs and a Z-up millimeter STL.
+The delivery core freezes a scene once, captures external dependencies as bytes, builds independent web and print outputs, verifies the actual files in fresh sessions, gates publication on internal checks bound to those exact artifacts, and publishes the whole package only to a new directory. It covers the first dual-format loop: a centimeter scene with an external texture and one closed shell delivered as a metric GLB that keeps part IDs and a Z-up millimeter STL.
 
-The module lives in `src/delivery/` and is exposed by `src/delivery/mod.rs`. The Baku-side helpers live in [scripts/delivery.js](../scripts/delivery.js). Later validation, optimization, rendering, material and UV scripts can consume the same freeze package and submit `bk.checks/1` reports; any required check that fails, is skipped, or is missing blocks publication.
+The module lives in `src/delivery/` and is exposed by `src/delivery/mod.rs`. The Baku-side helpers live in [scripts/delivery.js](../scripts/delivery.js). Later validation, optimization, rendering, material and UV work must run inside the delivery pipeline as internal rules measuring the same freeze package and output artifacts; arbitrary external pass reports are not accepted, and missing, skipped, failed, wrong-part or insufficient-evidence checks block publication.
 
 No new Cargo dependencies were added. File digests use an in-module SHA-256 implementation in `src/delivery/sha256.rs`.
 
 ## CLI contract and wiring
 
-`bk deliver <OUT_DIR>` delivers to a package directory. It freezes the live session by default; `--branch NAME` and `--revision REV` freeze only that committed snapshot. `--expect-sequence N` is the shared global publication-sequence guard. `--check-report FILE` (repeatable) adds external check reports.
+`bk deliver <OUT_DIR>` delivers to a **new** package directory. It freezes the live session by default; `--branch NAME` and `--revision REV` freeze only that committed snapshot. `--expect-sequence N` is the shared global publication-sequence guard.
+
+Existing output paths are refused with `OUTPUT_EXISTS`, whether they are files, directories, empty directories or symlinks; existing directories are never overwritten, moved aside or deleted. Before staging, the canonicalized output path is checked against protected paths and refused with `OUTPUT_OVERLAP` when it overlaps the live source blend or its directory (including handwritten scripts and report files beside it), external dependency files or directories, the current working directory (as output or ancestor), or `BK_HOME` (inside, equal or ancestor). Existing delivery packages and their report directories are therefore also refused with `OUTPUT_EXISTS`. No external check-report option exists; `--check-report` is rejected as a usage error.
 
 CLI wiring belongs to the shared CLI module and is intentionally not part of the delivery-only commit. The required integration is:
 
@@ -42,7 +44,7 @@ pub fn deliver(
 ) -> Result<Value, BkError>;
 ```
 
-`FreezeRequest { source: FreezeSource, expected_sequence: Option<u64> }` reuses `FreezeSource::Live`, `FreezeSource::Branch(name)`, or `FreezeSource::Revision(id)`. `DeliverRequest` adds `out`, `check_reports`, and the same source/sequence fields.
+`FreezeRequest { source: FreezeSource, expected_sequence: Option<u64> }` reuses `FreezeSource::Live`, `FreezeSource::Branch(name)`, or `FreezeSource::Revision(id)`. `DeliverRequest` adds `out` and the same source/sequence fields.
 
 Command success, check passage and publication permission are separate fields everywhere:
 
@@ -130,9 +132,9 @@ Run through `ba script.run --path scripts/delivery.js --params '<json>'` or `bk 
 
 All errors use explicit messages; caller-side Rust maps freeze-specific failures to the codes above and retains script diagnostics on output pipeline failures.
 
-## Check interface and publish gate
+## Internal check interface and publish gate
 
-Every check record follows this schema (serialized with all fields present):
+Every internal check record follows this schema (serialized with all fields present):
 
 ```json
 {
@@ -143,47 +145,20 @@ Every check record follows this schema (serialized with all fields present):
   "measured": 1,
   "unit": "connected shells",
   "threshold": 1,
-  "evidence": {"shells": 1, "shell_details": []},
+  "evidence": {"shells": 1, "shell_details": [], "binding": {"policy_version": "bk.delivery.policy/1", "...": "..."}},
   "status": "pass",
   "severity": "required",
   "message": "print delivery defaults to exactly one connected shell"
 }
 ```
 
-- `status`: `pass`, `fail`, or `skipped`.
-- `severity`: `required` or `advisory`.
-- `evidence` must be present and non-null.
-- `measured`, `unit`, `threshold`, `part`, `location`, `message` may be null where not applicable, but the keys are always serialized.
+All required checks are produced inside the delivery pipeline against the same freeze package and staged outputs; no external report file is read and `--check-report` is rejected. Each record inherits the package binding in `evidence.binding`. The manifest/top-level `binding` (`bk.delivery.policy/1`) records the freeze manifest SHA-256, frozen source blend digest/bytes, each frozen dependency path/digest/bytes, the allowed frozen part IDs, and for each output (`glb`/`stl`) format, LOD (`0`), path, SHA-256, bytes and units.
 
-External scripts submit reports with `bk.checks/1`:
+`evaluate_checks(records, required_rules, CheckContext { binding, allowed_parts })` is exported from `src/delivery/mod.rs` with `CheckRecord`, `CheckStatus`, `Severity`, `CheckContext`, `POLICY_VERSION` and `GateReport`. Publication is blocked when any required rule is missing, not `pass` (including `fail` or `skipped`), references a part ID outside the frozen scene, lacks a measured value/unit/threshold, has a non-object or thin evidence object, lacks `evidence.binding`, or carries a binding different from the package binding. Unknown required rules also block. Advisory records do not satisfy required rules.
 
-```json
-{
-  "schema": "bk.checks/1",
-  "required_rules": ["validation.wall_thickness"],
-  "checks": [
-    {
-      "stage": "validation",
-      "rule": "validation.wall_thickness",
-      "part": "shell",
-      "location": null,
-      "measured": null,
-      "unit": "mm",
-      "threshold": 2.0,
-      "evidence": {"reason": "not measured"},
-      "status": "skipped",
-      "severity": "required",
-      "message": "thickness skipped"
-    }
-  ]
-}
-```
+Built-in required rules cover freeze integrity/dependencies, raw and fresh-readback GLB bounds/triangles/IDs/hierarchy/materials/textures/URIs, raw and fresh-readback STL millimeter/Z-up bounds and triangles, default print single shell, closed manifold/orientation/degenerate checks, explicit STL format-loss reporting, preservation reporting, and the artifact binding check (`delivery.binding`, 20 rules total). The full list is `REQUIRED_RULES` in `src/delivery/checks.rs`.
 
-`evaluate_checks(records, required_rules)` is exported from `src/delivery/mod.rs` together with `load_external_checks`, `CheckRecord`, `CheckStatus`, `Severity` and `GateReport`. Any required record with status `fail` or `skipped` blocks publication. Every rule in `required_rules` must have at least one required record with status `pass`; a missing rule or an advisory-only rule also blocks. Advisory failures and skips are retained in `advisory` but do not block.
-
-Built-in required rules cover freeze integrity/dependencies, raw and fresh-readback GLB bounds/triangles/IDs/hierarchy/materials/textures/URIs, raw and fresh-readback STL millimeter/Z-up bounds and triangles, default print single shell, closed manifold/orientation/degenerate checks, explicit STL format-loss reporting, and preservation reporting. The full list is `REQUIRED_RULES` in `src/delivery/checks.rs`.
-
-Future validation, material, UV, rendering and optimization scripts can write `bk.checks/1` reports and pass them with `bk deliver --check-report FILE`; required `skipped` and `fail` results both block publication. Print defaults to one connected shell; profiles that change this policy are not implemented yet.
+Future validation, optimization, material and UV work must be integrated as internal rules measuring the same frozen package and output artifacts under this binding; offline unbound pass reports are not accepted. Print defaults to one connected shell; profiles that change this policy are not implemented yet.
 
 ## Delivery pipeline and package layout
 
@@ -208,13 +183,15 @@ Future validation, material, UV, rendering and optimization scripts can write `b
     readback-stl.json
 ```
 
+- Before any staging, the output path must not exist (`OUTPUT_EXISTS`) and must not overlap protected source, dependency, working-directory or `BK_HOME` paths (`OUTPUT_OVERLAP`). A per-target output lock under `BK_HOME/locks/delivery-<hash>.lock` serializes concurrent deliveries to the same target; a waiting delivery fails with `OUTPUT_EXISTS` once the winner publishes, or `OUTPUT_BUSY` after `BK_LOCK_TIMEOUT_MS` (default 30 s).
 - Each output gets its own independent copy of `freeze/source.blend` plus `freeze/dependencies/` under a temporary work directory; the frozen source is never edited by an exporter. `freeze.source_integrity` verifies its digest is unchanged after both exports and readbacks. Work copies are removed before publication.
 - The web copy is exported by the existing [scripts/glb.js](../scripts/glb.js) `export` action (METRIC scale to meters, unique IDs and labels preserved, extras only). The print copy is exported by `delivery.js export_stl`.
 - Readback runs in separate fresh temporary runtimes with empty sessions, opening the actual staged GLB and STL files (not the freeze source). Reports are normalized to the final package paths before publishing.
-- After both outputs and all checks are produced, the report files and `manifest.json` are written. If any required check fails/is skipped/is missing, or any export/parse/readback step fails, the staging directory is renamed to a hidden sibling diagnostics directory `.<out-name>-failed-<pid>-<nanos>-<n>` and the previous `<OUT_DIR>` is left byte-for-byte untouched.
-- When the gate passes, the staging directory replaces `<OUT_DIR>`: an existing output directory is first renamed aside, staging is renamed into place, and the backup is deleted only after success; a failed rename restores the backup. Diagnostics and the manifest retain `result` flags separating command success, check passage, publish permission and publication.
+- After both outputs and all checks are produced, the report files and `manifest.json` are written. If any required check fails/is skipped/is missing/wrong-part/has insufficient or unbound evidence, or any export/parse/readback step fails, the staging directory is renamed to a hidden sibling diagnostics directory `.<out-name>-failed-<pid>-<nanos>-<n>` and no existing output is touched.
+- Immediately before publication, `verify_bound_artifacts` re-hashes the freeze manifest, frozen source, every frozen dependency, and both output files against the binding, then `check_output_path` re-checks that the target still does not exist and has no protected overlap. Only then is the staging directory renamed to the new `<OUT_DIR>`. There is no backup/swap path and no deletion or moving of any existing directory.
+- The manifest and `reports/checks.json` embed the binding, policy version, internal check records and gate; the manifest also records freeze source/dependencies, output digests, export/raw/readback reports, `preservation` statuses and explicit `losses`.
 
-The package manifest embeds freeze source/dependency summaries, all check records and the gate, output digests and export/raw/readback reports, `preservation` statuses per format, and an explicit `losses` list. Raw parser reports and readback reports are also stored under `reports/`.
+Publication and binding failure codes: `OUTPUT_EXISTS`, `OUTPUT_OVERLAP`, `OUTPUT_BUSY`, `CHECKS_BLOCKED`, `DELIVERY_BINDING_MISMATCH`; all leave existing paths untouched.
 
 ## Independent raw verification and readback
 
@@ -244,17 +221,19 @@ Fixture: `METRIC` scene with `scale_length = 0.01`; one closed 8-vertex box of 4
 | STL raw | bounds mm min `[-10, -10, 0]`, max `[30, 50, 80]`; dimensions `[40, 60, 80]` mm Z-up; 12 triangles; 8 unique vertices; 1 connected shell; 0 open edges; 0 non-manifold edges; 0 degenerate triangles; orientation consistent; signed volume `192000` mm^3 |
 | STL readback | `wm.stl_import` with `global_scale: 0.001` gives bounds min `[-0.01, -0.01, 0]`, max `[0.03, 0.05, 0.08]` m and 12 triangles |
 | Preservation | GLB: materials, hierarchy, IDs, textures `preserved`; skeleton, actions `not_present`. STL: materials, hierarchy, IDs, textures `lost`; skeleton, actions `not_present`; all four STL losses explicitly listed |
-| Checks | 19 required checks pass, 0 fail/skipped/blocking |
+| Checks | 20 internal required checks pass, 0 fail/skipped/blocking; every record carries the same `evidence.binding` with policy version, freeze manifest/source/dependency digests, allowed part IDs and output format/LOD/path/digest/bytes |
 
 Failure and isolation results from the same test:
 
-- Required external checks (one `skipped`, one `fail`) returned `CHECKS_BLOCKED` exit 5, retained diagnostics, and left the previous output tree hash unchanged.
-- A two-shell scene passed all web checks but failed `print.single_shell` with measured 2 shells; publication was blocked and the old output remained unchanged.
-- A pending intent returned `REQUEST_PENDING`; a wrong `--expect-sequence` returned `STALE_HEAD`; both preserved the old output.
+- Delivering to the existing package, the existing fixture directory, its parent or an existing empty directory failed `OUTPUT_EXISTS` without modifying any directory or file. Delivering to a new subdirectory inside the source directory or `BK_HOME` failed `OUTPUT_OVERLAP` without creating it. The isolated guard fixture (base blend, external texture and hand-edited script) kept identical tree hash, entries and file bytes throughout.
+- Passing `--check-report` with a fabricated required pass record for a non-existent part failed as `USAGE_ERROR` exit 2 and created no output; no external report path is read.
+- A two-shell scene passed all web checks but failed `print.single_shell` with measured 2 shells; the new target was not created, diagnostics retained the bound failing record, and the old package stayed unchanged.
+- A pending intent returned `REQUEST_PENDING`; a wrong `--expect-sequence` returned `STALE_HEAD`; both left the target absent and the old package unchanged.
 - `--revision rev-000001` on the live fixture's history (relative `//tex.png`, original base unavailable) failed with `DEPENDENCY_BASE_UNAVAILABLE` without guessing `src/tex.png`.
 - A packed-texture fixture published a revision, switched to branch `alt`, then drifted live by translating the mesh +20 mm. `--branch alt` and `--revision rev-000001` both delivered the committed centered bounds (`[-0.02, -0.03, -0.04]`..`[0.02, 0.03, 0.04]` m) and left the drifted live scene unchanged.
 - Missing texture failed `DEPENDENCY_MISSING`; unsaved image pixels failed `DEPENDENCY_DIRTY` while leaving the source texture untouched.
-- With the original texture moved away, fresh-session imports of the published GLB and STL reproduced the same dimensions, triangles, IDs and packed texture/material link; the frozen `source.blend` loaded its image from `//dependencies/...`.
+- Two concurrent deliveries from different sessions to the same new target produced exactly one published winner and one `OUTPUT_EXISTS` refusal; the package stayed valid and unchanged. When an external process created the target directory with a sentinel while a delivery was staging, the pre-publish recheck failed `OUTPUT_EXISTS`, the sentinel and directory tree remained identical, and no package files appeared there.
+- With the original texture moved away, fresh-session imports of the published GLB and STL reproduced the same dimensions, triangles, IDs and packed texture/material link; the frozen `source.blend` loaded its image from `//dependencies/...`. The original source blend, texture and handwritten script hashes remained unchanged.
 
 Run the regression test once the shared CLI wiring is present:
 

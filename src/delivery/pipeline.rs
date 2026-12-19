@@ -2,12 +2,13 @@ use crate::runtime::protocol::{BkError, EXIT_STATE};
 use crate::runtime::{io_error, resolve_output_path, Config};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::checks::{
-    evaluate_checks, gate_json, load_external_checks, CheckRecord, REQUIRED_RULES,
+    evaluate_checks, gate_json, CheckContext, CheckRecord, POLICY_VERSION, REQUIRED_RULES,
 };
 use super::common::{
     delivery_action, now_unix_ms, open_blend, run_script, scene_inspection, start_fresh,
@@ -21,13 +22,363 @@ pub const DELIVERY_SCHEMA: &str = "bk.delivery/1";
 const GLB_TOLERANCE_M: f64 = 1e-5;
 const STL_TOLERANCE_MM: f64 = 1e-3;
 const STL_READBACK_TOLERANCE_M: f64 = 1e-5;
+const OUTPUT_LOCK_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone)]
 pub struct DeliverRequest {
     pub out: PathBuf,
     pub source: FreezeSource,
     pub expected_sequence: Option<u64>,
-    pub check_reports: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct ProtectedPath {
+    kind: String,
+    path: PathBuf,
+    both_directions: bool,
+}
+
+struct OutputLock {
+    file: File,
+}
+
+impl Drop for OutputLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_output_lock(config: &Config, out: &Path) -> Result<OutputLock, BkError> {
+    fs::create_dir_all(&config.locks_dir).map_err(|err| {
+        io_error(format!(
+            "Could not create lock directory {}: {err}",
+            config.locks_dir.display()
+        ))
+    })?;
+    let key = sha256::hash_bytes(out.to_string_lossy().as_bytes());
+    let path = config
+        .locks_dir
+        .join(format!("delivery-{}.lock", &key[..32]));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| io_error(format!("Could not open output lock {}: {err}", path.display())))?;
+    let timeout_ms = std::env::var("BK_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(OUTPUT_LOCK_TIMEOUT_MS);
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(OutputLock { file }),
+            Err(TryLockError::WouldBlock) => {
+                if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                    return Err(BkError::state(
+                        "OUTPUT_BUSY",
+                        format!(
+                            "Another delivery holds the output lock for {}.",
+                            out.display()
+                        ),
+                    )
+                    .fix_hint("Wait for the active delivery to finish and retry with a new output directory.")
+                    .details(json!({ "output": out.display().to_string(), "lock": path.display().to_string(), "timeout_ms": timeout_ms })));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(io_error(format!(
+                    "Could not lock output {}: {err}",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn canonical_or_normalized(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut current = absolute.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(current) {
+            let mut out = canonical;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return lexical_normalize(&out);
+        }
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    lexical_normalize(&absolute)
+}
+
+fn protected_from_inventory(inventory: &Value) -> Vec<ProtectedPath> {
+    let mut protected = Vec::new();
+    let filepath = inventory["filepath"].as_str().unwrap_or("").trim();
+    let mut base_dir: Option<PathBuf> = None;
+    if !filepath.is_empty() {
+        let blend_path = canonical_or_normalized(Path::new(filepath));
+        if let Some(parent) = blend_path.parent() {
+            base_dir = Some(parent.to_path_buf());
+            protected.push(ProtectedPath {
+                kind: "source_directory".into(),
+                path: parent.to_path_buf(),
+                both_directions: true,
+            });
+        }
+        protected.push(ProtectedPath {
+            kind: "source_blend".into(),
+            path: blend_path,
+            both_directions: true,
+        });
+    }
+    for image in inventory["images"].as_array().into_iter().flatten() {
+        if image["source"].as_str() != Some("FILE") || image["packed"].as_bool() == Some(true) {
+            continue;
+        }
+        let raw = {
+            let raw = image["filepath_raw"].as_str().unwrap_or("");
+            if raw.is_empty() {
+                image["filepath"].as_str().unwrap_or("")
+            } else {
+                raw
+            }
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let candidate = if let Some(relative) = raw.strip_prefix("//") {
+            base_dir.as_ref().map(|base| base.join(relative))
+        } else if Path::new(raw).is_absolute() {
+            Some(PathBuf::from(raw))
+        } else {
+            base_dir.as_ref().map(|base| base.join(raw))
+        };
+        if let Some(candidate) = candidate {
+            let resolved = canonical_or_normalized(&candidate);
+            if let Some(parent) = resolved.parent() {
+                protected.push(ProtectedPath {
+                    kind: "source_dependency_directory".into(),
+                    path: parent.to_path_buf(),
+                    both_directions: true,
+                });
+            }
+            protected.push(ProtectedPath {
+                kind: "source_dependency".into(),
+                path: resolved,
+                both_directions: true,
+            });
+        }
+    }
+    protected
+}
+
+fn protected_from_freeze(manifest: &Value) -> Vec<ProtectedPath> {
+    if manifest["source"]["kind"].as_str() != Some("live") {
+        return Vec::new();
+    }
+    let mut protected = protected_from_inventory(&manifest["inventory"]);
+    for image in manifest["dependencies"]["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if image["storage"].as_str() != Some("file") {
+            continue;
+        }
+        if let Some(resolved) = image["original"]["resolved"].as_str() {
+            let path = canonical_or_normalized(Path::new(resolved));
+            if let Some(parent) = path.parent() {
+                protected.push(ProtectedPath {
+                    kind: "source_dependency_directory".into(),
+                    path: parent.to_path_buf(),
+                    both_directions: true,
+                });
+            }
+            protected.push(ProtectedPath {
+                kind: "source_dependency".into(),
+                path,
+                both_directions: true,
+            });
+        }
+    }
+    protected
+}
+
+fn collect_protected_paths(
+    config: &Config,
+    session: &str,
+    source: &FreezeSource,
+) -> Result<Vec<ProtectedPath>, BkError> {
+    let mut protected = vec![
+        ProtectedPath {
+            kind: "current_working_directory".into(),
+            path: canonical_or_normalized(
+                &std::env::current_dir()
+                    .map_err(|err| io_error(format!("Could not read current directory: {err}")))?,
+            ),
+            both_directions: false,
+        },
+        ProtectedPath {
+            kind: "bk_home".into(),
+            path: canonical_or_normalized(&config.home),
+            both_directions: true,
+        },
+    ];
+    if matches!(source, FreezeSource::Live) {
+        let adapter = config.adapter()?;
+        let inventory =
+            delivery_action(&adapter, session, json!({ "action": "inspect" }), false)?;
+        protected.extend(protected_from_inventory(&inventory));
+    }
+    Ok(protected)
+}
+
+fn check_output_path(out: &Path, protected: &[ProtectedPath]) -> Result<(), BkError> {
+    if fs::symlink_metadata(out).is_ok() {
+        return Err(BkError::state(
+            "OUTPUT_EXISTS",
+            format!(
+                "Output path {} already exists; deliveries publish only to a new directory.",
+                out.display()
+            ),
+        )
+        .fix_hint("Choose a new output path; existing directories are never overwritten, moved or deleted.")
+        .details(json!({ "output": out.display().to_string() })));
+    }
+    let normalized = canonical_or_normalized(out);
+    let mut conflicts = Vec::new();
+    for protected_path in protected {
+        let other = canonical_or_normalized(&protected_path.path);
+        let conflict = if protected_path.both_directions {
+            normalized == other
+                || normalized.starts_with(&other)
+                || other.starts_with(&normalized)
+        } else {
+            normalized == other || other.starts_with(&normalized)
+        };
+        if conflict {
+            conflicts.push(json!({
+                "kind": protected_path.kind,
+                "path": other.display().to_string(),
+            }));
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(BkError::state(
+            "OUTPUT_OVERLAP",
+            format!(
+                "Output path {} overlaps a protected source, dependency, workspace or BK_HOME path.",
+                out.display()
+            ),
+        )
+        .fix_hint("Choose a new directory outside the source, dependency, working, and BK_HOME paths.")
+        .details(json!({
+            "output": normalized.display().to_string(),
+            "conflicts": conflicts,
+        })));
+    }
+    Ok(())
+}
+
+fn verify_bound_artifacts(staging: &Path, binding: &Value) -> Result<(), BkError> {
+    let mut mismatches = Vec::new();
+    let mut check = |label: &str, rel_path: &str, expected_sha: &str, expected_bytes: u64| {
+        let path = staging.join(rel_path);
+        let actual = sha256::hash_file(&path).ok();
+        let ok = actual
+            .as_ref()
+            .is_some_and(|(sha, bytes)| sha == expected_sha && *bytes == expected_bytes);
+        if !ok {
+            mismatches.push(json!({
+                "label": label,
+                "path": rel_path,
+                "expected_sha256": expected_sha,
+                "expected_bytes": expected_bytes,
+                "actual_sha256": actual.as_ref().map(|(sha, _)| sha.clone()),
+                "actual_bytes": actual.as_ref().map(|(_, bytes)| *bytes),
+            }));
+        }
+    };
+    check(
+        "freeze.manifest",
+        binding["freeze"]["manifest_path"].as_str().unwrap_or(""),
+        binding["freeze"]["manifest_sha256"].as_str().unwrap_or(""),
+        binding["freeze"]["manifest_bytes"].as_u64().unwrap_or(0),
+    );
+    check(
+        "freeze.source_blend",
+        binding["freeze"]["source_path"].as_str().unwrap_or(""),
+        binding["freeze"]["source_blend_sha256"]
+            .as_str()
+            .unwrap_or(""),
+        binding["freeze"]["source_blend_bytes"]
+            .as_u64()
+            .unwrap_or(0),
+    );
+    for dependency in binding["freeze"]["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        check(
+            "freeze.dependency",
+            dependency["path"].as_str().unwrap_or(""),
+            dependency["sha256"].as_str().unwrap_or(""),
+            dependency["bytes"].as_u64().unwrap_or(0),
+        );
+    }
+    for key in ["glb", "stl"] {
+        check(
+            &format!("output.{key}"),
+            binding["outputs"][key]["path"].as_str().unwrap_or(""),
+            binding["outputs"][key]["sha256"].as_str().unwrap_or(""),
+            binding["outputs"][key]["bytes"].as_u64().unwrap_or(0),
+        );
+    }
+    if !mismatches.is_empty() {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged artifacts no longer match the internal check binding.",
+        )
+        .fix_hint("Retry the delivery; staged files must not change after verification.")
+        .details(json!({ "mismatches": mismatches })));
+    }
+    Ok(())
 }
 
 fn create_run_dir(parent: &Path, prefix: &str) -> Result<PathBuf, BkError> {
@@ -936,9 +1287,12 @@ fn staging_failure_manifest(
     } else {
         json!({ "schema": DELIVERY_SCHEMA, "created_at_unix_ms": now_unix_ms() })
     };
+    let checks_passed = manifest["checks"]["gate"]["passed"]
+        .as_bool()
+        .unwrap_or(false);
     manifest["result"] = json!({
         "command_ok": false,
-        "checks_passed": false,
+        "checks_passed": checks_passed,
         "allowed_to_publish": false,
         "published": false,
     });
@@ -966,47 +1320,13 @@ fn staging_failure_manifest(
     Ok(())
 }
 
-fn swap_publish(staging: &Path, out: &Path, parent: &Path) -> Result<(), BkError> {
-    if out.exists() {
-        if !out.is_dir() {
-            return Err(BkError::state(
-                "OUTPUT_NOT_DIRECTORY",
-                format!("Output path {} exists and is not a directory.", out.display()),
-            ));
-        }
-        let backup = create_run_dir(parent, ".bk-delivery-backup-")?;
-        fs::remove_dir(&backup).ok();
-        fs::rename(out, &backup).map_err(|err| {
-            io_error(format!(
-                "Could not move previous output {} aside: {err}",
-                out.display()
-            ))
-        })?;
-        match fs::rename(staging, out) {
-            Ok(()) => {
-                let _ = fs::remove_dir_all(&backup);
-                Ok(())
-            }
-            Err(err) => {
-                let _ = fs::rename(&backup, out);
-                Err(io_error(format!(
-                    "Could not publish package to {}: {err}",
-                    out.display()
-                )))
-            }
-        }
-    } else {
-        fs::rename(staging, out)
-            .map_err(|err| io_error(format!("Could not publish package to {}: {err}", out.display())))
-    }
-}
-
 fn deliver_stage(
     config: &Config,
     session: &str,
     request: &DeliverRequest,
     out: &Path,
     staging: &Path,
+    protected: &[ProtectedPath],
 ) -> Result<Value, BkError> {
     let adapter = config.adapter()?;
     let freeze_request = FreezeRequest::new(request.source.clone())
@@ -1020,6 +1340,11 @@ fn deliver_stage(
             "Freeze manifest on disk differs from the returned manifest",
         ));
     }
+    let (freeze_manifest_sha256, freeze_manifest_bytes) =
+        sha256::hash_file(&freeze.manifest_path)
+            .map_err(|err| io_error(format!("Could not hash freeze manifest: {err}")))?;
+    let mut all_protected = protected.to_vec();
+    all_protected.extend(protected_from_freeze(&freeze_manifest));
     let freeze_dir = freeze.dir;
     let inventory = freeze_manifest["inventory"].clone();
     let source_geometry = freeze_manifest["geometry"].clone();
@@ -1178,6 +1503,17 @@ fn deliver_stage(
     let readback_geometry_parts = parts_by_name(&glb_readback_geometry["parts"]);
     let readback_import_parts = parts_by_name(&glb_import["parts"]);
     let export_parts = parts_by_name(&glb_export["parts"]);
+    let mut allowed_parts: Vec<String> = Vec::new();
+    for map in [&source_parts, &export_parts] {
+        for part in map.values() {
+            if let Some(id) = part["id"].as_str().filter(|id| !id.trim().is_empty()) {
+                if !allowed_parts.iter().any(|item| item == id) {
+                    allowed_parts.push(id.to_string());
+                }
+            }
+        }
+    }
+    allowed_parts.sort();
     let mut readback_part_mismatches = Vec::new();
     for (name, source) in &source_parts {
         match readback_geometry_parts.get(name) {
@@ -1554,33 +1890,91 @@ fn deliver_stage(
         "materials, hierarchy, IDs, skeleton, actions and textures are reported per format",
     );
 
-    let required_rules: Vec<String> = REQUIRED_RULES.iter().map(|rule| rule.to_string()).collect();
-    let mut required_rules = required_rules;
-    let mut all_records = records;
-    for report_path in &request.check_reports {
-        let external = load_external_checks(report_path)?;
-        for rule in &external.required_rules {
-            if !required_rules.contains(rule) {
-                required_rules.push(rule.clone());
-            }
-        }
-        for (index, mut record) in external.records.into_iter().enumerate() {
-            if record.message.is_none() {
-                record.message = Some(format!(
-                    "external check from {} record {index}",
-                    report_path.display()
-                ));
-            }
-            all_records.push(record);
+    let dependency_binding: Vec<Value> = freeze_manifest["dependencies"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| {
+            json!({
+                "path": format!("freeze/{}", file["package_path"].as_str().unwrap_or("")),
+                "package_path": file["package_path"],
+                "sha256": file["sha256"],
+                "bytes": file["bytes"],
+            })
+        })
+        .collect();
+    let binding = json!({
+        "policy_version": POLICY_VERSION,
+        "freeze": {
+            "manifest_path": "freeze/manifest.json",
+            "manifest_sha256": freeze_manifest_sha256,
+            "manifest_bytes": freeze_manifest_bytes,
+            "source_path": "freeze/source.blend",
+            "source_blend_sha256": freeze_source_sha,
+            "source_blend_bytes": freeze_manifest["source_blend"]["bytes"],
+            "dependencies": dependency_binding,
+            "source": freeze_manifest["source"],
+        },
+        "outputs": {
+            "glb": {
+                "format": "glb",
+                "lod": 0,
+                "path": "web/asset.glb",
+                "sha256": glb_sha,
+                "bytes": glb_bytes,
+                "units": "meters",
+            },
+            "stl": {
+                "format": "stl",
+                "lod": 0,
+                "path": "print/asset.stl",
+                "sha256": stl_sha,
+                "bytes": stl_bytes,
+                "units": "millimeters",
+            },
+        },
+        "part_ids": allowed_parts,
+    });
+    let freeze_binding = binding["freeze"].clone();
+    let outputs_binding = binding["outputs"].clone();
+    let part_ids_binding = binding["part_ids"].clone();
+    add_check(
+        &mut records,
+        "delivery",
+        "delivery.binding",
+        json!({
+            "freeze": freeze_binding["source_blend_sha256"],
+            "glb": outputs_binding["glb"]["sha256"],
+            "stl": outputs_binding["stl"]["sha256"],
+        }),
+        "sha256",
+        json!("staged artifacts match internal binding"),
+        json!({
+            "policy_version": POLICY_VERSION,
+            "freeze": freeze_binding,
+            "outputs": outputs_binding,
+            "part_ids": part_ids_binding,
+        }),
+        true,
+        "all required checks are bound to this freeze package and these staged outputs",
+    );
+    for record in &mut records {
+        if let Some(evidence) = record.evidence.as_object_mut() {
+            evidence.insert("binding".into(), binding.clone());
         }
     }
-    let gate = evaluate_checks(&all_records, &required_rules);
+    let required_rules: Vec<String> = REQUIRED_RULES.iter().map(|rule| rule.to_string()).collect();
+    let context = CheckContext {
+        binding: &binding,
+        allowed_parts: &allowed_parts,
+    };
+    let gate = evaluate_checks(&records, &required_rules, &context);
     let reports_dir = staging.join("reports");
     fs::create_dir_all(&reports_dir)
         .map_err(|err| io_error(format!("Could not create reports directory: {err}")))?;
     write_json(
         &reports_dir.join("checks.json"),
-        &gate_json(&all_records, &gate),
+        &gate_json(&records, &gate, &binding),
     )?;
     write_json(
         &reports_dir.join("raw-glb.json"),
@@ -1640,6 +2034,8 @@ fn deliver_stage(
     });
     let mut manifest = json!({
         "schema": DELIVERY_SCHEMA,
+        "policy_version": POLICY_VERSION,
+        "binding": binding,
         "created_at_unix_ms": now_unix_ms(),
         "runtime_version": freeze_manifest["runtime_version"],
         "session": session,
@@ -1659,7 +2055,9 @@ fn deliver_stage(
         "losses": losses,
         "checks": {
             "path": "reports/checks.json",
-            "records": all_records,
+            "policy_version": POLICY_VERSION,
+            "binding": binding,
+            "records": records,
             "gate": gate,
         },
         "reports": {
@@ -1716,19 +2114,14 @@ fn deliver_stage(
         "published": true,
     });
     write_json(&staging.join("manifest.json"), &manifest)?;
-    let parent = out.parent().unwrap_or_else(|| Path::new("."));
-    if let Err(err) = swap_publish(staging, out, parent) {
-        if staging.is_dir() {
-            manifest["result"] = json!({
-                "command_ok": false,
-                "checks_passed": true,
-                "allowed_to_publish": false,
-                "published": false,
-            });
-            let _ = write_json(&staging.join("manifest.json"), &manifest);
-        }
-        return Err(err);
-    }
+    verify_bound_artifacts(staging, &binding)?;
+    check_output_path(out, &all_protected)?;
+    fs::rename(staging, out).map_err(|err| {
+        io_error(format!(
+            "Could not publish package to new directory {}: {err}",
+            out.display()
+        ))
+    })?;
     Ok(json!({
         "status": "published",
         "output": out.display().to_string(),
@@ -1765,12 +2158,11 @@ pub fn deliver(
     request: &DeliverRequest,
 ) -> Result<Value, BkError> {
     let out = resolve_output_path(config, &request.out)?;
-    if out.exists() && !out.is_dir() {
-        return Err(BkError::state(
-            "OUTPUT_NOT_DIRECTORY",
-            format!("Output path {} exists and is not a directory.", out.display()),
-        ));
-    }
+    check_output_path(&out, &[])?;
+    let _output_lock = acquire_output_lock(config, &out)?;
+    check_output_path(&out, &[])?;
+    let protected = collect_protected_paths(config, session, &request.source)?;
+    check_output_path(&out, &protected)?;
     let parent = out
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1778,13 +2170,14 @@ pub fn deliver(
         .to_path_buf();
     fs::create_dir_all(&parent)
         .map_err(|err| io_error(format!("Could not create output parent {}: {err}", parent.display())))?;
+    check_output_path(&out, &protected)?;
     let out_name = out
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "delivery".into());
     let safe_name = sanitized_name(&out_name);
     let staging = create_run_dir(&parent, ".bk-delivery-stage-")?;
-    let result = deliver_stage(config, session, request, &out, &staging);
+    let result = deliver_stage(config, session, request, &out, &staging, &protected);
     match result {
         Ok(value) => Ok(value),
         Err(mut err) => {
@@ -1816,13 +2209,20 @@ pub fn deliver(
                 json!(diagnostics.join("manifest.json").display().to_string()),
             );
             err.details = Some(Value::Object(details));
+            let manifest_checks_passed = super::common::read_json(&diagnostics.join("manifest.json"))
+                .ok()
+                .and_then(|manifest| manifest["checks"]["gate"]["passed"].as_bool())
+                .unwrap_or(false);
+            let checks_passed = err.data["checks_passed"]
+                .as_bool()
+                .unwrap_or(manifest_checks_passed);
             let data = json!({
                 "status": if err.code == "CHECKS_BLOCKED" { "blocked" } else { "failed" },
                 "output": out.display().to_string(),
                 "diagnostics": diagnostics.display().to_string(),
                 "manifest": diagnostics.join("manifest.json").display().to_string(),
                 "command_ok": false,
-                "checks_passed": err.data["checks_passed"].as_bool().unwrap_or(false),
+                "checks_passed": checks_passed,
                 "allowed_to_publish": false,
                 "published": false,
                 "blocking": err.data["blocking"].clone(),

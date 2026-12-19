@@ -1,10 +1,8 @@
-use crate::runtime::protocol::BkError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
-use std::path::Path;
 
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
+pub const POLICY_VERSION: &str = "bk.delivery.policy/1";
 
 pub const REQUIRED_RULES: &[&str] = &[
     "freeze.source_integrity",
@@ -26,6 +24,7 @@ pub const REQUIRED_RULES: &[&str] = &[
     "print.readback_triangles",
     "print.format_losses",
     "preservation.reported",
+    "delivery.binding",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,28 +113,10 @@ impl CheckRecord {
         }
     }
 
-    pub fn validate(&self, index: usize) -> Result<(), BkError> {
-        let bad = |message: String| {
-            BkError::usage(
-                "INVALID_CHECK_REPORT",
-                format!("check record {index}: {message}"),
-            )
-        };
-        if self.stage.trim().is_empty() {
-            return Err(bad("stage must not be empty".into()));
-        }
-        if self.rule.trim().is_empty() {
-            return Err(bad("rule must not be empty".into()));
-        }
-        if self.evidence.is_null() {
-            return Err(bad("evidence must be present and not null".into()));
-        }
-        if let Some(measured) = &self.measured {
-            if !(measured.is_number() || measured.is_string() || measured.is_array() || measured.is_object()) {
-                return Err(bad("measured must be a number, string, array or object".into()));
-            }
-        }
-        Ok(())
+    #[cfg(test)]
+    pub fn with_part(mut self, part: impl Into<String>) -> Self {
+        self.part = Some(part.into());
+        self
     }
 }
 
@@ -168,100 +149,43 @@ pub struct GateReport {
 }
 
 #[derive(Debug, Clone)]
-pub struct ExternalChecks {
-    pub records: Vec<CheckRecord>,
-    pub required_rules: Vec<String>,
+pub struct CheckContext<'a> {
+    pub binding: &'a Value,
+    pub allowed_parts: &'a [String],
 }
 
-pub fn load_external_checks(path: &Path) -> Result<ExternalChecks, BkError> {
-    let bytes = fs::read(path).map_err(|err| {
-        BkError::new(
-            "CHECK_REPORT_NOT_FOUND",
-            format!("Could not read check report {}: {err}", path.display()),
-            crate::runtime::protocol::EXIT_NOT_FOUND,
-        )
-    })?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
-        BkError::usage(
-            "INVALID_CHECK_REPORT",
-            format!("Check report {} is not valid JSON: {err}", path.display()),
-        )
-    })?;
-    let (items, required_rules) = match value {
-        Value::Array(items) => (items, Vec::new()),
-        Value::Object(map) => {
-            if let Some(schema) = map.get("schema").and_then(Value::as_str) {
-                if schema != CHECK_SCHEMA {
-                    return Err(BkError::usage(
-                        "INVALID_CHECK_REPORT",
-                        format!(
-                            "Check report {} uses schema '{schema}', expected '{CHECK_SCHEMA}'",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            let items = map
-                .get("checks")
-                .and_then(Value::as_array)
-                .cloned()
-                .ok_or_else(|| {
-                    BkError::usage(
-                        "INVALID_CHECK_REPORT",
-                        format!("Check report {} must contain a checks array", path.display()),
-                    )
-                })?;
-            let mut rules = Vec::new();
-            if let Some(raw) = map.get("required_rules") {
-                let list = raw.as_array().ok_or_else(|| {
-                    BkError::usage(
-                        "INVALID_CHECK_REPORT",
-                        format!("Check report {} required_rules must be an array", path.display()),
-                    )
-                })?;
-                for item in list {
-                    let rule = item.as_str().filter(|rule| !rule.trim().is_empty()).ok_or_else(|| {
-                        BkError::usage(
-                            "INVALID_CHECK_REPORT",
-                            format!(
-                                "Check report {} required_rules entries must be nonempty strings",
-                                path.display()
-                            ),
-                        )
-                    })?;
-                    rules.push(rule.to_string());
-                }
-            }
-            (items, rules)
-        }
-        _ => {
-            return Err(BkError::usage(
-                "INVALID_CHECK_REPORT",
-                format!(
-                    "Check report {} must be an object with checks or an array of check records",
-                    path.display()
-                ),
-            ))
-        }
+fn block(blocking: &mut Vec<BlockingCheck>, rule: &str, status: &str, message: String) {
+    blocking.push(BlockingCheck {
+        rule: rule.to_string(),
+        severity: Severity::Required,
+        status: status.to_string(),
+        message,
+    });
+}
+
+fn binding_valid(binding: &Value) -> bool {
+    let Some(object) = binding.as_object() else {
+        return false;
     };
-    let mut records = Vec::with_capacity(items.len());
-    for (index, item) in items.into_iter().enumerate() {
-        let record: CheckRecord = serde_json::from_value(item).map_err(|err| {
-            BkError::usage(
-                "INVALID_CHECK_REPORT",
-                format!("check record {index} in {} is invalid: {err}", path.display()),
-            )
-        })?;
-        record.validate(index)?;
-        records.push(record);
-    }
-    Ok(ExternalChecks {
-        records,
-        required_rules,
-    })
+    let sha_ok = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|text| text.len() == 64 && text.chars().all(|ch| ch.is_ascii_hexdigit()))
+    };
+    object.get("policy_version").and_then(Value::as_str) == Some(POLICY_VERSION)
+        && object
+            .get("freeze")
+            .is_some_and(|freeze| sha_ok(&freeze["source_blend_sha256"]))
+        && object.get("outputs").is_some_and(|outputs| {
+            sha_ok(&outputs["glb"]["sha256"]) && sha_ok(&outputs["stl"]["sha256"])
+        })
 }
 
-pub fn evaluate_checks(records: &[CheckRecord], required_rules: &[String]) -> GateReport {
+pub fn evaluate_checks(
+    records: &[CheckRecord],
+    required_rules: &[String],
+    context: &CheckContext,
+) -> GateReport {
     let mut counts = CheckCounts {
         total: records.len(),
         pass: 0,
@@ -273,6 +197,14 @@ pub fn evaluate_checks(records: &[CheckRecord], required_rules: &[String]) -> Ga
     };
     let mut blocking = Vec::new();
     let mut advisory = Vec::new();
+    if !binding_valid(context.binding) {
+        block(
+            &mut blocking,
+            "delivery.binding",
+            "invalid_binding",
+            "internal check binding is missing policy version, freeze digest or output digests".into(),
+        );
+    }
     for record in records {
         match record.status {
             CheckStatus::Pass => counts.pass += 1,
@@ -287,16 +219,114 @@ pub fn evaluate_checks(records: &[CheckRecord], required_rules: &[String]) -> Ga
             rule: record.rule.clone(),
             severity: record.severity,
             status: record.status.as_str().to_string(),
-            message: record
-                .message
-                .clone()
-                .unwrap_or_else(|| format!("{} check '{}' is {}", record.severity.as_str(), record.rule, record.status.as_str())),
+            message: record.message.clone().unwrap_or_else(|| {
+                format!(
+                    "{} check '{}' is {}",
+                    record.severity.as_str(),
+                    record.rule,
+                    record.status.as_str()
+                )
+            }),
         };
-        match (record.severity, record.status) {
-            (Severity::Required, CheckStatus::Pass) => {}
-            (Severity::Required, _) => blocking.push(entry),
-            (Severity::Advisory, CheckStatus::Pass) => {}
-            (Severity::Advisory, _) => advisory.push(entry),
+        if record.severity == Severity::Advisory {
+            if record.status != CheckStatus::Pass {
+                advisory.push(entry);
+            }
+            continue;
+        }
+        if !required_rules.contains(&record.rule) {
+            block(
+                &mut blocking,
+                &record.rule,
+                "unknown_rule",
+                format!("required rule '{}' is not an internal delivery rule", record.rule),
+            );
+            continue;
+        }
+        if record.status != CheckStatus::Pass {
+            blocking.push(entry);
+            continue;
+        }
+        if record.stage.trim().is_empty() || record.rule.trim().is_empty() {
+            block(
+                &mut blocking,
+                &record.rule,
+                "insufficient_evidence",
+                format!("rule '{}' has an empty stage or rule", record.rule),
+            );
+            continue;
+        }
+        if record.measured.as_ref().is_none_or(Value::is_null) {
+            block(
+                &mut blocking,
+                &record.rule,
+                "missing_measurement",
+                format!("rule '{}' has no measured value", record.rule),
+            );
+        }
+        if record
+            .unit
+            .as_deref()
+            .is_none_or(|unit| unit.trim().is_empty())
+        {
+            block(
+                &mut blocking,
+                &record.rule,
+                "missing_unit",
+                format!("rule '{}' has no unit", record.rule),
+            );
+        }
+        if record.threshold.as_ref().is_none_or(Value::is_null) {
+            block(
+                &mut blocking,
+                &record.rule,
+                "missing_threshold",
+                format!("rule '{}' has no threshold", record.rule),
+            );
+        }
+        if let Some(part) = &record.part {
+            if part.trim().is_empty() || !context.allowed_parts.contains(part) {
+                block(
+                    &mut blocking,
+                    &record.rule,
+                    "wrong_part",
+                    format!("rule '{}' references part '{}' outside the frozen scene", record.rule, part),
+                );
+            }
+        }
+        let Some(evidence) = record.evidence.as_object() else {
+            block(
+                &mut blocking,
+                &record.rule,
+                "insufficient_evidence",
+                format!("rule '{}' has no evidence object", record.rule),
+            );
+            continue;
+        };
+        let Some(bound) = evidence.get("binding") else {
+            block(
+                &mut blocking,
+                &record.rule,
+                "unbound_evidence",
+                format!("rule '{}' evidence has no binding", record.rule),
+            );
+            continue;
+        };
+        if bound != context.binding {
+            block(
+                &mut blocking,
+                &record.rule,
+                "wrong_binding",
+                format!("rule '{}' evidence is bound to a different freeze or output", record.rule),
+            );
+        }
+        if evidence.len() <= 1 && !matches!(record.rule.as_str(), "delivery.binding") {
+            block(
+                &mut blocking,
+                &record.rule,
+                "insufficient_evidence",
+                format!("rule '{}' evidence only contains a binding", record.rule),
+            );
         }
     }
     let mut unique_rules = Vec::new();
@@ -306,34 +336,27 @@ pub fn evaluate_checks(records: &[CheckRecord], required_rules: &[String]) -> Ga
         }
     }
     for rule in &unique_rules {
-        let matching: Vec<&CheckRecord> = records.iter().filter(|r| &r.rule == rule).collect();
-        let required: Vec<&&CheckRecord> = matching
+        let required: Vec<&CheckRecord> = records
             .iter()
-            .filter(|r| r.severity == Severity::Required)
+            .filter(|r| &r.rule == rule && r.severity == Severity::Required)
             .collect();
         if required.is_empty() {
-            let message = if matching.is_empty() {
-                format!("required check '{rule}' is missing")
-            } else {
-                format!("required check '{rule}' is only advisory")
-            };
             if !blocking.iter().any(|b| &b.rule == rule && b.status == "missing") {
-                blocking.push(BlockingCheck {
-                    rule: rule.clone(),
-                    severity: Severity::Required,
-                    status: "missing".into(),
-                    message,
-                });
+                block(
+                    &mut blocking,
+                    rule,
+                    "missing",
+                    format!("required internal check '{rule}' is missing"),
+                );
             }
         } else if !required.iter().any(|r| r.status == CheckStatus::Pass) {
-            let already = blocking.iter().any(|b| &b.rule == rule);
-            if !already {
-                blocking.push(BlockingCheck {
-                    rule: rule.clone(),
-                    severity: Severity::Required,
-                    status: "not_passed".into(),
-                    message: format!("required check '{rule}' has no pass record"),
-                });
+            if !blocking.iter().any(|b| &b.rule == rule) {
+                block(
+                    &mut blocking,
+                    rule,
+                    "not_passed",
+                    format!("required internal check '{rule}' has no pass record"),
+                );
             }
         }
     }
@@ -347,9 +370,11 @@ pub fn evaluate_checks(records: &[CheckRecord], required_rules: &[String]) -> Ga
     }
 }
 
-pub fn gate_json(records: &[CheckRecord], gate: &GateReport) -> Value {
+pub fn gate_json(records: &[CheckRecord], gate: &GateReport, binding: &Value) -> Value {
     json!({
         "schema": CHECK_SCHEMA,
+        "policy_version": POLICY_VERSION,
+        "binding": binding,
         "records": records,
         "gate": gate,
     })
@@ -359,7 +384,29 @@ pub fn gate_json(records: &[CheckRecord], gate: &GateReport) -> Value {
 mod tests {
     use super::*;
 
-    fn track(rule: &str, status: CheckStatus, severity: Severity) -> CheckRecord {
+    fn binding() -> Value {
+        json!({
+            "policy_version": POLICY_VERSION,
+            "freeze": {
+                "manifest_sha256": "a".repeat(64),
+                "source_blend_sha256": "b".repeat(64),
+                "dependencies": [],
+            },
+            "outputs": {
+                "glb": {"format": "glb", "lod": 0, "sha256": "c".repeat(64), "bytes": 10},
+                "stl": {"format": "stl", "lod": 0, "sha256": "d".repeat(64), "bytes": 20},
+            },
+        })
+    }
+
+    fn context<'a>(binding: &'a Value, parts: &'a [String]) -> CheckContext<'a> {
+        CheckContext {
+            binding,
+            allowed_parts: parts,
+        }
+    }
+
+    fn track(rule: &str, status: CheckStatus, severity: Severity, binding: &Value) -> CheckRecord {
         CheckRecord {
             stage: "test".into(),
             rule: rule.into(),
@@ -368,7 +415,7 @@ mod tests {
             measured: Some(json!(1)),
             unit: Some("count".into()),
             threshold: Some(json!(1)),
-            evidence: json!({"case": rule}),
+            evidence: json!({"case": rule, "binding": binding}),
             status,
             severity,
             message: None,
@@ -376,61 +423,96 @@ mod tests {
     }
 
     #[test]
-    fn required_fail_and_skipped_block_but_advisory_does_not() {
+    fn required_fail_skipped_missing_and_unknown_block() {
+        let binding = binding();
+        let parts = vec!["shell".to_string()];
+        let ctx = context(&binding, &parts);
         let rules = vec!["r.ok".to_string(), "r.rule".to_string()];
-        let pass = evaluate_checks(
-            &[track("r.ok", CheckStatus::Pass, Severity::Required)],
+        let missing = evaluate_checks(
+            &[track("r.ok", CheckStatus::Pass, Severity::Required, &binding)],
             &rules,
+            &ctx,
         );
-        assert!(!pass.passed);
-        assert_eq!(pass.blocking.len(), 1);
-        assert_eq!(pass.blocking[0].rule, "r.rule");
-        assert_eq!(pass.blocking[0].status, "missing");
+        assert!(!missing.passed);
+        assert_eq!(missing.blocking[0].rule, "r.rule");
+        assert_eq!(missing.blocking[0].status, "missing");
 
         for status in [CheckStatus::Fail, CheckStatus::Skipped] {
             let gate = evaluate_checks(
                 &[
-                    track("r.ok", CheckStatus::Pass, Severity::Required),
-                    track("r.rule", status, Severity::Required),
+                    track("r.ok", CheckStatus::Pass, Severity::Required, &binding),
+                    track("r.rule", status, Severity::Required, &binding),
                 ],
                 &rules,
+                &ctx,
             );
             assert!(!gate.passed);
-            assert_eq!(gate.blocking.len(), 1);
-            assert_eq!(gate.blocking[0].status, status.as_str());
+            assert!(gate.blocking.iter().any(|b| b.status == status.as_str()));
         }
-
-        let advisory = evaluate_checks(
+        let unknown = evaluate_checks(
             &[
-                track("r.ok", CheckStatus::Pass, Severity::Required),
-                track("r.rule", CheckStatus::Skipped, Severity::Required),
-                track("extra", CheckStatus::Fail, Severity::Advisory),
+                track("r.ok", CheckStatus::Pass, Severity::Required, &binding),
+                track("r.rule", CheckStatus::Pass, Severity::Required, &binding),
+                track("foreign.rule", CheckStatus::Pass, Severity::Required, &binding),
             ],
             &rules,
+            &ctx,
         );
-        assert!(!advisory.passed);
-        assert_eq!(advisory.advisory.len(), 1);
-
-        let all_pass = evaluate_checks(
-            &[
-                track("r.ok", CheckStatus::Pass, Severity::Required),
-                track("r.rule", CheckStatus::Pass, Severity::Required),
-                track("extra", CheckStatus::Fail, Severity::Advisory),
-            ],
-            &rules,
-        );
-        assert!(all_pass.passed);
-        assert_eq!(all_pass.blocking.len(), 0);
-        assert_eq!(all_pass.advisory.len(), 1);
+        assert!(!unknown.passed);
+        assert!(unknown.blocking.iter().any(|b| b.status == "unknown_rule"));
     }
 
     #[test]
-    fn advisory_pass_does_not_satisfy_a_required_rule() {
+    fn wrong_part_unbound_and_insufficient_evidence_block() {
+        let binding = binding();
+        let parts = vec!["shell".to_string()];
+        let ctx = context(&binding, &parts);
+        let rules = vec!["r.ok".to_string()];
+        let good = track("r.ok", CheckStatus::Pass, Severity::Required, &binding);
+        assert!(evaluate_checks(&[good.clone()], &rules, &ctx).passed);
+
+        let wrong_part = good.clone().with_part("not-in-this-scene");
+        let gate = evaluate_checks(&[wrong_part], &rules, &ctx);
+        assert!(!gate.passed);
+        assert!(gate.blocking.iter().any(|b| b.status == "wrong_part"));
+
+        let mut unbound = good.clone();
+        unbound.evidence = json!({"case": "r.ok"});
+        let gate = evaluate_checks(&[unbound], &rules, &ctx);
+        assert!(!gate.passed);
+        assert!(gate.blocking.iter().any(|b| b.status == "unbound_evidence"));
+
+        let mut wrong_binding = good.clone();
+        let other = json!({"policy_version": POLICY_VERSION, "freeze": {"source_blend_sha256": "e".repeat(64)}, "outputs": {"glb": {"sha256": "f".repeat(64)}, "stl": {"sha256": "a".repeat(64)}}});
+        wrong_binding.evidence = json!({"case": "r.ok", "binding": other});
+        let gate = evaluate_checks(&[wrong_binding], &rules, &ctx);
+        assert!(!gate.passed);
+        assert!(gate.blocking.iter().any(|b| b.status == "wrong_binding"));
+
+        let mut missing_measure = good.clone();
+        missing_measure.measured = None;
+        let gate = evaluate_checks(&[missing_measure], &rules, &ctx);
+        assert!(!gate.passed);
+        assert!(gate.blocking.iter().any(|b| b.status == "missing_measurement"));
+
+        let mut thin_evidence = good;
+        thin_evidence.evidence = json!({"binding": binding});
+        let gate = evaluate_checks(&[thin_evidence], &rules, &ctx);
+        assert!(!gate.passed);
+        assert!(gate.blocking.iter().any(|b| b.status == "insufficient_evidence"));
+    }
+
+    #[test]
+    fn invalid_binding_blocks_even_with_passing_records() {
+        let bad = json!({"policy_version": POLICY_VERSION});
+        let parts = vec!["shell".to_string()];
+        let ctx = context(&bad, &parts);
         let gate = evaluate_checks(
-            &[track("r.rule", CheckStatus::Pass, Severity::Advisory)],
-            &["r.rule".to_string()],
+            &[track("r.ok", CheckStatus::Pass, Severity::Required, &bad)],
+            &["r.ok".to_string()],
+            &ctx,
         );
         assert!(!gate.passed);
-        assert!(gate.blocking[0].message.contains("only advisory"));
+        assert!(gate.blocking.iter().any(|b| b.status == "invalid_binding"));
     }
 }

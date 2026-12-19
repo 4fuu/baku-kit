@@ -10,9 +10,12 @@
 # missing/dirty/unsupported dependency failures; centimeter textured single
 # closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
 # independent raw parsing and fresh-session readback; preservation/loss
-# reporting; required skipped/failed check gating; retained diagnostics;
-# whole-package publication without damaging the previous output; readback
-# with original source resources unavailable.
+# reporting; bound internal required-check gating blocking skipped/failed,
+# missing, wrong-part and unbound records; new-directory-only publication that
+# preserves existing packages, protected source/dependency/script paths,
+# working directory and BK_HOME; concurrent same-target delivery, lock
+# timeout and pre-publish recheck; retained diagnostics; readback with
+# original source resources unavailable.
 #
 # Environment:
 #   BK              bk executable (default: bk on PATH)
@@ -76,7 +79,9 @@ sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 # ---------------------------------------------------------------------------
 log "1. Build centimeter textured single-shell live fixture"
 magick -size 8x8 gradient:'#ff8000-#205080' "$WORK/src/tex.png"
+printf '// user hand-edited script sentinel\n' > "$WORK/src/hand.js"
 TEX_SHA=$(sha_of "$WORK/src/tex.png")
+HAND_SHA=$(sha_of "$WORK/src/hand.js")
 bk_session live session reset --width 64 --height 64 >/dev/null
 bk_session live script - --params "{\"img\":\"$WORK/src/tex.png\"}" >/dev/null <<'JS'
 C.scene.unit_settings.system = "METRIC";
@@ -134,6 +139,14 @@ LIVE_INSPECT_BEFORE=$(bk_session live inspect | jq -S '.data | {bounds,triangles
 LIVE_HISTORY_BEFORE=$(bk_session live history | jq -S '.data | {branch,head,sequence,ancestry}')
 jq -e '.head == "rev-000001" and .sequence == 1 and .branch == "main"' <<<"$LIVE_HISTORY_BEFORE" >/dev/null \
   || fail "live fixture did not publish revision 1"
+# Isolated guard fixture: every file must remain untouched by protected-path attempts.
+mkdir -p "$WORK/guard"
+cp "$WORK/src/base.blend" "$WORK/guard/base.blend"
+cp "$WORK/src/tex.png" "$WORK/guard/tex.png"
+printf '// guard hand-edited script\n' > "$WORK/guard/hand.js"
+GUARD_HASH=$(tree_hash "$WORK/guard")
+GUARD_LIST=$(cd "$WORK/guard" && find . -mindepth 1 -print | sort)
+SRC_LIST=$(cd "$WORK/src" && find . -mindepth 1 -print | sort)
 
 # ---------------------------------------------------------------------------
 # 2. Default live freeze and dual-format delivery.
@@ -160,11 +173,16 @@ jq -e '
   .freeze.frame.current == 1 and (.runtime_version | contains("0.7.5"))
 ' "$PKG/manifest.json" >/dev/null || fail "freeze manifest source fields wrong"
 jq -e --arg sha "$TEX_SHA" '
-  .checks.records | length > 0 and
-  all(.[]; (.stage|type)=="string" and (.rule|type)=="string" and has("part") and
-    has("location") and has("measured") and has("unit") and has("threshold") and
-    has("evidence") and (.status=="pass") and (.severity=="required"))
-' "$PKG/manifest.json" >/dev/null || fail "check records missing fields or not passing"
+  (.binding.policy_version == "bk.delivery.policy/1") and
+  (.checks.binding == .binding) and
+  (.checks.records | length) == 20 and
+  (.checks.records | all(.[]; (.rule | type) == "string" and (.stage | type) == "string")) and
+  (.binding as $b | all(.checks.records[];
+    (.stage|type)=="string" and (.rule|type)=="string" and has("part") and
+    has("location") and (.measured != null) and ((.unit|type)=="string") and
+    (.threshold != null) and (.evidence|type)=="object" and
+    (.evidence.binding == $b) and (.status=="pass") and (.severity=="required")))
+' "$PKG/manifest.json" >/dev/null || fail "check records missing fields, binding or not passing"
 jq -e --arg sha "$TEX_SHA" --arg resolved "$WORK/src/tex.png" '
   (.freeze.dependencies.images | length) == 1 and
   (.freeze.dependencies.images[0] |
@@ -274,35 +292,67 @@ LIVE_HISTORY_AFTER=$(bk_session live history | jq -S '.data | {branch,head,seque
 GOOD_HASH=$(tree_hash "$PKG")
 
 # ---------------------------------------------------------------------------
-# 3. Required skipped and failed external checks block publish.
+# 3. Existing outputs, protected paths and external reports are refused.
 # ---------------------------------------------------------------------------
-log "3. Required skipped/failed checks block publish and retain diagnostics"
-cat > "$WORK/check-block.json" <<'JSON'
-{"schema":"bk.checks/1","required_rules":["validation.wall_thickness","validation.naming"],
- "checks":[
-  {"stage":"validation","rule":"validation.wall_thickness","part":"shell","location":null,"measured":null,"unit":"mm","threshold":2.0,"evidence":{"reason":"not measured"},"status":"skipped","severity":"required","message":"thickness skipped"},
-  {"stage":"validation","rule":"validation.naming","part":"shell","location":null,"measured":1,"unit":"issues","threshold":0,"evidence":{"names":["bad"]},"status":"fail","severity":"required","message":"bad name"}
- ]}
+log "3. Existing outputs, protected paths and external reports are refused"
+set +e
+"$BK" --session live --json deliver "$PKG" > "$WORK/deliver-existing.json"
+EXIST_CODE=$?
+set -e
+[[ $EXIST_CODE -eq 5 ]] || fail "existing output exit code $EXIST_CODE"
+jq -e '.ok == false and .error.code == "OUTPUT_EXISTS"' "$WORK/deliver-existing.json" >/dev/null \
+  || fail "existing output not refused"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "existing output changed"
+
+for target in "$WORK/guard" "$WORK/src" "$WORK"; do
+  set +e
+  "$BK" --session live --json deliver "$target" > "$WORK/deliver-protected.json"
+  PROTECT_CODE=$?
+  set -e
+  [[ $PROTECT_CODE -eq 5 ]] || fail "protected target $target exit code $PROTECT_CODE"
+  jq -e '.error.code == "OUTPUT_EXISTS"' "$WORK/deliver-protected.json" >/dev/null \
+    || fail "existing protected target $target not refused"
+done
+
+mkdir -p "$WORK/out/existing-empty"
+set +e
+"$BK" --session live --json deliver "$WORK/out/existing-empty" > "$WORK/deliver-empty.json"
+EMPTY_CODE=$?
+set -e
+[[ $EMPTY_CODE -eq 5 ]] || fail "existing empty directory exit code $EMPTY_CODE"
+jq -e '.error.code == "OUTPUT_EXISTS"' "$WORK/deliver-empty.json" >/dev/null \
+  || fail "existing empty directory not refused"
+[[ -z "$(ls -A "$WORK/out/existing-empty")" ]] || fail "existing empty directory was modified"
+
+for target in "$WORK/src/delivery-out" "$BK_HOME/delivery-out"; do
+  set +e
+  "$BK" --session live --json deliver "$target" > "$WORK/deliver-overlap.json"
+  OVERLAP_CODE=$?
+  set -e
+  [[ $OVERLAP_CODE -eq 5 ]] || fail "overlap target $target exit code $OVERLAP_CODE"
+  jq -e '.error.code == "OUTPUT_OVERLAP"' "$WORK/deliver-overlap.json" >/dev/null \
+    || fail "overlap target $target not refused"
+  [[ ! -e "$target" ]] || fail "overlap target $target was created"
+done
+[[ "$(tree_hash "$WORK/guard")" == "$GUARD_HASH" ]] || fail "guard fixture changed"
+[[ "$(cd "$WORK/guard" && find . -mindepth 1 -print | sort)" == "$GUARD_LIST" ]] || fail "guard entries changed"
+[[ "$(sha_of "$WORK/src/base.blend")" == "$BASE_SHA" ]] || fail "source blend changed"
+[[ "$(sha_of "$WORK/src/tex.png")" == "$TEX_SHA" ]] || fail "source texture changed"
+[[ "$(sha_of "$WORK/src/hand.js")" == "$HAND_SHA" ]] || fail "handwritten script changed"
+
+cat > "$WORK/check-pass.json" <<'JSON'
+{"schema":"bk.checks/1","required_rules":["validation.wall_thickness"],"checks":[{"stage":"validation","rule":"validation.wall_thickness","part":"not-in-this-scene","evidence":{"source":"other.blend"},"status":"pass","severity":"required"}]}
 JSON
 set +e
-"$BK" --session live --json deliver "$PKG" --check-report "$WORK/check-block.json" > "$WORK/deliver-block.json"
-BLOCK_CODE=$?
+"$BK" --session live --json deliver "$WORK/out/report-target" --check-report "$WORK/check-pass.json" \
+  > "$WORK/deliver-report.json"
+REPORT_CODE=$?
 set -e
-[[ $BLOCK_CODE -eq 5 ]] || fail "blocked delivery exit code $BLOCK_CODE"
-jq -e '
-  .ok == false and .error.code == "CHECKS_BLOCKED" and
-  .data.status == "blocked" and .data.command_ok == false and .data.checks_passed == false and
-  .data.allowed_to_publish == false and .data.published == false and
-  (.data.blocking | map(.rule) | sort) == ["validation.naming","validation.wall_thickness"] and
-  (.data.diagnostics | length) > 0
-' "$WORK/deliver-block.json" >/dev/null || fail "blocked result wrong"
-[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "blocked delivery changed old output"
-DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-block.json")
-[[ -f "$DIAG/manifest.json" && -f "$DIAG/reports/checks.json" ]] || fail "diagnostics not retained"
-jq -e '.result == {allowed_to_publish:false, checks_passed:false, command_ok:false, published:false} and
-  .error.code == "CHECKS_BLOCKED" and
-  ([.checks.gate.blocking[].status] | sort) == ["fail","skipped"]' "$DIAG/manifest.json" >/dev/null \
-  || fail "diagnostics manifest wrong"
+[[ $REPORT_CODE -eq 2 ]] || fail "external check report flag was accepted (exit $REPORT_CODE)"
+jq -e '.ok == false and .error.code == "USAGE_ERROR"' "$WORK/deliver-report.json" >/dev/null \
+  || fail "external check report did not fail as usage error"
+[[ ! -e "$WORK/out/report-target" ]] || fail "rejected check report created output"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "rejected check report changed existing output"
 
 # ---------------------------------------------------------------------------
 # 4. Second-format single-shell failure preserves the old output.
@@ -327,22 +377,27 @@ cube("B", "b", 3);
 C.view_layer.update();
 return true;
 JS
+TWO_TARGET="$WORK/out/two-shell"
 set +e
-"$BK" --session two --json deliver "$PKG" > "$WORK/deliver-two.json"
+"$BK" --session two --json deliver "$TWO_TARGET" > "$WORK/deliver-two.json"
 TWO_CODE=$?
 set -e
 [[ $TWO_CODE -eq 5 ]] || fail "two-shell delivery exit code $TWO_CODE"
 jq -e '.error.code == "CHECKS_BLOCKED" and (.data.blocking | map(.rule)) == ["print.single_shell"]' \
   "$WORK/deliver-two.json" >/dev/null || fail "two-shell did not block on print.single_shell"
+[[ ! -e "$TWO_TARGET" ]] || fail "blocked delivery created target directory"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "two-shell failure changed old output"
 DIAG_TWO=$(jq -r '.data.diagnostics' "$WORK/deliver-two.json")
 jq -e '
   (.result.published == false) and
-  any(.checks.records[]; .rule == "print.single_shell" and .status == "fail" and .measured == 2)
-' "$DIAG_TWO/manifest.json" >/dev/null || fail "two-shell diagnostics wrong"
+  (.checks.binding == .binding) and
+  any(.checks.records[]; .rule == "print.single_shell" and .status == "fail" and .measured == 2 and .evidence.binding == $b)
+' --argjson b "$(jq -c '.binding' "$DIAG_TWO/manifest.json")" "$DIAG_TWO/manifest.json" >/dev/null || fail "two-shell diagnostics wrong"
 jq -e '
   ([.checks.records[] | select(.rule | startswith("web.")) | .status] | length > 0 and all(. == "pass"))
 ' "$DIAG_TWO/manifest.json" >/dev/null || fail "web checks did not pass before print failure"
+jq -e '(.binding) as $b | any(.checks.records[]; .rule == "delivery.binding" and .status == "pass" and .evidence.binding == $b)' \
+  "$DIAG_TWO/manifest.json" >/dev/null || fail "missing bound delivery.binding record"
 
 # ---------------------------------------------------------------------------
 # 5. Pending requests and stale expected sequence block freeze.
@@ -354,35 +409,41 @@ jq -n --arg session live --arg branch main --arg head rev-000001 '
    expected:{branch:$branch, head:$head, sequence:1}, operation:{kind:"test"},
    gaps:[], started_at_unix_ms:1}
 ' > "$BK_HOME/scenes/live/intents/req-pending-freeze.json"
+PEND_TARGET="$WORK/out/pending-target"
 set +e
-"$BK" --session live --json deliver "$PKG" > "$WORK/deliver-pending.json"
+"$BK" --session live --json deliver "$PEND_TARGET" > "$WORK/deliver-pending.json"
 PEND_CODE=$?
 set -e
 [[ $PEND_CODE -eq 5 ]] || fail "pending exit code $PEND_CODE"
 jq -e '.error.code == "REQUEST_PENDING" and .data.published == false' "$WORK/deliver-pending.json" >/dev/null \
   || fail "pending request not reported"
+[[ ! -e "$PEND_TARGET" ]] || fail "pending failure created target directory"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "pending failure changed old output"
 rm "$BK_HOME/scenes/live/intents/req-pending-freeze.json"
+SEQ_TARGET="$WORK/out/seq-target"
 set +e
-"$BK" --session live --expect-sequence 0 --json deliver "$PKG" > "$WORK/deliver-seq.json"
+"$BK" --session live --expect-sequence 0 --json deliver "$SEQ_TARGET" > "$WORK/deliver-seq.json"
 SEQ_CODE=$?
 set -e
 [[ $SEQ_CODE -eq 5 ]] || fail "stale sequence exit code $SEQ_CODE"
 jq -e '.error.code == "STALE_HEAD" and .error.details.expected_sequence == 0 and .error.details.sequence == 1' \
   "$WORK/deliver-seq.json" >/dev/null || fail "stale sequence not reported"
+[[ ! -e "$SEQ_TARGET" ]] || fail "stale sequence failure created target directory"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "stale sequence failure changed old output"
 
 # ---------------------------------------------------------------------------
 # 6. Explicit revision relative path cannot guess original base.
 # ---------------------------------------------------------------------------
 log "6. Explicit revision with relative external path fails without guessing"
+REL_TARGET="$WORK/out/rel-target"
 set +e
-"$BK" --session live --json deliver "$PKG" --revision rev-000001 > "$WORK/deliver-rel.json"
+"$BK" --session live --json deliver "$REL_TARGET" --revision rev-000001 > "$WORK/deliver-rel.json"
 REL_CODE=$?
 set -e
 [[ $REL_CODE -eq 5 ]] || fail "unresolved base exit code $REL_CODE"
 jq -e '.error.code == "DEPENDENCY_BASE_UNAVAILABLE" and .error.details.raw == "//tex.png"' \
   "$WORK/deliver-rel.json" >/dev/null || fail "relative revision dependency did not fail explicitly"
+[[ ! -e "$REL_TARGET" ]] || fail "unresolved base failure created target directory"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "unresolved base failure changed old output"
 
 # ---------------------------------------------------------------------------
@@ -476,13 +537,15 @@ me.materials.append(mat);
 return true;
 JS
 rm "$WORK/src/missing.png"
+MISS_TARGET="$WORK/out/missing-target"
 set +e
-"$BK" --session missing --json deliver "$PKG" > "$WORK/deliver-missing.json"
+"$BK" --session missing --json deliver "$MISS_TARGET" > "$WORK/deliver-missing.json"
 MISS_CODE=$?
 set -e
 [[ $MISS_CODE -eq 5 ]] || fail "missing dependency exit code $MISS_CODE"
 jq -e '.error.code == "DEPENDENCY_MISSING" and (.error.message | contains("missing.png"))' \
   "$WORK/deliver-missing.json" >/dev/null || fail "missing dependency not explicit"
+[[ ! -e "$MISS_TARGET" ]] || fail "missing dependency failure created target"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "missing dependency changed old output"
 
 magick -size 6x6 xc:'#30ff80' "$WORK/src/dirty.png"
@@ -509,20 +572,101 @@ me.materials.append(mat);
 img.pixels[0] = 0.25;
 return true;
 JS
+DIRTY_TARGET="$WORK/out/dirty-target"
 set +e
-"$BK" --session dirty --json deliver "$PKG" > "$WORK/deliver-dirty.json"
+"$BK" --session dirty --json deliver "$DIRTY_TARGET" > "$WORK/deliver-dirty.json"
 DIRTY_CODE=$?
 set -e
 [[ $DIRTY_CODE -eq 5 ]] || fail "dirty dependency exit code $DIRTY_CODE"
 jq -e '.error.code == "DEPENDENCY_DIRTY" and (.error.message | contains("dirty.png"))' \
   "$WORK/deliver-dirty.json" >/dev/null || fail "dirty dependency not explicit"
+[[ ! -e "$DIRTY_TARGET" ]] || fail "dirty dependency failure created target"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "dirty dependency changed old output"
 [[ "$(sha_of "$WORK/src/dirty.png")" == "$DIRTY_SHA" ]] || fail "dirty source texture changed"
 
 # ---------------------------------------------------------------------------
-# 9. Fresh-session readback with original source resources unavailable.
+# 9. Concurrent same-target deliveries and pre-publish recheck.
 # ---------------------------------------------------------------------------
-log "9. Read back published GLB/STL/frozen source with original texture unavailable"
+log "9. Concurrent same-target delivery and pre-publish recheck"
+CONC_TARGET="$WORK/out/concurrent"
+(
+  set +e
+  "$BK" --session live --json deliver "$CONC_TARGET" > "$WORK/conc-live.json"
+  echo $? > "$WORK/conc-live.code"
+) &
+CONC_PID1=$!
+(
+  set +e
+  "$BK" --session packed --json deliver "$CONC_TARGET" > "$WORK/conc-packed.json"
+  echo $? > "$WORK/conc-packed.code"
+) &
+CONC_PID2=$!
+wait "$CONC_PID1" || true
+wait "$CONC_PID2" || true
+CONC_CODE1=$(cat "$WORK/conc-live.code")
+CONC_CODE2=$(cat "$WORK/conc-packed.code")
+if [[ "$CONC_CODE1" == "0" && "$CONC_CODE2" != "0" ]] || \
+   [[ "$CONC_CODE1" != "0" && "$CONC_CODE2" == "0" ]]; then
+  :
+else
+  fail "concurrent same-target deliveries did not produce one winner ($CONC_CODE1, $CONC_CODE2)"
+fi
+if [[ "$CONC_CODE1" == "0" ]]; then
+  CONC_WIN="$WORK/conc-live.json"
+  CONC_LOSE="$WORK/conc-packed.json"
+else
+  CONC_WIN="$WORK/conc-packed.json"
+  CONC_LOSE="$WORK/conc-live.json"
+fi
+jq -e '.ok == true and .data.published == true and .data.checks_passed == true' "$CONC_WIN" >/dev/null \
+  || fail "concurrent winner result wrong"
+jq -e '.ok == false and (.error.code == "OUTPUT_EXISTS" or .error.code == "OUTPUT_BUSY")' "$CONC_LOSE" >/dev/null \
+  || fail "concurrent loser error wrong"
+jq -e '.result.published == true and .checks.gate.passed == true' "$CONC_TARGET/manifest.json" >/dev/null \
+  || fail "concurrent published package invalid"
+CONC_HASH=$(tree_hash "$CONC_TARGET")
+sleep 0.2
+[[ "$(tree_hash "$CONC_TARGET")" == "$CONC_HASH" ]] || fail "concurrent target changed after publish"
+
+RECHECK_TARGET="$WORK/out/recheck-target"
+"$BK" --session live --json deliver "$RECHECK_TARGET" > "$WORK/recheck.json" &
+RECHECK_PID=$!
+STAGING_SEEN=0
+for _ in $(seq 1 100); do
+  shopt -s nullglob
+  stages=("$WORK/out"/.bk-delivery-stage-*)
+  shopt -u nullglob
+  if [[ ${#stages[@]} -ge 1 ]]; then
+    STAGING_SEEN=1
+    break
+  fi
+  sleep 0.1
+done
+[[ $STAGING_SEEN -eq 1 ]] || fail "delivery staging directory was not observed"
+mkdir "$RECHECK_TARGET"
+printf 'keep me\n' > "$RECHECK_TARGET/sentinel.txt"
+RECHECK_HASH=$(tree_hash "$RECHECK_TARGET")
+set +e
+wait "$RECHECK_PID"
+RECHECK_CODE=$?
+set -e
+[[ $RECHECK_CODE -eq 5 ]] || fail "pre-publish recheck exit code $RECHECK_CODE"
+jq -e '.ok == false and .error.code == "OUTPUT_EXISTS" and .data.command_ok == false and
+  .data.checks_passed == true and .data.allowed_to_publish == false and .data.published == false' \
+  "$WORK/recheck.json" >/dev/null \
+  || fail "pre-publish recheck did not refuse concurrently created target with separate flags"
+[[ "$(tree_hash "$RECHECK_TARGET")" == "$RECHECK_HASH" ]] || fail "pre-publish recheck modified existing target"
+RECHECK_DIAG=$(jq -r '.data.diagnostics' "$WORK/recheck.json")
+jq -e '.result == {allowed_to_publish:false, checks_passed:true, command_ok:false, published:false}' \
+  "$RECHECK_DIAG/manifest.json" >/dev/null || fail "pre-publish diagnostics result flags wrong"
+[[ "$(cat "$RECHECK_TARGET/sentinel.txt")" == "keep me" ]] || fail "pre-publish target sentinel changed"
+[[ "$(find "$RECHECK_TARGET" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]] || fail "pre-publish target received package files"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "pre-publish recheck changed first package"
+
+# ---------------------------------------------------------------------------
+# 10. Fresh-session readback with original source resources unavailable.
+# ---------------------------------------------------------------------------
+log "10. Read back published GLB/STL/frozen source with original texture unavailable"
 mv "$WORK/src/tex.png" "$WORK/src/tex.png.hidden"
 BK_HOME="$WORK/rhome" "$BK" --session rg --json session reset --width 64 --height 64 >/dev/null
 BK_HOME="$WORK/rhome" "$BK" --session rg --json script "$GLB" \
@@ -569,5 +713,13 @@ jq -e '.ok == true and (.data.result.image_path | startswith("//dependencies/"))
   .data.result.size == [8,8] and .data.result.packed == false and .data.result.dirty == false' \
   "$WORK/rb-freeze.json" >/dev/null || fail "frozen source is not self-contained"
 mv "$WORK/src/tex.png.hidden" "$WORK/src/tex.png"
+
+# All original fixture files must remain byte-identical and the guard tree intact.
+[[ "$(tree_hash "$WORK/guard")" == "$GUARD_HASH" ]] || fail "guard fixture changed during test"
+[[ "$(cd "$WORK/guard" && find . -mindepth 1 -print | sort)" == "$GUARD_LIST" ]] || fail "guard fixture entries changed"
+[[ "$(sha_of "$WORK/src/base.blend")" == "$BASE_SHA" ]] || fail "original base.blend changed"
+[[ "$(sha_of "$WORK/src/tex.png")" == "$TEX_SHA" ]] || fail "original tex.png changed"
+[[ "$(sha_of "$WORK/src/hand.js")" == "$HAND_SHA" ]] || fail "original hand.js changed"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "first published package changed"
 
 log "delivery contract assertions passed"
