@@ -1,6 +1,6 @@
 # Baku Kit
 
-Baku Kit is a command-line toolkit for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. The current implementation is the Rust CLI (`bk`), covering a Phase 1 modeling workflow: generating an editable chair, previewing selections, editing mesh parts, exchanging GLB parts, and keeping work on branches. The agent skill lives at [skills/baku-kit/SKILL.md](skills/baku-kit/SKILL.md) (being added separately).
+Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. You can generate a chair, edit individual parts and compare variants against a reference image or each other. The CLI embeds the modeling scripts and a prebuilt TypeScript and Three.js viewer. You don't need Node.js to install or use it.
 
 **Status: early Phase 1 implementation.** The CLI and workflow below work with the pinned Baku 0.7.5 runtime. Features planned for later phases, including code generation, are tracked in [ROADMAP.md](ROADMAP.md) and are not part of this CLI yet.
 
@@ -13,14 +13,15 @@ Baku Kit is a command-line toolkit for building and refining editable 3D assets 
 
 ## Prerequisites
 
-- **Baku 0.7.5:** Follow [docs/runtime.md](docs/runtime.md) to install, verify, and configure the pinned Linux x64 runtime. Put `ba` on `PATH` or set `BK_BA` to its executable path. Other platforms and GPU rendering were not tested.
+- **Baku 0.7.5:** Follow [docs/runtime.md](docs/runtime.md) to install and verify the Linux x64 runtime. Put `ba` on `PATH` or set `BK_BA` to its executable path. The headless runtime also passed a CPU smoke test on macOS ARM64. GPU rendering was not tested.
 - **Rust toolchain with Cargo:** needed to build and install `bk`.
+- The quick start uses `jq` to summarize JSON. The optional browser viewer requires WebGL 2.
 
 ## Install
 
 ```sh
 # After setting up Baku 0.7.5 as described in docs/runtime.md:
-cargo install --path .
+cargo install --locked --path .
 export PATH="$HOME/.cargo/bin:$PATH"
 # Also put the directory containing Baku's ba on PATH, or set BK_BA=/path/to/ba.
 export PATH="$HOME/.local/bin:$PATH"
@@ -47,7 +48,8 @@ The inspected scene reports `complete: true`, 12 parts, and dimensions measuring
 
 - [docs/modeling.md](docs/modeling.md) covers the current Rust CLI modeling workflow in detail: chair generation, selection and edit syntax, GLB labels and exchange, branch history, recovery, native script recipes for units, origins, parenting, and transforms, and current limitations.
 - [docs/runtime.md](docs/runtime.md) covers installing and verifying Baku 0.7.5, measured headless behavior, CPU preview checks, and runtime constraints.
-- [skills/baku-kit/SKILL.md](skills/baku-kit/SKILL.md) is the agent-facing usage guide for Baku Kit (being added separately).
+- [Review a chair](docs/review.md) shows how to match a side reference, compare two seat widths and watch edits with `bk viewer`.
+- [Baku Kit skill](skills/baku-kit/SKILL.md) guides a shell-capable agent through the workflow.
 - [ROADMAP.md](ROADMAP.md) lists planned phases and acceptance criteria beyond the current implementation.
 
 ## Current limitations
