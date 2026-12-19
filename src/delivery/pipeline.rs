@@ -8,15 +8,21 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::checks::{
-    evaluate_checks, gate_json, CheckContext, CheckMeasurement, CheckRecord, POLICY_VERSION,
-    REQUIRED_RULES,
+    evaluate_checks, gate_json, CheckComparison, CheckContext, CheckMeasurement, CheckPlan,
+    CheckRecord, CheckScope, CheckStatus, PlannedCheck, CHECK_PLAN_SCHEMA, POLICY_VERSION,
 };
 use super::common::{
     delivery_action, now_unix_ms, open_blend, run_script, scene_inspection, start_fresh,
     with_isolated, write_json, GLB_SCRIPT,
 };
-use super::formats::{bounds_from_json, bounds_match, parse_glb, parse_stl, Bounds, GlbReport};
+use super::formats::{
+    bounds_from_json, bounds_match, parse_glb, parse_stl, Bounds, GlbReport, StlReport,
+};
 use super::freeze::{freeze_scene, FreezeRequest, FreezeSource};
+use super::profiles::{
+    output_formats, profile_json, required_rules, DeliveryProfile, PrintValidationRequest,
+    PrintWallEvidence, MIB,
+};
 use super::sha256;
 
 pub const DELIVERY_SCHEMA: &str = "bk.delivery/1";
@@ -116,6 +122,7 @@ pub struct DeliverRequest {
     pub out: PathBuf,
     pub source: FreezeSource,
     pub expected_sequence: Option<u64>,
+    pub profile: Option<DeliveryProfile>,
 }
 
 #[derive(Debug, Clone)]
@@ -520,12 +527,12 @@ fn verify_bound_artifacts(staging: &Path, binding: &Value) -> Result<(), BkError
             dependency["bytes"].as_u64().unwrap_or(0),
         );
     }
-    for key in ["glb", "stl"] {
+    for (key, output) in binding["outputs"].as_object().into_iter().flatten() {
         check(
             &format!("output.{key}"),
-            binding["outputs"][key]["path"].as_str().unwrap_or(""),
-            binding["outputs"][key]["sha256"].as_str().unwrap_or(""),
-            binding["outputs"][key]["bytes"].as_u64().unwrap_or(0),
+            output["path"].as_str().unwrap_or(""),
+            output["sha256"].as_str().unwrap_or(""),
+            output["bytes"].as_u64().unwrap_or(0),
         );
     }
     if !mismatches.is_empty() {
@@ -535,6 +542,136 @@ fn verify_bound_artifacts(staging: &Path, binding: &Value) -> Result<(), BkError
         )
         .fix_hint("Retry the delivery; staged files must not change after verification.")
         .details(json!({ "mismatches": mismatches })));
+    }
+    Ok(())
+}
+
+fn verify_publish_bundle(
+    staging: &Path,
+    plan: &CheckPlan,
+    binding: &Value,
+    allowed_parts: &[String],
+) -> Result<(), BkError> {
+    let manifest = super::common::read_json(&staging.join("manifest.json")).map_err(|err| {
+        BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            format!(
+                "Could not reread staged manifest before publication: {}",
+                err.message
+            ),
+        )
+    })?;
+    let plan_value = serde_json::to_value(plan).map_err(|err| {
+        BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            format!("Could not serialize delivery plan for verification: {err}"),
+        )
+    })?;
+    if manifest["plan"] != plan_value || manifest["binding"] != *binding {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged manifest plan or binding changed before publication",
+        ));
+    }
+    let records: Vec<CheckRecord> = serde_json::from_value(manifest["checks"]["records"].clone())
+        .map_err(|err| {
+        BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            format!("Staged check records cannot be parsed before publication: {err}"),
+        )
+    })?;
+    let context = CheckContext {
+        binding,
+        allowed_parts,
+    };
+    let gate = evaluate_checks(&records, plan, &context);
+    if !gate.passed {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged check plan no longer passes full pre-publish verification",
+        )
+        .details(json!({ "blocking": gate.blocking })));
+    }
+    let Some(manifest_outputs) = manifest["outputs"].as_object() else {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged manifest has no outputs object",
+        ));
+    };
+    let mut output_keys: Vec<String> = manifest_outputs.keys().cloned().collect();
+    output_keys.sort();
+    let mut planned_outputs = plan.outputs.clone();
+    planned_outputs.sort();
+    if output_keys != planned_outputs {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            format!(
+                "Staged outputs {:?} do not match planned outputs {:?}",
+                output_keys, planned_outputs
+            ),
+        ));
+    }
+    for (key, output) in manifest_outputs {
+        let Some(path) = output["path"].as_str() else {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Staged output '{key}' has no package path"),
+            ));
+        };
+        if !staging.join(path).is_file() {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Staged output file '{path}' is missing before publication"),
+            ));
+        }
+    }
+    if !plan.outputs.contains(&"glb".to_string()) && staging.join("web").exists() {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "GLB directory exists for a plan that does not produce GLB",
+        ));
+    }
+    if !plan.outputs.contains(&"stl".to_string()) && staging.join("print").exists() {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "STL directory exists for a plan that does not produce STL",
+        ));
+    }
+    let reports = manifest["reports"].as_object().ok_or_else(|| {
+        BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged manifest has no reports map",
+        )
+    })?;
+    for (label, path) in reports {
+        let Some(path) = path.as_str() else {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Report '{label}' has no path"),
+            ));
+        };
+        if !staging.join(path).is_file() {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Staged report file '{path}' is missing before publication"),
+            ));
+        }
+    }
+    let checks_report =
+        super::common::read_json(&staging.join("reports/checks.json")).map_err(|err| {
+            BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Could not reread staged checks.json: {}", err.message),
+            )
+        })?;
+    if checks_report["gate"]["passed"].as_bool() != Some(true)
+        || checks_report["plan"] != plan_value
+        || checks_report["binding"] != *binding
+    {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Staged checks report no longer matches the passing plan and binding",
+        ));
     }
     Ok(())
 }
@@ -1247,18 +1384,36 @@ struct WebPreservationFlags {
     textures: bool,
 }
 
-fn analyze_preservation(
-    inventory: &Value,
-    dependencies: &Value,
-    materials: &MaterialAnalysis,
-    textures: &TextureAnalysis,
-    ids: &WebIdsAnalysis,
-    web: WebPreservationFlags,
-) -> (Value, Vec<Value>) {
+struct PreservationInputs<'a> {
+    inventory: &'a Value,
+    dependencies: &'a Value,
+    materials: Option<&'a MaterialAnalysis>,
+    textures: Option<&'a TextureAnalysis>,
+    ids: Option<&'a WebIdsAnalysis>,
+    web: Option<WebPreservationFlags>,
+    include_glb: bool,
+    include_stl: bool,
+}
+
+fn analyze_preservation(inputs: PreservationInputs<'_>) -> (Value, Vec<Value>) {
+    let inventory = inputs.inventory;
+    let dependencies = inputs.dependencies;
     let counts = &inventory["counts"];
     let armatures = counts["armatures"].as_u64().unwrap_or(0);
     let actions = counts["actions"].as_u64().unwrap_or(0);
-    let materials_present = !materials.expected_materials.is_empty();
+    let source_material_names: Vec<Value> = match inputs.materials {
+        Some(materials) => materials
+            .expected_materials
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect(),
+        None => used_materials(inventory)
+            .into_iter()
+            .map(Value::String)
+            .collect(),
+    };
+    let materials_present = !source_material_names.is_empty();
     let ids_present = inventory["objects"]
         .as_array()
         .into_iter()
@@ -1275,200 +1430,1386 @@ fn analyze_preservation(
         .unwrap_or_default();
     let textures_present = !images.is_empty();
     let mut losses = Vec::new();
+    let mut preservation = Map::new();
 
-    let glb_materials = if !materials_present {
-        "not_present"
-    } else if !materials.complex_materials.is_empty() || !web.materials {
-        if materials.expected_materials.iter().all(|name| {
-            materials.raw_materials.contains(name) && materials.readback_materials.contains(name)
-        }) {
+    if inputs.include_glb {
+        let materials = inputs.materials.expect("GLB preservation needs materials");
+        let textures = inputs.textures.expect("GLB preservation needs textures");
+        let ids = inputs.ids.expect("GLB preservation needs ids");
+        let web = inputs.web.expect("GLB preservation needs web flags");
+        let glb_materials = if !materials_present {
+            "not_present"
+        } else if !materials.complex_materials.is_empty() || !web.materials {
+            if materials.expected_materials.iter().all(|name| {
+                materials.raw_materials.contains(name)
+                    && materials.readback_materials.contains(name)
+            }) {
+                "partial"
+            } else {
+                "lost"
+            }
+        } else {
+            "preserved"
+        };
+        let glb_hierarchy = if web.hierarchy { "preserved" } else { "lost" };
+        let glb_ids = if web.ids { "preserved" } else { "lost" };
+        let glb_textures = if !textures_present {
+            "not_present"
+        } else if web.textures {
+            "preserved"
+        } else if !textures.raw_embedded_hashes.is_empty() {
             "partial"
         } else {
             "lost"
+        };
+        let glb_skeleton = if armatures > 0 { "lost" } else { "not_present" };
+        let glb_actions = if actions > 0 { "lost" } else { "not_present" };
+        if !materials.complex_materials.is_empty() {
+            losses.push(json!({
+                "format": "glb",
+                "kind": "material_nodes",
+                "detail": "Procedural material node graphs are reduced to glTF PBR channels.",
+                "items": materials.complex_materials,
+            }));
         }
-    } else {
-        "preserved"
-    };
-    let glb_hierarchy = if web.hierarchy { "preserved" } else { "lost" };
-    let glb_ids = if web.ids { "preserved" } else { "lost" };
-    let glb_textures = if !textures_present {
-        "not_present"
-    } else if web.textures {
-        "preserved"
-    } else if !textures.raw_embedded_hashes.is_empty() {
-        "partial"
-    } else {
-        "lost"
-    };
-    let glb_skeleton = if armatures > 0 { "lost" } else { "not_present" };
-    let glb_actions = if actions > 0 { "lost" } else { "not_present" };
-    if !materials.complex_materials.is_empty() {
-        losses.push(json!({
-            "format": "glb",
-            "kind": "material_nodes",
-            "detail": "Procedural material node graphs are reduced to glTF PBR channels.",
-            "items": materials.complex_materials,
-        }));
-    }
-    if armatures > 0 {
-        losses.push(json!({
-            "format": "glb",
-            "kind": "skeleton",
-            "detail": "Static GLB delivery does not carry armatures.",
-            "items": inventory["armatures"],
-        }));
-    }
-    if actions > 0 {
-        losses.push(json!({
-            "format": "glb",
-            "kind": "actions",
-            "detail": "Static GLB delivery does not carry animation actions.",
-            "items": inventory["actions"],
-        }));
-    }
-    let material_dep_hashes: BTreeSet<&str> = textures
-        .expected_hashes
-        .values()
-        .map(String::as_str)
-        .collect();
-    let mut glb_unembedded = Vec::new();
-    for image in &images {
-        if image["storage"] == "file" {
-            if let Some(sha) = image["sha256"].as_str() {
-                if !material_dep_hashes.contains(sha) {
-                    glb_unembedded.push(json!({
-                        "name": image["name"],
-                        "sha256": sha,
-                        "usages": image["usages"],
-                    }));
+        if armatures > 0 {
+            losses.push(json!({
+                "format": "glb",
+                "kind": "skeleton",
+                "detail": "Static GLB delivery does not carry armatures.",
+                "items": inventory["armatures"],
+            }));
+        }
+        if actions > 0 {
+            losses.push(json!({
+                "format": "glb",
+                "kind": "actions",
+                "detail": "Static GLB delivery does not carry animation actions.",
+                "items": inventory["actions"],
+            }));
+        }
+        let material_dep_hashes: BTreeSet<&str> = textures
+            .expected_hashes
+            .values()
+            .map(String::as_str)
+            .collect();
+        let mut glb_unembedded = Vec::new();
+        for image in &images {
+            if image["storage"] == "file" {
+                if let Some(sha) = image["sha256"].as_str() {
+                    if !material_dep_hashes.contains(sha) {
+                        glb_unembedded.push(json!({
+                            "name": image["name"],
+                            "sha256": sha,
+                            "usages": image["usages"],
+                        }));
+                    }
                 }
             }
         }
-    }
-    if !glb_unembedded.is_empty() {
-        losses.push(json!({
-            "format": "glb",
-            "kind": "dependency_not_embedded",
-            "detail": "Frozen dependencies without a material output channel are not exported into the static GLB.",
-            "items": glb_unembedded,
-        }));
+        if !glb_unembedded.is_empty() {
+            losses.push(json!({
+                "format": "glb",
+                "kind": "dependency_not_embedded",
+                "detail": "Frozen dependencies without a material output channel are not exported into the static GLB.",
+                "items": glb_unembedded,
+            }));
+        }
+        preservation.insert(
+            "glb".into(),
+            json!({
+                "materials": glb_materials,
+                "hierarchy": glb_hierarchy,
+                "ids": glb_ids,
+                "skeleton": glb_skeleton,
+                "actions": glb_actions,
+                "textures": glb_textures,
+            }),
+        );
+        preservation.insert(
+            "notes".into(),
+            json!({
+                "glb_id_issues": ids.issues,
+                "glb_textures": textures.matched,
+            }),
+        );
     }
 
-    let stl_materials = if materials_present {
-        "lost"
-    } else {
-        "not_present"
-    };
-    let stl_hierarchy = if hierarchy_present {
-        "lost"
-    } else {
-        "not_present"
-    };
-    let stl_ids = if ids_present { "lost" } else { "not_present" };
-    let stl_textures = if textures_present {
-        "lost"
-    } else {
-        "not_present"
-    };
-    let stl_skeleton = if armatures > 0 { "lost" } else { "not_present" };
-    let stl_actions = if actions > 0 { "lost" } else { "not_present" };
-    if materials_present {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "materials",
-            "detail": "STL stores triangles only; material names, slots and assignments are lost.",
-            "items": materials.expected_materials,
-        }));
+    if inputs.include_stl {
+        let stl_materials = if materials_present {
+            "lost"
+        } else {
+            "not_present"
+        };
+        let stl_hierarchy = if hierarchy_present {
+            "lost"
+        } else {
+            "not_present"
+        };
+        let stl_ids = if ids_present { "lost" } else { "not_present" };
+        let stl_textures = if textures_present {
+            "lost"
+        } else {
+            "not_present"
+        };
+        let stl_skeleton = if armatures > 0 { "lost" } else { "not_present" };
+        let stl_actions = if actions > 0 { "lost" } else { "not_present" };
+        if materials_present {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "materials",
+                "detail": "STL stores triangles only; material names, slots and assignments are lost.",
+                "items": source_material_names,
+            }));
+        }
+        if textures_present {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "textures",
+                "detail": "STL carries no textures, UVs or material links; frozen image bytes are not embedded.",
+                "items": images.iter().map(|image| json!({
+                    "name": image["name"],
+                    "sha256": image["sha256"],
+                    "storage": image["storage"],
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        if ids_present {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "ids",
+                "detail": "STL has no part identifiers; part identity is lost after export.",
+                "items": inventory["objects"].as_array().into_iter().flatten()
+                    .filter(|object| !object["id"].is_null())
+                    .map(|object| json!({"name": object["name"], "id": object["id"]}))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        if hierarchy_present {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "hierarchy",
+                "detail": "STL flattens evaluated geometry into triangles; object hierarchy is lost.",
+                "items": inventory["objects"].as_array().into_iter().flatten()
+                    .filter(|object| object["type"] != "MESH" || !object["parent"].is_null())
+                    .map(|object| json!({"name": object["name"], "type": object["type"], "parent": object["parent"]}))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        if armatures > 0 {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "skeleton",
+                "detail": "STL does not carry armatures.",
+                "items": inventory["armatures"],
+            }));
+        }
+        if actions > 0 {
+            losses.push(json!({
+                "format": "stl",
+                "kind": "actions",
+                "detail": "STL does not carry animation actions.",
+                "items": inventory["actions"],
+            }));
+        }
+        preservation.insert(
+            "stl".into(),
+            json!({
+                "materials": stl_materials,
+                "hierarchy": stl_hierarchy,
+                "ids": stl_ids,
+                "skeleton": stl_skeleton,
+                "actions": stl_actions,
+                "textures": stl_textures,
+            }),
+        );
     }
-    if textures_present {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "textures",
-            "detail": "STL carries no textures, UVs or material links; frozen image bytes are not embedded.",
-            "items": images.iter().map(|image| json!({
-                "name": image["name"],
-                "sha256": image["sha256"],
-                "storage": image["storage"],
-            })).collect::<Vec<_>>(),
-        }));
-    }
-    if ids_present {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "ids",
-            "detail": "STL has no part identifiers; part identity is lost after export.",
-            "items": inventory["objects"].as_array().into_iter().flatten()
-                .filter(|object| !object["id"].is_null())
-                .map(|object| json!({"name": object["name"], "id": object["id"]}))
-                .collect::<Vec<_>>(),
-        }));
-    }
-    if hierarchy_present {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "hierarchy",
-            "detail": "STL flattens evaluated geometry into triangles; object hierarchy is lost.",
-            "items": inventory["objects"].as_array().into_iter().flatten()
-                .filter(|object| object["type"] != "MESH" || !object["parent"].is_null())
-                .map(|object| json!({"name": object["name"], "type": object["type"], "parent": object["parent"]}))
-                .collect::<Vec<_>>(),
-        }));
-    }
-    if armatures > 0 {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "skeleton",
-            "detail": "STL does not carry armatures.",
-            "items": inventory["armatures"],
-        }));
-    }
-    if actions > 0 {
-        losses.push(json!({
-            "format": "stl",
-            "kind": "actions",
-            "detail": "STL does not carry animation actions.",
-            "items": inventory["actions"],
-        }));
-    }
-    let preservation = json!({
-        "glb": {
-            "materials": glb_materials,
-            "hierarchy": glb_hierarchy,
-            "ids": glb_ids,
-            "skeleton": glb_skeleton,
-            "actions": glb_actions,
-            "textures": glb_textures,
-        },
-        "stl": {
-            "materials": stl_materials,
-            "hierarchy": stl_hierarchy,
-            "ids": stl_ids,
-            "skeleton": stl_skeleton,
-            "actions": stl_actions,
-            "textures": stl_textures,
-        },
-        "notes": {
-            "glb_id_issues": ids.issues,
-            "glb_textures": textures.matched,
-        },
-    });
-    (preservation, losses)
+
+    (Value::Object(preservation), losses)
 }
 
 fn add_check(
     records: &mut Vec<CheckRecord>,
-    stage: &str,
+    plan: &CheckPlan,
     rule: &str,
-    measurement: CheckMeasurement,
+    measured: Value,
     evidence: Value,
     passed: bool,
     message: &str,
-) {
-    let mut record = CheckRecord::required(stage, rule, measurement, evidence, passed, message);
-    if !passed {
-        record.message = Some(format!("FAILED: {message}"));
-    }
+) -> Result<(), BkError> {
+    let planned = plan.planned(rule).ok_or_else(|| {
+        BkError::state(
+            "INVALID_CHECK_PLAN",
+            format!("Internal check rule '{rule}' is missing from the delivery plan"),
+        )
+    })?;
+    let mut record = CheckRecord::required(
+        planned.stage.clone(),
+        rule,
+        CheckMeasurement::new(measured, planned.unit.clone(), planned.threshold.clone()),
+        evidence,
+        passed,
+        message,
+    );
+    apply_planned_identity(&mut record, planned);
     records.push(record);
+    Ok(())
+}
+
+fn add_skipped_check(
+    records: &mut Vec<CheckRecord>,
+    plan: &CheckPlan,
+    rule: &str,
+    evidence: Value,
+    message: &str,
+) -> Result<(), BkError> {
+    let planned = plan.planned(rule).ok_or_else(|| {
+        BkError::state(
+            "INVALID_CHECK_PLAN",
+            format!("Internal check rule '{rule}' is missing from the delivery plan"),
+        )
+    })?;
+    let mut record = CheckRecord::skipped(
+        planned.stage.clone(),
+        rule,
+        Some(planned.unit.as_str()),
+        Some(planned.threshold.clone()),
+        evidence,
+        message,
+    );
+    apply_planned_identity(&mut record, planned);
+    records.push(record);
+    Ok(())
+}
+
+fn apply_planned_identity(record: &mut CheckRecord, planned: &PlannedCheck) {
+    record.role = Some(planned.role.clone());
+    record.lod = planned.lod;
+    record.scope = Some(planned.scope.kind().to_string());
+    if let CheckScope::Part { part } = &planned.scope {
+        record.part = Some(part.clone());
+    }
+}
+
+fn build_check_plan(
+    profile: Option<DeliveryProfile>,
+    freeze_manifest: &Value,
+    allowed_parts: &[String],
+) -> Result<CheckPlan, BkError> {
+    let source_triangles = freeze_manifest["geometry"]["triangles"]
+        .as_u64()
+        .ok_or_else(|| BkError::state("FREEZE_VERIFY_FAILED", "Frozen source has no triangles"))?;
+    let source_sha = freeze_manifest["source_blend"]["sha256"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| BkError::state("FREEZE_VERIFY_FAILED", "Frozen source digest missing"))?
+        .to_string();
+    let dependency_count = freeze_manifest["dependencies"]["files"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let (has_glb, has_stl) = output_formats(profile);
+    let mut outputs = Vec::new();
+    if has_glb {
+        outputs.push("glb".to_string());
+    }
+    if has_stl {
+        outputs.push("stl".to_string());
+    }
+    let mut checks = Vec::new();
+    macro_rules! planned {
+        ($rule:expr, $stage:expr, $role:expr, $lod:expr, $scope:expr, $unit:expr, $threshold:expr, $comparison:expr, $parent:expr, $transform:expr) => {
+            checks.push(PlannedCheck {
+                rule: $rule.to_string(),
+                stage: $stage.to_string(),
+                role: $role.to_string(),
+                lod: $lod,
+                scope: $scope,
+                unit: $unit.to_string(),
+                threshold: $threshold,
+                comparison: $comparison,
+                parent_role: $parent.map(str::to_string),
+                transform_kind: $transform.to_string(),
+            });
+        };
+    }
+    planned!(
+        "freeze.source_integrity",
+        "freeze",
+        "freeze",
+        None,
+        CheckScope::Source,
+        "sha256",
+        json!(source_sha),
+        CheckComparison::Equal,
+        None::<&str>,
+        "freeze_relocation"
+    );
+    planned!(
+        "freeze.dependencies_complete",
+        "freeze",
+        "freeze",
+        None,
+        CheckScope::Source,
+        "files",
+        json!(dependency_count),
+        CheckComparison::Equal,
+        None::<&str>,
+        "freeze_relocation"
+    );
+    let all_parts = CheckScope::AllParts {
+        parts: allowed_parts.to_vec(),
+    };
+    if has_glb {
+        planned!(
+            "web.raw_bounds_m",
+            "raw-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "m",
+            json!(GLB_TOLERANCE_M),
+            CheckComparison::LessOrEqual,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.raw_triangles",
+            "raw-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "triangles",
+            json!(source_triangles),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.readback_bounds_m",
+            "readback-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "m",
+            json!(GLB_TOLERANCE_M),
+            CheckComparison::LessOrEqual,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.readback_triangles",
+            "readback-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "triangles",
+            json!(source_triangles),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.ids",
+            "readback-glb",
+            "glb",
+            Some(0),
+            all_parts.clone(),
+            "mismatched ids",
+            json!(0),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.hierarchy",
+            "readback-glb",
+            "glb",
+            Some(0),
+            all_parts.clone(),
+            "mismatched parent links",
+            json!(0),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.materials",
+            "readback-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "material issues",
+            json!(0),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.textures",
+            "readback-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "missing texture digests",
+            json!(0),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+        planned!(
+            "web.no_external_uris",
+            "raw-glb",
+            "glb",
+            Some(0),
+            CheckScope::Artifact,
+            "external URIs",
+            json!(0),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "glb_export"
+        );
+    }
+    if has_stl {
+        planned!(
+            "print.raw_bounds_mm_zup",
+            "raw-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "mm",
+            json!(STL_TOLERANCE_MM),
+            CheckComparison::LessOrEqual,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.raw_triangles",
+            "raw-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "triangles",
+            json!(source_triangles),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.single_shell",
+            "raw-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "connected shells",
+            json!(1),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.closed_manifold",
+            "raw-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "boolean",
+            json!(true),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.readback_bounds_m",
+            "readback-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "m",
+            json!(STL_READBACK_TOLERANCE_M),
+            CheckComparison::LessOrEqual,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.readback_triangles",
+            "readback-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "triangles",
+            json!(source_triangles),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "stl_export"
+        );
+        planned!(
+            "print.format_losses",
+            "readback-stl",
+            "stl",
+            Some(0),
+            CheckScope::Artifact,
+            "boolean",
+            json!(true),
+            CheckComparison::Equal,
+            Some("freeze"),
+            "stl_export"
+        );
+    }
+    if has_glb || has_stl {
+        planned!(
+            "preservation.reported",
+            "preservation",
+            "package",
+            None,
+            CheckScope::Package,
+            "boolean",
+            json!(true),
+            CheckComparison::Equal,
+            None::<&str>,
+            "package_binding"
+        );
+    }
+    if let Some(profile) = profile {
+        match profile {
+            DeliveryProfile::Mobile => {
+                planned!(
+                    "mobile.max_triangles",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "triangles",
+                    json!(50_000u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "mobile.texture_max_px",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "px",
+                    json!(2048u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "mobile.glb_bytes",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "bytes",
+                    json!(10 * MIB),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+            }
+            DeliveryProfile::Web => {
+                planned!(
+                    "web.max_triangles",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "triangles",
+                    json!(100_000u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "web.texture_max_px",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "px",
+                    json!(2048u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "web.glb_bytes",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "bytes",
+                    json!(20 * MIB),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+            }
+            DeliveryProfile::Game => {
+                planned!(
+                    "game.max_triangles",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "triangles",
+                    json!(200_000u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "game.texture_max_px",
+                    "profile",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "px",
+                    json!(4096u64),
+                    CheckComparison::LessOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "game.lod_chain",
+                    "game",
+                    "lod",
+                    Some(1),
+                    CheckScope::Artifact,
+                    "LOD levels",
+                    json!(2),
+                    CheckComparison::GreaterOrEqual,
+                    Some("glb"),
+                    "optimization_lod"
+                );
+                planned!(
+                    "game.collision_mesh",
+                    "game",
+                    "collision",
+                    None,
+                    CheckScope::Artifact,
+                    "collision meshes",
+                    json!(1),
+                    CheckComparison::GreaterOrEqual,
+                    Some("glb"),
+                    "optimization_collision"
+                );
+            }
+            DeliveryProfile::Print => {
+                planned!(
+                    "print.wall_thickness_min",
+                    "print",
+                    "stl",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "mm",
+                    json!(1.0),
+                    CheckComparison::GreaterOrEqual,
+                    Some("freeze"),
+                    "stl_export"
+                );
+                planned!(
+                    "print.wall_thickness_coverage",
+                    "print",
+                    "stl",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "coverage ratio",
+                    json!(1.0),
+                    CheckComparison::GreaterOrEqual,
+                    Some("freeze"),
+                    "stl_export"
+                );
+            }
+            DeliveryProfile::Film => {
+                planned!(
+                    "film.editable_source",
+                    "film",
+                    "freeze",
+                    None,
+                    CheckScope::Source,
+                    "boolean",
+                    json!(true),
+                    CheckComparison::Equal,
+                    None::<&str>,
+                    "freeze_relocation"
+                );
+                planned!(
+                    "film.dependencies",
+                    "film",
+                    "freeze",
+                    None,
+                    CheckScope::Source,
+                    "boolean",
+                    json!(true),
+                    CheckComparison::Equal,
+                    None::<&str>,
+                    "freeze_relocation"
+                );
+                planned!(
+                    "film.fresh_runtime_reopen",
+                    "film",
+                    "freeze",
+                    None,
+                    CheckScope::Source,
+                    "boolean",
+                    json!(true),
+                    CheckComparison::Equal,
+                    None::<&str>,
+                    "freeze_relocation"
+                );
+            }
+            DeliveryProfile::Product => {
+                planned!(
+                    "product.material",
+                    "product",
+                    "glb",
+                    Some(0),
+                    CheckScope::Artifact,
+                    "materials",
+                    json!(1),
+                    CheckComparison::GreaterOrEqual,
+                    Some("freeze"),
+                    "glb_export"
+                );
+                planned!(
+                    "product.fixed_closeup",
+                    "product",
+                    "render",
+                    None,
+                    CheckScope::Artifact,
+                    "renders",
+                    json!(1),
+                    CheckComparison::GreaterOrEqual,
+                    Some("glb"),
+                    "render_from_reopened_glb"
+                );
+            }
+        }
+    }
+    planned!(
+        "delivery.binding",
+        "delivery",
+        "package",
+        None,
+        CheckScope::Package,
+        "artifacts",
+        json!(1 + outputs.len()),
+        CheckComparison::Equal,
+        None::<&str>,
+        "package_binding"
+    );
+    let plan = CheckPlan {
+        schema: CHECK_PLAN_SCHEMA.to_string(),
+        policy_version: POLICY_VERSION.to_string(),
+        profile: profile
+            .map(|value| value.as_str().to_string())
+            .unwrap_or_else(|| "default".to_string()),
+        outputs,
+        target_parts: allowed_parts.to_vec(),
+        checks,
+    };
+    let actual_rules: Vec<String> = plan.checks.iter().map(|item| item.rule.clone()).collect();
+    let expected_rules = required_rules(profile);
+    if actual_rules != expected_rules {
+        return Err(BkError::state(
+            "INVALID_CHECK_PLAN",
+            format!(
+                "Internal profile rule list does not match planned checks: {:?} != {:?}",
+                actual_rules, expected_rules
+            ),
+        ));
+    }
+    Ok(plan)
+}
+
+fn expected_freeze_images(freeze_manifest: &Value) -> Vec<Value> {
+    freeze_manifest["dependencies"]["images"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .map(|image| {
+            json!({
+                "name": image["name"],
+                "storage": image["storage"],
+                "blend_path": image["blend_path"],
+                "size": image["size"],
+            })
+        })
+        .collect()
+}
+
+struct GlbStage {
+    export: Value,
+    raw: GlbReport,
+    readback_import: Value,
+    readback_geometry: Value,
+    readback_inventory: Value,
+    sha256: String,
+    bytes: u64,
+}
+
+struct StlStage {
+    path: PathBuf,
+    export: Value,
+    raw: StlReport,
+    readback_import: Value,
+    readback_geometry: Value,
+    sha256: String,
+    bytes: u64,
+}
+
+fn build_glb_stage(
+    adapter_path: &Path,
+    freeze_dir: &Path,
+    work_dir: &Path,
+    staging: &Path,
+) -> Result<GlbStage, BkError> {
+    let work = prepare_work_copy(freeze_dir, &work_dir.join("glb"))?;
+    let path = staging.join("web").join("asset.glb");
+    let export = export_glb(adapter_path, &work, &path)?;
+    let (sha256, bytes) =
+        sha256::hash_file(&path).map_err(|err| io_error(format!("Could not hash GLB: {err}")))?;
+    let raw = parse_glb(&path)?;
+    let (readback_import, readback_geometry, readback_inventory) =
+        readback_glb(adapter_path, &path)?;
+    Ok(GlbStage {
+        export,
+        raw,
+        readback_import,
+        readback_geometry,
+        readback_inventory,
+        sha256,
+        bytes,
+    })
+}
+
+fn build_stl_stage(
+    adapter_path: &Path,
+    freeze_dir: &Path,
+    work_dir: &Path,
+    staging: &Path,
+) -> Result<StlStage, BkError> {
+    let work = prepare_work_copy(freeze_dir, &work_dir.join("stl"))?;
+    let path = staging.join("print").join("asset.stl");
+    let export = export_stl(adapter_path, &work, &path)?;
+    let (sha256, bytes) =
+        sha256::hash_file(&path).map_err(|err| io_error(format!("Could not hash STL: {err}")))?;
+    let raw = parse_stl(&path)?;
+    let (readback_import, readback_geometry) = readback_stl(adapter_path, &path)?;
+    Ok(StlStage {
+        path,
+        export,
+        raw,
+        readback_import,
+        readback_geometry,
+        sha256,
+        bytes,
+    })
+}
+
+struct FilmStage {
+    verify: Value,
+    inventory: Value,
+    geometry: Value,
+    source_sha256: String,
+    source_bytes: u64,
+}
+
+fn build_film_stage(
+    adapter_path: &Path,
+    freeze_dir: &Path,
+    freeze_manifest: &Value,
+) -> Result<FilmStage, BkError> {
+    let source_blend = freeze_dir.join("source.blend");
+    let expected = expected_freeze_images(freeze_manifest);
+    let (verify, inventory, geometry) = with_isolated(adapter_path, |isolated| {
+        open_blend(isolated, &source_blend)?;
+        let verify = delivery_action(
+            isolated,
+            "x",
+            json!({ "action": "verify", "expected": expected }),
+            false,
+        )?;
+        let inventory = delivery_action(isolated, "x", json!({ "action": "inspect" }), false)?;
+        let geometry = scene_inspection(isolated, "x")?;
+        Ok((verify, inventory, geometry))
+    })?;
+    let (source_sha256, source_bytes) = sha256::hash_file(&source_blend)
+        .map_err(|err| io_error(format!("Could not hash film source: {err}")))?;
+    Ok(FilmStage {
+        verify,
+        inventory,
+        geometry,
+        source_sha256,
+        source_bytes,
+    })
+}
+
+fn canonical_editable_structure(inventory: &Value) -> Value {
+    let objects: Vec<Value> = inventory["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|object| {
+            json!({
+                "name": object["name"],
+                "type": object["type"],
+                "id": object["id"],
+                "label": object["label"],
+                "parent": object["parent"],
+                "library": object["library"],
+                "instance_type": object["instance_type"],
+                "data_name": object["data_name"],
+                "modifiers": object["modifiers"],
+                "constraints": object["constraints"],
+                "material_slots": object["material_slots"],
+                "data_materials": object["data_materials"],
+                "face_material_counts": object["face_material_counts"],
+                "topology": object["topology"],
+                "vertex_groups": object["vertex_groups"],
+                "shape_keys": object["shape_keys"],
+            })
+        })
+        .collect();
+    let materials: Vec<Value> = inventory["materials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|material| {
+            json!({
+                "name": material["name"],
+                "library": material["library"],
+                "use_nodes": material["use_nodes"],
+                "nodes": material["nodes"],
+                "image_links": material["image_links"],
+                "objects": material["objects"],
+            })
+        })
+        .collect();
+    let images: Vec<Value> = inventory["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|image| {
+            json!({
+                "name": image["name"],
+                "source": image["source"],
+                "packed": image["packed"],
+                "packed_bytes": image["packed_bytes"],
+                "packed_files": image["packed_files"],
+                "size": image["size"],
+                "colorspace": image["colorspace"],
+                "alpha_mode": image["alpha_mode"],
+                "file_format": image["file_format"],
+                "library": image["library"],
+                "usages": image["usages"],
+            })
+        })
+        .collect();
+    let worlds: Vec<Value> = inventory["worlds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|world| {
+            json!({
+                "name": world["name"],
+                "library": world["library"],
+                "use_nodes": world["use_nodes"],
+                "nodes": world["nodes"],
+                "image_links": world["image_links"],
+            })
+        })
+        .collect();
+    json!({
+        "scene_name": inventory["scene_name"],
+        "unit": inventory["unit"],
+        "frame": inventory["frame"],
+        "objects": objects,
+        "materials": materials,
+        "images": images,
+        "worlds": worlds,
+        "armatures": inventory["armatures"],
+        "armature_details": inventory["armature_details"],
+        "actions": inventory["actions"],
+        "action_details": inventory["action_details"],
+        "libraries": inventory["libraries"],
+        "linked_items": inventory["linked_items"],
+        "non_static_objects": inventory["non_static_objects"],
+        "counts": inventory["counts"],
+    })
+}
+
+fn bound_reference<'a>(binding: &'a Value, role: &str) -> Option<(&'a str, &'a str, u64, &'a str)> {
+    match role {
+        "freeze" | "film" => {
+            let freeze = &binding["freeze"];
+            Some((
+                freeze["source_path"].as_str()?,
+                freeze["source_blend_sha256"].as_str()?,
+                freeze["source_blend_bytes"].as_u64()?,
+                freeze["input_sha256"].as_str()?,
+            ))
+        }
+        other => {
+            let output = binding["outputs"].get(other)?;
+            let parent = if other == "glb" || other == "stl" {
+                binding["freeze"]["source_blend_sha256"].as_str()?
+            } else {
+                binding["outputs"]["glb"]["sha256"].as_str()?
+            };
+            Some((
+                output["path"].as_str()?,
+                output["sha256"].as_str()?,
+                output["bytes"].as_u64()?,
+                parent,
+            ))
+        }
+    }
+}
+
+fn artifact_entry(
+    binding: &Value,
+    role: &str,
+    lod: Option<u32>,
+    transform: &Value,
+    part_mapping: &[Value],
+) -> Result<Value, BkError> {
+    let (path, sha256, bytes, parent) = bound_reference(binding, role).ok_or_else(|| {
+        BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            format!("Binding has no artifact entry for role '{role}'"),
+        )
+    })?;
+    Ok(json!({
+        "role": role,
+        "lod": lod,
+        "path": path,
+        "sha256": sha256,
+        "bytes": bytes,
+        "parent_sha256": parent,
+        "transform": transform,
+        "part_mapping": part_mapping,
+    }))
+}
+
+fn freeze_part_mapping(parts: &[String]) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| {
+            json!({
+                "source_id": part,
+                "output_id": part,
+                "status": "preserved",
+            })
+        })
+        .collect()
+}
+
+fn stl_part_mapping(parts: &[String]) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| {
+            json!({
+                "source_id": part,
+                "output_id": Value::Null,
+                "status": "lost",
+            })
+        })
+        .collect()
+}
+
+fn glb_part_mapping(
+    parts: &[String],
+    source_geometry: &Value,
+    export_report: &Value,
+) -> Vec<Value> {
+    let source_parts = parts_by_name(&source_geometry["parts"]);
+    let export_parts = parts_by_name(&export_report["parts"]);
+    let mut id_to_name = BTreeMap::new();
+    for source in source_parts.values() {
+        if let (Some(id), Some(name)) = (source["id"].as_str(), source["name"].as_str()) {
+            id_to_name.insert(id.to_string(), name.to_string());
+        }
+    }
+    parts
+        .iter()
+        .map(|part| {
+            let mapped = id_to_name
+                .get(part)
+                .and_then(|name| export_parts.get(name))
+                .and_then(|export| export["id"].as_str())
+                .filter(|id| *id == part)
+                .map(str::to_string);
+            json!({
+                "source_id": part,
+                "output_id": mapped.clone().map(Value::String).unwrap_or(Value::Null),
+                "status": if mapped.is_some() { "preserved" } else { "lost" },
+            })
+        })
+        .collect()
+}
+
+fn attach_check_evidence(
+    records: &mut [CheckRecord],
+    plan: &CheckPlan,
+    binding: &Value,
+    entries: &BTreeMap<String, Value>,
+) -> Result<(), BkError> {
+    for record in records {
+        let planned = plan.planned(&record.rule).ok_or_else(|| {
+            BkError::state(
+                "INVALID_CHECK_PLAN",
+                format!("Record rule '{}' is not in the check plan", record.rule),
+            )
+        })?;
+        let Some(evidence) = record.evidence.as_object_mut() else {
+            return Err(BkError::state(
+                "INSUFFICIENT_EVIDENCE",
+                format!("Rule '{}' evidence is not an object", record.rule),
+            ));
+        };
+        evidence.insert("binding".into(), binding.clone());
+        if matches!(planned.scope, CheckScope::AllParts { .. }) {
+            evidence.insert(
+                "part_scope".into(),
+                json!({
+                    "parts": plan.target_parts,
+                    "complete": true,
+                }),
+            );
+        }
+        if record.status != CheckStatus::Skipped {
+            let measurement = if planned.role == "package" {
+                let artifacts: Vec<Value> = entries.values().cloned().collect();
+                json!({
+                    "role": "package",
+                    "lod": Value::Null,
+                    "artifacts": artifacts,
+                })
+            } else {
+                let entry = entries.get(&planned.role).cloned().unwrap_or(Value::Null);
+                json!({
+                    "role": planned.role,
+                    "lod": planned.lod,
+                    "artifact": entry,
+                })
+            };
+            evidence.insert("measurement".into(), measurement);
+        }
+    }
+    Ok(())
+}
+
+fn add_realtime_budget_checks(
+    records: &mut Vec<CheckRecord>,
+    plan: &CheckPlan,
+    profile: DeliveryProfile,
+    glb: &GlbReport,
+) -> Result<(), BkError> {
+    let (max_triangles, max_texture_px, max_glb_bytes) = match profile {
+        DeliveryProfile::Mobile => (50_000u64, 2048u64, Some(10 * MIB)),
+        DeliveryProfile::Web => (100_000u64, 2048u64, Some(20 * MIB)),
+        DeliveryProfile::Game => (200_000u64, 4096u64, None),
+        _ => return Ok(()),
+    };
+    let prefix = profile.as_str();
+    add_check(
+        records,
+        plan,
+        &format!("{prefix}.max_triangles"),
+        json!(glb.triangles),
+        json!({
+            "metric": "final_glb_triangles",
+            "measured_triangles": glb.triangles,
+            "limit_triangles": max_triangles,
+        }),
+        glb.triangles <= max_triangles,
+        "final GLB triangle count is within the profile budget",
+    )?;
+    let mut max_px = 0u64;
+    let mut unknown = Vec::new();
+    let mut images = Vec::new();
+    for image in &glb.images {
+        match (image.width, image.height) {
+            (Some(width), Some(height)) => {
+                max_px = max_px.max(u64::from(width)).max(u64::from(height));
+                images.push(json!({
+                    "name": image.name,
+                    "width": width,
+                    "height": height,
+                    "mime_type": image.mime_type,
+                    "sha256": image.sha256,
+                    "bytes": image.bytes,
+                }));
+            }
+            _ => unknown.push(json!({
+                "name": image.name,
+                "mime_type": image.mime_type,
+                "stored": image.stored,
+            })),
+        }
+    }
+    if unknown.is_empty() {
+        add_check(
+            records,
+            plan,
+            &format!("{prefix}.texture_max_px"),
+            json!(max_px),
+            json!({
+                "metric": "max_embedded_texture_dimension_px",
+                "max_px": max_px,
+                "limit_px": max_texture_px,
+                "images": images,
+                "image_count": glb.images.len(),
+            }),
+            max_px <= max_texture_px,
+            "embedded texture dimensions are within the profile budget",
+        )?;
+    } else {
+        add_skipped_check(
+            records,
+            plan,
+            &format!("{prefix}.texture_max_px"),
+            json!({
+                "available": false,
+                "reason": "Embedded image dimensions could not be decoded for every texture",
+                "unknown_images": unknown,
+                "images": images,
+                "limit_px": max_texture_px,
+            }),
+            "texture dimension evidence is incomplete",
+        )?;
+    }
+    if let Some(max_bytes) = max_glb_bytes {
+        add_check(
+            records,
+            plan,
+            &format!("{prefix}.glb_bytes"),
+            json!(glb.bytes),
+            json!({
+                "metric": "final_glb_file_bytes",
+                "measured_bytes": glb.bytes,
+                "limit_bytes": max_bytes,
+                "note": "final GLB bytes; decoded texture memory and duplicate instances are not included",
+            }),
+            glb.bytes <= max_bytes,
+            "final GLB bytes are within the profile budget",
+        )?;
+    }
+    Ok(())
+}
+
+fn collect_print_wall_evidence(request: &PrintValidationRequest) -> Option<PrintWallEvidence> {
+    // Integration point for the validation owner. The staged STL path and its
+    // independently verified digest are in `request`; no validator is linked in
+    // this crate yet, so wall thickness remains explicitly unmeasured.
+    let _ = request;
+    None
+}
+
+fn add_print_wall_checks(
+    records: &mut Vec<CheckRecord>,
+    plan: &CheckPlan,
+    request: &PrintValidationRequest,
+    evidence: Option<PrintWallEvidence>,
+) -> Result<(), BkError> {
+    match evidence {
+        None => {
+            let unavailable = json!({
+                "available": false,
+                "reason": "No sampled wall-thickness validator is integrated; STL triangle geometry alone is not accepted as wall evidence.",
+                "request": request,
+                "digest_independently_verified": true,
+                "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
+                "coverage_note": "triangle-level sample coverage is not a global minimum-wall guarantee",
+                "min_samples_per_non_degenerate_triangle": request.min_samples_per_non_degenerate_triangle,
+                "degenerate_triangles_allowed": 0,
+            });
+            add_skipped_check(
+                records,
+                plan,
+                "print.wall_thickness_min",
+                unavailable.clone(),
+                "sampled wall thickness is unmeasured until validation evidence is supplied",
+            )?;
+            add_skipped_check(
+                records,
+                plan,
+                "print.wall_thickness_coverage",
+                unavailable,
+                "sampled wall-thickness coverage is unmeasured until validation evidence is supplied",
+            )?;
+        }
+        Some(evidence) => {
+            let digest_ok = evidence.stl_sha256 == request.stl_sha256;
+            let totals_ok = evidence.total_triangles == request.total_triangles;
+            let degenerate_ok =
+                evidence.degenerate_triangles == 0 && request.degenerate_triangles == 0;
+            let samples_ok = evidence.min_samples_per_triangle
+                >= request.min_samples_per_non_degenerate_triangle;
+            let coverage = if request.total_triangles == 0 {
+                0.0
+            } else {
+                evidence.valid_triangles as f64 / request.total_triangles as f64
+            };
+            let coverage_counts_ok = evidence.valid_triangles <= request.total_triangles;
+            let min_ok = digest_ok
+                && totals_ok
+                && degenerate_ok
+                && samples_ok
+                && evidence.min_wall_mm.is_finite()
+                && evidence.min_wall_mm >= request.min_wall_mm
+                && coverage_counts_ok
+                && coverage >= request.min_coverage_ratio;
+            let detail = json!({
+                "available": true,
+                "request": request,
+                "stl_sha256": evidence.stl_sha256,
+                "method": evidence.method,
+                "valid_triangles": evidence.valid_triangles,
+                "total_triangles": evidence.total_triangles,
+                "degenerate_triangles": evidence.degenerate_triangles,
+                "min_samples_per_triangle": evidence.min_samples_per_triangle,
+                "coverage_ratio": coverage,
+                "min_wall_mm": evidence.min_wall_mm,
+                "digest_match": digest_ok,
+                "totals_match": totals_ok,
+                "samples_match": samples_ok,
+                "degenerate_clear": degenerate_ok,
+                "coverage_note": "triangle-level sample coverage is not a global minimum-wall guarantee",
+            });
+            add_check(
+                records,
+                plan,
+                "print.wall_thickness_min",
+                json!(evidence.min_wall_mm),
+                detail.clone(),
+                min_ok,
+                "sampled wall thickness meets the print threshold with complete triangle coverage",
+            )?;
+            let coverage_ok = digest_ok
+                && totals_ok
+                && degenerate_ok
+                && samples_ok
+                && coverage_counts_ok
+                && coverage >= request.min_coverage_ratio;
+            add_check(
+                records,
+                plan,
+                "print.wall_thickness_coverage",
+                json!(coverage),
+                detail,
+                coverage_ok,
+                "every non-degenerate STL triangle has the required valid wall-thickness samples",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn staging_failure_manifest(staging: &Path, out: &Path, error: &BkError) -> Result<(), BkError> {
@@ -1551,33 +2892,60 @@ fn deliver_stage(
         .unwrap_or("")
         .to_string();
     let expected_stl_bounds = scaled_bounds(&source_bounds, 1000.0);
+    let profile = request.profile;
+    let (has_glb, has_stl) = output_formats(profile);
+    let source_parts = parts_by_name(&source_geometry["parts"]);
+    let mut allowed_parts: Vec<String> = Vec::new();
+    for part in source_parts.values() {
+        if let Some(id) = part["id"].as_str().filter(|id| !id.trim().is_empty()) {
+            if !allowed_parts.iter().any(|item| item == id) {
+                allowed_parts.push(id.to_string());
+            }
+        }
+    }
+    allowed_parts.sort();
+    let plan = build_check_plan(profile, &freeze_manifest, &allowed_parts)?;
 
     let work_dir = staging.join(".work");
-    let web_work = prepare_work_copy(&freeze_dir, &work_dir.join("web"))?;
-    let print_work = prepare_work_copy(&freeze_dir, &work_dir.join("print"))?;
-    let glb_path = staging.join("web").join("asset.glb");
-    let stl_path = staging.join("print").join("asset.stl");
-    let mut glb_export = export_glb(&adapter.path, &web_work, &glb_path)?;
-    let mut stl_export = export_stl(&adapter.path, &print_work, &stl_path)?;
-    let (glb_sha, glb_bytes) = sha256::hash_file(&glb_path)
-        .map_err(|err| io_error(format!("Could not hash GLB: {err}")))?;
-    let (stl_sha, stl_bytes) = sha256::hash_file(&stl_path)
-        .map_err(|err| io_error(format!("Could not hash STL: {err}")))?;
-    let glb_raw = parse_glb(&glb_path)?;
-    let stl_raw = parse_stl(&stl_path)?;
-    let (mut glb_import, glb_readback_geometry, glb_readback_inventory) =
-        readback_glb(&adapter.path, &glb_path)?;
-    let (mut stl_import, stl_readback_geometry) = readback_stl(&adapter.path, &stl_path)?;
     let staging_prefix = staging.display().to_string();
     let output_prefix = out.display().to_string();
-    for value in [
-        &mut glb_export,
-        &mut stl_export,
-        &mut glb_import,
-        &mut stl_import,
-    ] {
-        rewrite_prefix(value, &staging_prefix, &output_prefix);
+    let mut glb_stage = if has_glb {
+        Some(build_glb_stage(
+            &adapter.path,
+            &freeze_dir,
+            &work_dir,
+            staging,
+        )?)
+    } else {
+        None
+    };
+    let mut stl_stage = if has_stl {
+        Some(build_stl_stage(
+            &adapter.path,
+            &freeze_dir,
+            &work_dir,
+            staging,
+        )?)
+    } else {
+        None
+    };
+    if let Some(glb) = &mut glb_stage {
+        rewrite_prefix(&mut glb.export, &staging_prefix, &output_prefix);
+        rewrite_prefix(&mut glb.readback_import, &staging_prefix, &output_prefix);
     }
+    if let Some(stl) = &mut stl_stage {
+        rewrite_prefix(&mut stl.export, &staging_prefix, &output_prefix);
+        rewrite_prefix(&mut stl.readback_import, &staging_prefix, &output_prefix);
+    }
+    let film_stage = if profile == Some(DeliveryProfile::Film) {
+        Some(build_film_stage(
+            &adapter.path,
+            &freeze_dir,
+            &freeze_manifest,
+        )?)
+    } else {
+        None
+    };
 
     let (freeze_sha_after, _) = sha256::hash_file(&freeze.source_blend)
         .map_err(|err| io_error(format!("Could not hash frozen source: {err}")))?;
@@ -1600,16 +2968,71 @@ fn deliver_stage(
             "matched": matched,
         }));
     }
+
+    let dependency_binding: Vec<Value> = dependencies["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|file| {
+            json!({
+                "path": format!("freeze/{}", file["package_path"].as_str().unwrap_or("")),
+                "package_path": file["package_path"],
+                "sha256": file["sha256"],
+                "bytes": file["bytes"],
+            })
+        })
+        .collect();
+    let mut binding_outputs = Map::new();
+    if let Some(glb) = &glb_stage {
+        binding_outputs.insert(
+            "glb".into(),
+            json!({
+                "format": "glb",
+                "lod": 0,
+                "path": "web/asset.glb",
+                "sha256": glb.sha256,
+                "bytes": glb.bytes,
+                "units": "meters",
+            }),
+        );
+    }
+    if let Some(stl) = &stl_stage {
+        binding_outputs.insert(
+            "stl".into(),
+            json!({
+                "format": "stl",
+                "lod": 0,
+                "path": "print/asset.stl",
+                "sha256": stl.sha256,
+                "bytes": stl.bytes,
+                "units": "millimeters",
+            }),
+        );
+    }
+    let binding = json!({
+        "policy_version": POLICY_VERSION,
+        "profile": plan.profile,
+        "freeze": {
+            "manifest_path": "freeze/manifest.json",
+            "manifest_sha256": freeze_manifest_sha256,
+            "manifest_bytes": freeze_manifest_bytes,
+            "source_path": "freeze/source.blend",
+            "source_blend_sha256": freeze_source_sha,
+            "source_blend_bytes": freeze_manifest["source_blend"]["bytes"],
+            "input_sha256": freeze_manifest["source_blend"]["input_sha256"],
+            "dependencies": dependency_binding,
+            "source": freeze_manifest["source"],
+        },
+        "outputs": Value::Object(binding_outputs),
+        "part_ids": allowed_parts,
+    });
+
     let mut records: Vec<CheckRecord> = Vec::new();
     add_check(
         &mut records,
-        "freeze",
+        &plan,
         "freeze.source_integrity",
-        CheckMeasurement::new(
-            json!(freeze_source_sha),
-            "sha256",
-            json!("frozen source hash unchanged after exports"),
-        ),
+        json!(freeze_sha_after),
         json!({
             "source": freeze_manifest["source"],
             "source_blend": freeze_manifest["source_blend"],
@@ -1619,16 +3042,12 @@ fn deliver_stage(
         }),
         freeze_source_intact,
         "frozen source blend matches its recorded digest before and after output copies",
-    );
+    )?;
     add_check(
         &mut records,
-        "freeze",
+        &plan,
         "freeze.dependencies_complete",
-        CheckMeasurement::new(
-            json!(dependencies["files"].as_array().map(Vec::len).unwrap_or(0)),
-            "files",
-            json!("all external images frozen with unchanged digests"),
-        ),
+        json!(dependencies["files"].as_array().map(Vec::len).unwrap_or(0)),
         json!({
             "images": dependencies["images"],
             "files": frozen_file_evidence,
@@ -1643,613 +3062,836 @@ fn deliver_stage(
                 .as_array()
                 .is_some_and(Vec::is_empty),
         "external dependencies are frozen as package files and verified byte for byte",
-    );
+    )?;
 
-    let raw_web_bounds = glb_raw.bounds_zup_meters;
-    let web_raw_bounds_pass = raw_web_bounds
-        .as_ref()
-        .is_some_and(|bounds| bounds_match(bounds, &source_bounds, GLB_TOLERANCE_M));
-    let web_raw_bounds_diff = raw_web_bounds
-        .as_ref()
-        .map(|bounds| bounds_difference(bounds, &source_bounds));
-    add_check(
-        &mut records,
-        "raw-glb",
-        "web.raw_bounds_m",
-        CheckMeasurement::new(json!(web_raw_bounds_diff), "m", json!(GLB_TOLERANCE_M)),
-        json!({
-            "raw_bounds_gltf_meters": glb_raw.bounds_gltf_meters.map(|b| b.to_json()),
-            "raw_bounds_zup_meters": raw_web_bounds.as_ref().copied().map(Bounds::to_json),
-            "raw_dimensions_meters": glb_raw.dimensions_meters,
-            "source_bounds_meters": source_bounds.to_json(),
-            "source_dimensions_meters": source_bounds.dimensions(),
-            "axis_mapping": "glTF Y-up to Blender Z-up: (x, y, z) <- (x, -z_gltf, y_gltf)",
-        }),
-        web_raw_bounds_pass,
-        "raw GLB world bounds in metres match the frozen source bounds",
-    );
-    add_check(
-        &mut records,
-        "raw-glb",
-        "web.raw_triangles",
-        CheckMeasurement::new(
+    let mut materials_analysis: Option<MaterialAnalysis> = None;
+    let mut textures_analysis: Option<TextureAnalysis> = None;
+    let mut ids_analysis: Option<WebIdsAnalysis> = None;
+    let mut web_preservation_flags = None;
+    if let Some(glb) = &glb_stage {
+        let glb_raw = &glb.raw;
+        let glb_export = &glb.export;
+        let glb_import = &glb.readback_import;
+        let glb_readback_geometry = &glb.readback_geometry;
+        let glb_readback_inventory = &glb.readback_inventory;
+        let raw_web_bounds = glb_raw.bounds_zup_meters;
+        let web_raw_bounds_pass = raw_web_bounds
+            .as_ref()
+            .is_some_and(|bounds| bounds_match(bounds, &source_bounds, GLB_TOLERANCE_M));
+        let web_raw_bounds_diff = raw_web_bounds
+            .as_ref()
+            .map(|bounds| bounds_difference(bounds, &source_bounds));
+        add_check(
+            &mut records,
+            &plan,
+            "web.raw_bounds_m",
+            json!(web_raw_bounds_diff),
+            json!({
+                "raw_bounds_gltf_meters": glb_raw.bounds_gltf_meters.map(|b| b.to_json()),
+                "raw_bounds_zup_meters": raw_web_bounds.as_ref().copied().map(Bounds::to_json),
+                "raw_dimensions_meters": glb_raw.dimensions_meters,
+                "source_bounds_meters": source_bounds.to_json(),
+                "source_dimensions_meters": source_bounds.dimensions(),
+                "axis_mapping": "glTF Y-up to Blender Z-up: (x, y, z) <- (x, -z_gltf, y_gltf)",
+            }),
+            web_raw_bounds_pass,
+            "raw GLB world bounds in metres match the frozen source bounds",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "web.raw_triangles",
             json!(glb_raw.triangles),
-            "triangles",
-            json!(source_triangles),
-        ),
-        json!({
-            "raw_triangles": glb_raw.triangles,
-            "source_triangles": source_triangles,
-            "meshes": glb_raw.meshes,
-        }),
-        glb_raw.triangles == source_triangles,
-        "raw GLB triangle count matches the frozen source",
-    );
-
-    let readback_web_bounds = bounds_from_json(&glb_readback_geometry["bounds"]);
-    let web_readback_bounds_pass = readback_web_bounds
-        .as_ref()
-        .is_some_and(|bounds| bounds_match(bounds, &source_bounds, GLB_TOLERANCE_M));
-    let web_readback_bounds_diff = readback_web_bounds
-        .as_ref()
-        .map(|bounds| bounds_difference(bounds, &source_bounds));
-    let readback_web_triangles = glb_readback_geometry["triangles"].as_u64().unwrap_or(0);
-    let source_parts = parts_by_name(&source_geometry["parts"]);
-    let readback_geometry_parts = parts_by_name(&glb_readback_geometry["parts"]);
-    let readback_import_parts = parts_by_name(&glb_import["parts"]);
-    let export_parts = parts_by_name(&glb_export["parts"]);
-    let mut allowed_parts: Vec<String> = Vec::new();
-    for map in [&source_parts, &export_parts] {
-        for part in map.values() {
-            if let Some(id) = part["id"].as_str().filter(|id| !id.trim().is_empty()) {
-                if !allowed_parts.iter().any(|item| item == id) {
-                    allowed_parts.push(id.to_string());
-                }
-            }
-        }
-    }
-    allowed_parts.sort();
-    let mut readback_part_mismatches = Vec::new();
-    for (name, source) in &source_parts {
-        match readback_geometry_parts.get(name) {
-            Some(readback) => {
-                if source["triangles"] != readback["triangles"] {
-                    readback_part_mismatches.push(json!({
-                        "name": name,
-                        "kind": "triangles",
-                        "source": source["triangles"],
-                        "readback": readback["triangles"],
-                    }));
-                }
-                let a = bounds_from_json(&source["bounds"]);
-                let b = bounds_from_json(&readback["bounds"]);
-                if let (Some(a), Some(b)) = (a, b) {
-                    if !bounds_match(&a, &b, GLB_TOLERANCE_M) {
+            json!({
+                "raw_triangles": glb_raw.triangles,
+                "source_triangles": source_triangles,
+                "meshes": glb_raw.meshes,
+            }),
+            glb_raw.triangles == source_triangles,
+            "raw GLB triangle count matches the frozen source",
+        )?;
+        let readback_web_bounds = bounds_from_json(&glb_readback_geometry["bounds"]);
+        let web_readback_bounds_pass = readback_web_bounds
+            .as_ref()
+            .is_some_and(|bounds| bounds_match(bounds, &source_bounds, GLB_TOLERANCE_M));
+        let web_readback_bounds_diff = readback_web_bounds
+            .as_ref()
+            .map(|bounds| bounds_difference(bounds, &source_bounds));
+        let readback_web_triangles = glb_readback_geometry["triangles"].as_u64().unwrap_or(0);
+        let readback_geometry_parts = parts_by_name(&glb_readback_geometry["parts"]);
+        let readback_import_parts = parts_by_name(&glb_import["parts"]);
+        let export_parts = parts_by_name(&glb_export["parts"]);
+        let mut readback_part_mismatches = Vec::new();
+        for (name, source) in &source_parts {
+            match readback_geometry_parts.get(name) {
+                Some(readback) => {
+                    if source["triangles"] != readback["triangles"] {
                         readback_part_mismatches.push(json!({
                             "name": name,
-                            "kind": "bounds",
-                            "source": source["bounds"],
-                            "readback": readback["bounds"],
+                            "kind": "triangles",
+                            "source": source["triangles"],
+                            "readback": readback["triangles"],
                         }));
                     }
+                    let a = bounds_from_json(&source["bounds"]);
+                    let b = bounds_from_json(&readback["bounds"]);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        if !bounds_match(&a, &b, GLB_TOLERANCE_M) {
+                            readback_part_mismatches.push(json!({
+                                "name": name,
+                                "kind": "bounds",
+                                "source": source["bounds"],
+                                "readback": readback["bounds"],
+                            }));
+                        }
+                    }
                 }
+                None => readback_part_mismatches.push(json!({
+                    "name": name,
+                    "kind": "missing_part",
+                })),
             }
-            None => readback_part_mismatches.push(json!({
-                "name": name,
-                "kind": "missing_part",
-            })),
         }
-    }
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.readback_bounds_m",
-        CheckMeasurement::new(json!(web_readback_bounds_diff), "m", json!(GLB_TOLERANCE_M)),
-        json!({
-            "readback_bounds_meters": readback_web_bounds.as_ref().copied().map(Bounds::to_json),
-            "readback_dimensions_meters": glb_readback_geometry["dimensions"],
-            "source_bounds_meters": source_bounds.to_json(),
-            "part_mismatches": readback_part_mismatches,
-            "readback_session": "fresh isolated runtime with empty scene",
-        }),
-        web_readback_bounds_pass,
-        "fresh-session GLB readback bounds in metres match the frozen source",
-    );
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.readback_triangles",
-        CheckMeasurement::new(
+        add_check(
+            &mut records,
+            &plan,
+            "web.readback_bounds_m",
+            json!(web_readback_bounds_diff),
+            json!({
+                "readback_bounds_meters": readback_web_bounds.as_ref().copied().map(Bounds::to_json),
+                "readback_dimensions_meters": glb_readback_geometry["dimensions"],
+                "source_bounds_meters": source_bounds.to_json(),
+                "part_mismatches": readback_part_mismatches,
+                "readback_session": "fresh isolated runtime with empty scene",
+            }),
+            web_readback_bounds_pass,
+            "fresh-session GLB readback bounds in metres match the frozen source",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "web.readback_triangles",
             json!(readback_web_triangles),
-            "triangles",
-            json!(source_triangles),
-        ),
-        json!({
-            "readback_triangles": readback_web_triangles,
-            "source_triangles": source_triangles,
-            "readback_parts": glb_readback_geometry["parts"],
-            "part_mismatches": readback_part_mismatches,
-        }),
-        readback_web_triangles == source_triangles && readback_part_mismatches.is_empty(),
-        "fresh-session GLB readback triangle count matches the frozen source",
-    );
-
-    let ids = analyze_web_ids(
-        &source_parts,
-        &export_parts,
-        &readback_import_parts,
-        &readback_geometry_parts,
-        &glb_raw,
-    );
-    let web_ids_pass = ids.id_mismatches == 0;
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.ids",
-        CheckMeasurement::new(json!(ids.id_mismatches), "mismatched ids", json!(0)),
-        json!({
-            "export_ids": ids.export_ids,
-            "raw_ids": ids.raw_ids,
-            "readback_ids": ids.readback_ids,
-            "issues": ids.issues,
-        }),
-        web_ids_pass,
-        "part IDs survive raw GLB extras and fresh-session import",
-    );
-    let web_hierarchy_pass = ids.hierarchy_mismatches == 0;
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.hierarchy",
-        CheckMeasurement::new(
+            json!({
+                "readback_triangles": readback_web_triangles,
+                "source_triangles": source_triangles,
+                "readback_parts": glb_readback_geometry["parts"],
+                "part_mismatches": readback_part_mismatches,
+            }),
+            readback_web_triangles == source_triangles && readback_part_mismatches.is_empty(),
+            "fresh-session GLB readback triangle count matches the frozen source",
+        )?;
+        let ids = analyze_web_ids(
+            &source_parts,
+            &export_parts,
+            &readback_import_parts,
+            &readback_geometry_parts,
+            glb_raw,
+        );
+        add_check(
+            &mut records,
+            &plan,
+            "web.ids",
+            json!(ids.id_mismatches),
+            json!({
+                "export_ids": ids.export_ids,
+                "raw_ids": ids.raw_ids,
+                "readback_ids": ids.readback_ids,
+                "issues": ids.issues,
+            }),
+            ids.id_mismatches == 0,
+            "part IDs survive raw GLB extras and fresh-session import",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "web.hierarchy",
             json!(ids.hierarchy_mismatches),
-            "mismatched parent links",
-            json!(0),
-        ),
-        json!({
-            "export_ids": ids.export_ids,
-            "raw_ids": ids.raw_ids,
-            "readback_ids": ids.readback_ids,
-            "issues": ids.issues,
-        }),
-        web_hierarchy_pass,
-        "parent hierarchy survives raw GLB nodes and fresh-session import",
-    );
-
-    let materials = analyze_materials(&inventory, &dependencies, &glb_raw, &glb_readback_inventory);
-    let web_materials_pass = materials.issues.is_empty();
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.materials",
-        CheckMeasurement::new(json!(materials.issues.len()), "material issues", json!(0)),
-        json!({
-            "expected_materials": materials.expected_materials,
-            "raw_materials": materials.raw_materials,
-            "readback_materials": materials.readback_materials,
-            "complex_node_materials": materials.complex_materials,
-            "issues": materials.issues,
-            "note": "complex node graphs are reported as losses; material names and PBR texture channels must survive",
-        }),
-        web_materials_pass,
-        "material names and image-backed channels survive GLB export and readback",
-    );
-    let textures = analyze_textures(&dependencies, &glb_raw, &glb_readback_inventory);
-    let web_textures_pass = textures.missing_hashes.is_empty()
-        && textures.readback_packed
-        && (textures.source_material_images == 0 || !glb_raw.images.is_empty());
-    add_check(
-        &mut records,
-        "readback-glb",
-        "web.textures",
-        CheckMeasurement::new(
+            json!({
+                "export_ids": ids.export_ids,
+                "raw_ids": ids.raw_ids,
+                "readback_ids": ids.readback_ids,
+                "issues": ids.issues,
+            }),
+            ids.hierarchy_mismatches == 0,
+            "parent hierarchy survives raw GLB nodes and fresh-session import",
+        )?;
+        let materials =
+            analyze_materials(&inventory, &dependencies, glb_raw, glb_readback_inventory);
+        add_check(
+            &mut records,
+            &plan,
+            "web.materials",
+            json!(materials.issues.len()),
+            json!({
+                "expected_materials": materials.expected_materials,
+                "raw_materials": materials.raw_materials,
+                "readback_materials": materials.readback_materials,
+                "complex_node_materials": materials.complex_materials,
+                "issues": materials.issues,
+                "note": "complex node graphs are reported as losses; material names and PBR texture channels must survive",
+            }),
+            materials.issues.is_empty(),
+            "material names and image-backed channels survive GLB export and readback",
+        )?;
+        let textures = analyze_textures(&dependencies, glb_raw, glb_readback_inventory);
+        let web_textures_pass = textures.missing_hashes.is_empty()
+            && textures.readback_packed
+            && (textures.source_material_images == 0 || !glb_raw.images.is_empty());
+        add_check(
+            &mut records,
+            &plan,
+            "web.textures",
             json!(textures.missing_hashes.len()),
-            "missing texture digests",
-            json!(0),
-        ),
-        json!({
-            "expected_hashes": textures.expected_hashes,
-            "matched": textures.matched,
-            "missing": textures.missing_hashes,
-            "raw_embedded_hashes": textures.raw_embedded_hashes,
-            "raw_images": glb_raw.images,
-            "readback_images": textures.readback_images,
-            "readback_packed": textures.readback_packed,
-            "source_material_images": textures.source_material_images,
-        }),
-        web_textures_pass,
-        "material texture bytes are embedded in the GLB and present as packed images after readback",
-    );
-    let web_no_external_pass = glb_raw.external_uris.is_empty();
-    add_check(
-        &mut records,
-        "raw-glb",
-        "web.no_external_uris",
-        CheckMeasurement::new(
+            json!({
+                "expected_hashes": textures.expected_hashes,
+                "matched": textures.matched,
+                "missing": textures.missing_hashes,
+                "raw_embedded_hashes": textures.raw_embedded_hashes,
+                "raw_images": glb_raw.images,
+                "readback_images": textures.readback_images,
+                "readback_packed": textures.readback_packed,
+                "source_material_images": textures.source_material_images,
+            }),
+            web_textures_pass,
+            "material texture bytes are embedded in the GLB and present as packed images after readback",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "web.no_external_uris",
             json!(glb_raw.external_uris.len()),
-            "external URIs",
-            json!(0),
-        ),
-        json!({
-            "external_uris": glb_raw.external_uris,
-            "buffers": glb_raw.buffers,
-            "images": glb_raw.images,
-            "extensions_used": glb_raw.extensions_used,
-            "extensions_required": glb_raw.extensions_required,
-        }),
-        web_no_external_pass,
-        "GLB buffers and images are embedded without external URIs",
-    );
+            json!({
+                "external_uris": glb_raw.external_uris,
+                "buffers": glb_raw.buffers,
+                "images": glb_raw.images,
+                "extensions_used": glb_raw.extensions_used,
+                "extensions_required": glb_raw.extensions_required,
+            }),
+            glb_raw.external_uris.is_empty(),
+            "GLB buffers and images are embedded without external URIs",
+        )?;
+        web_preservation_flags = Some(WebPreservationFlags {
+            materials: materials.issues.is_empty(),
+            ids: ids.id_mismatches == 0,
+            hierarchy: ids.hierarchy_mismatches == 0,
+            textures: web_textures_pass,
+        });
+        materials_analysis = Some(materials);
+        textures_analysis = Some(textures);
+        ids_analysis = Some(ids);
+    }
 
-    let raw_print_bounds = stl_raw.bounds_mm;
-    let print_raw_bounds_pass = raw_print_bounds
-        .as_ref()
-        .is_some_and(|bounds| bounds_match(bounds, &expected_stl_bounds, STL_TOLERANCE_MM));
-    let print_raw_bounds_diff = raw_print_bounds
-        .as_ref()
-        .map(|bounds| bounds_difference(bounds, &expected_stl_bounds));
-    add_check(
-        &mut records,
-        "raw-stl",
-        "print.raw_bounds_mm_zup",
-        CheckMeasurement::new(json!(print_raw_bounds_diff), "mm", json!(STL_TOLERANCE_MM)),
-        json!({
-            "raw_bounds_mm": raw_print_bounds.as_ref().copied().map(Bounds::to_json),
-            "raw_dimensions_mm": stl_raw.dimensions_mm,
-            "expected_bounds_mm": expected_stl_bounds.to_json(),
-            "source_bounds_meters": source_bounds.to_json(),
-            "axes": {"up": "Z", "forward": "Y", "units": "millimeters"},
-            "export_report": stl_export,
-        }),
-        print_raw_bounds_pass,
-        "raw binary STL bounds in millimetres match Z-up source bounds",
-    );
-    add_check(
-        &mut records,
-        "raw-stl",
-        "print.raw_triangles",
-        CheckMeasurement::new(
+    if let Some(stl) = &stl_stage {
+        let stl_raw = &stl.raw;
+        let stl_export = &stl.export;
+        let stl_import = &stl.readback_import;
+        let raw_print_bounds = stl_raw.bounds_mm;
+        let print_raw_bounds_pass = raw_print_bounds
+            .as_ref()
+            .is_some_and(|bounds| bounds_match(bounds, &expected_stl_bounds, STL_TOLERANCE_MM));
+        let print_raw_bounds_diff = raw_print_bounds
+            .as_ref()
+            .map(|bounds| bounds_difference(bounds, &expected_stl_bounds));
+        add_check(
+            &mut records,
+            &plan,
+            "print.raw_bounds_mm_zup",
+            json!(print_raw_bounds_diff),
+            json!({
+                "raw_bounds_mm": raw_print_bounds.as_ref().copied().map(Bounds::to_json),
+                "raw_dimensions_mm": stl_raw.dimensions_mm,
+                "expected_bounds_mm": expected_stl_bounds.to_json(),
+                "source_bounds_meters": source_bounds.to_json(),
+                "axes": {"up": "Z", "forward": "Y", "units": "millimeters"},
+                "export_report": stl_export,
+            }),
+            print_raw_bounds_pass,
+            "raw binary STL bounds in millimetres match Z-up source bounds",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "print.raw_triangles",
             json!(stl_raw.triangles),
-            "triangles",
-            json!(source_triangles),
-        ),
-        json!({
-            "raw_triangles": stl_raw.triangles,
-            "source_triangles": source_triangles,
-            "unique_vertices": stl_raw.unique_vertices,
-        }),
-        stl_raw.triangles == source_triangles,
-        "raw STL triangle count matches the frozen source",
-    );
-    add_check(
-        &mut records,
-        "raw-stl",
-        "print.single_shell",
-        CheckMeasurement::new(json!(stl_raw.shells), "connected shells", json!(1)),
-        json!({
-            "shells": stl_raw.shells,
-            "shell_details": stl_raw.shell_details,
-            "weld_tolerance_mm": stl_raw.weld_tolerance_mm,
-            "profile_default": "print requires one connected shell by default",
-        }),
-        stl_raw.shells == 1,
-        "print delivery defaults to exactly one connected shell",
-    );
-    let closed_manifold_pass = stl_raw.open_edges == 0
-        && stl_raw.non_manifold_edges == 0
-        && stl_raw.degenerate_triangles == 0
-        && stl_raw.orientation_consistent
-        && stl_raw.signed_volume_mm3 > 0.0;
-    add_check(
-        &mut records,
-        "raw-stl",
-        "print.closed_manifold",
-        CheckMeasurement::new(
+            json!({
+                "raw_triangles": stl_raw.triangles,
+                "source_triangles": source_triangles,
+                "unique_vertices": stl_raw.unique_vertices,
+            }),
+            stl_raw.triangles == source_triangles,
+            "raw STL triangle count matches the frozen source",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "print.single_shell",
+            json!(stl_raw.shells),
+            json!({
+                "shells": stl_raw.shells,
+                "shell_details": stl_raw.shell_details,
+                "weld_tolerance_mm": stl_raw.weld_tolerance_mm,
+                "profile_default": "print delivery defaults to exactly one connected shell",
+            }),
+            stl_raw.shells == 1,
+            "print delivery defaults to exactly one connected shell",
+        )?;
+        let closed_manifold_pass = stl_raw.open_edges == 0
+            && stl_raw.non_manifold_edges == 0
+            && stl_raw.degenerate_triangles == 0
+            && stl_raw.orientation_consistent
+            && stl_raw.signed_volume_mm3 > 0.0;
+        add_check(
+            &mut records,
+            &plan,
+            "print.closed_manifold",
+            json!(closed_manifold_pass),
             json!({
                 "open_edges": stl_raw.open_edges,
                 "non_manifold_edges": stl_raw.non_manifold_edges,
                 "degenerate_triangles": stl_raw.degenerate_triangles,
                 "orientation_consistent": stl_raw.orientation_consistent,
                 "signed_volume_mm3": stl_raw.signed_volume_mm3,
+                "weld_tolerance_mm": stl_raw.weld_tolerance_mm,
             }),
-            "edge counts",
-            json!("open=0, non_manifold=0, degenerate=0, oriented outward"),
-        ),
-        json!({
-            "open_edges": stl_raw.open_edges,
-            "non_manifold_edges": stl_raw.non_manifold_edges,
-            "degenerate_triangles": stl_raw.degenerate_triangles,
-            "orientation_consistent": stl_raw.orientation_consistent,
-            "signed_volume_mm3": stl_raw.signed_volume_mm3,
-            "weld_tolerance_mm": stl_raw.weld_tolerance_mm,
-        }),
-        closed_manifold_pass,
-        "STL is closed, manifold, non-degenerate and consistently oriented outward",
-    );
-
-    let readback_stl_bounds = bounds_from_json(&stl_readback_geometry["bounds"]);
-    let print_readback_bounds_pass = readback_stl_bounds
-        .as_ref()
-        .is_some_and(|bounds| bounds_match(bounds, &source_bounds, STL_READBACK_TOLERANCE_M));
-    let print_readback_bounds_diff = readback_stl_bounds
-        .as_ref()
-        .map(|bounds| bounds_difference(bounds, &source_bounds));
-    let readback_stl_triangles = stl_readback_geometry["triangles"].as_u64().unwrap_or(0);
-    add_check(
-        &mut records,
-        "readback-stl",
-        "print.readback_bounds_m",
-        CheckMeasurement::new(
+            closed_manifold_pass,
+            "STL is closed, manifold, non-degenerate and consistently oriented outward",
+        )?;
+        let readback_stl_bounds = bounds_from_json(&stl.readback_geometry["bounds"]);
+        let print_readback_bounds_pass = readback_stl_bounds
+            .as_ref()
+            .is_some_and(|bounds| bounds_match(bounds, &source_bounds, STL_READBACK_TOLERANCE_M));
+        let print_readback_bounds_diff = readback_stl_bounds
+            .as_ref()
+            .map(|bounds| bounds_difference(bounds, &source_bounds));
+        let readback_stl_triangles = stl.readback_geometry["triangles"].as_u64().unwrap_or(0);
+        add_check(
+            &mut records,
+            &plan,
+            "print.readback_bounds_m",
             json!(print_readback_bounds_diff),
-            "m",
-            json!(STL_READBACK_TOLERANCE_M),
-        ),
-        json!({
-            "readback_bounds_meters": readback_stl_bounds.as_ref().copied().map(Bounds::to_json),
-            "readback_dimensions_meters": stl_readback_geometry["dimensions"],
-            "source_bounds_meters": source_bounds.to_json(),
-            "import": stl_import,
-            "import_scale": "wm.stl_import global_scale=0.001 converts millimetres to metres",
-            "readback_session": "fresh isolated runtime with empty scene",
-        }),
-        print_readback_bounds_pass,
-        "fresh-session STL readback bounds in metres match the frozen source",
-    );
-    add_check(
-        &mut records,
-        "readback-stl",
-        "print.readback_triangles",
-        CheckMeasurement::new(
-            json!(readback_stl_triangles),
-            "triangles",
-            json!(source_triangles),
-        ),
-        json!({
-            "readback_triangles": readback_stl_triangles,
-            "source_triangles": source_triangles,
-            "readback_parts": stl_readback_geometry["parts"],
-            "import": stl_import,
-        }),
-        readback_stl_triangles == source_triangles,
-        "fresh-session STL readback triangle count matches the frozen source",
-    );
-
-    let (preservation, losses) = analyze_preservation(
-        &inventory,
-        &dependencies,
-        &materials,
-        &textures,
-        &ids,
-        WebPreservationFlags {
-            materials: web_materials_pass,
-            ids: web_ids_pass,
-            hierarchy: web_hierarchy_pass,
-            textures: web_textures_pass,
-        },
-    );
-    let stl_losses: Vec<&Value> = losses
-        .iter()
-        .filter(|loss| loss["format"].as_str() == Some("stl"))
-        .collect();
-    let stl_preservation = &preservation["stl"];
-    let print_format_losses_pass = {
-        let mut ok = true;
-        for key in [
-            "materials",
-            "hierarchy",
-            "ids",
-            "textures",
-            "skeleton",
-            "actions",
-        ] {
-            let status = stl_preservation[key].as_str().unwrap_or("unknown");
-            if status == "lost" {
-                let recorded = stl_losses
-                    .iter()
-                    .any(|loss| loss["kind"].as_str() == Some(key));
-                if !recorded {
-                    ok = false;
-                }
-            } else if status != "not_present" {
-                ok = false;
-            }
-        }
-        ok
-    };
-    add_check(
-        &mut records,
-        "readback-stl",
-        "print.format_losses",
-        CheckMeasurement::new(
-            json!(stl_losses.len()),
-            "recorded losses",
-            json!("every STL format loss explicitly recorded"),
-        ),
-        json!({
-            "preservation": preservation["stl"],
-            "losses": stl_losses,
-        }),
-        print_format_losses_pass,
-        "STL format losses are explicitly recorded and never reported as preserved",
-    );
-    let preservation_pass = ["glb", "stl"].iter().all(|format| {
-        [
-            "materials",
-            "hierarchy",
-            "ids",
-            "skeleton",
-            "actions",
-            "textures",
-        ]
-        .iter()
-        .all(|key| {
-            matches!(
-                preservation[*format][*key].as_str(),
-                Some("preserved" | "partial" | "lost" | "not_present")
-            )
-        })
-    });
-    add_check(
-        &mut records,
-        "preservation",
-        "preservation.reported",
-        CheckMeasurement::new(json!(2), "formats", json!(2)),
-        json!({
-            "preservation": preservation,
-            "losses": losses,
-        }),
-        preservation_pass,
-        "materials, hierarchy, IDs, skeleton, actions and textures are reported per format",
-    );
-
-    let dependency_binding: Vec<Value> = freeze_manifest["dependencies"]["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|file| {
             json!({
-                "path": format!("freeze/{}", file["package_path"].as_str().unwrap_or("")),
-                "package_path": file["package_path"],
-                "sha256": file["sha256"],
-                "bytes": file["bytes"],
-            })
-        })
-        .collect();
-    let binding = json!({
-        "policy_version": POLICY_VERSION,
-        "freeze": {
-            "manifest_path": "freeze/manifest.json",
-            "manifest_sha256": freeze_manifest_sha256,
-            "manifest_bytes": freeze_manifest_bytes,
-            "source_path": "freeze/source.blend",
-            "source_blend_sha256": freeze_source_sha,
-            "source_blend_bytes": freeze_manifest["source_blend"]["bytes"],
-            "dependencies": dependency_binding,
-            "source": freeze_manifest["source"],
-        },
-        "outputs": {
-            "glb": {
-                "format": "glb",
-                "lod": 0,
-                "path": "web/asset.glb",
-                "sha256": glb_sha,
-                "bytes": glb_bytes,
-                "units": "meters",
-            },
-            "stl": {
-                "format": "stl",
-                "lod": 0,
-                "path": "print/asset.stl",
-                "sha256": stl_sha,
-                "bytes": stl_bytes,
-                "units": "millimeters",
-            },
-        },
-        "part_ids": allowed_parts,
-    });
-    let freeze_binding = binding["freeze"].clone();
-    let outputs_binding = binding["outputs"].clone();
-    let part_ids_binding = binding["part_ids"].clone();
-    add_check(
-        &mut records,
-        "delivery",
-        "delivery.binding",
-        CheckMeasurement::new(
-            json!({
-                "freeze": freeze_binding["source_blend_sha256"],
-                "glb": outputs_binding["glb"]["sha256"],
-                "stl": outputs_binding["stl"]["sha256"],
+                "readback_bounds_meters": readback_stl_bounds.as_ref().copied().map(Bounds::to_json),
+                "readback_dimensions_meters": stl.readback_geometry["dimensions"],
+                "source_bounds_meters": source_bounds.to_json(),
+                "import": stl_import,
+                "import_scale": "wm.stl_import global_scale=0.001 converts millimetres to metres",
+                "readback_session": "fresh isolated runtime with empty scene",
             }),
-            "sha256",
-            json!("staged artifacts match internal binding"),
-        ),
+            print_readback_bounds_pass,
+            "fresh-session STL readback bounds in metres match the frozen source",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "print.readback_triangles",
+            json!(readback_stl_triangles),
+            json!({
+                "readback_triangles": readback_stl_triangles,
+                "source_triangles": source_triangles,
+                "readback_parts": stl.readback_geometry["parts"],
+                "import": stl_import,
+            }),
+            readback_stl_triangles == source_triangles,
+            "fresh-session STL readback triangle count matches the frozen source",
+        )?;
+    }
+
+    if let Some(film) = &film_stage {
+        let expected_images = expected_freeze_images(&freeze_manifest);
+        let verified_images = film.verify["images"].as_array().map(Vec::len).unwrap_or(0);
+        let geometry_matches = film.geometry == freeze_manifest["geometry"];
+        let dependencies_verified = film.verify["action"].as_str() == Some("verify")
+            && verified_images == expected_images.len()
+            && frozen_files_ok
+            && dependencies["libraries"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && dependencies["unsupported"]
+                .as_array()
+                .is_some_and(Vec::is_empty);
+        let freeze_structure = canonical_editable_structure(&inventory);
+        let fresh_structure = canonical_editable_structure(&film.inventory);
+        let structure_matches = freeze_structure == fresh_structure;
+        let fresh_counts = &film.inventory["counts"];
+        let object_count = fresh_counts["objects"].as_u64().unwrap_or(0);
+        let mesh_count = fresh_counts["meshes"].as_u64().unwrap_or(0);
+        let editable_ok = structure_matches
+            && object_count > 0
+            && mesh_count > 0
+            && film.source_sha256 == freeze_source_sha;
+        add_check(
+            &mut records,
+            &plan,
+            "film.editable_source",
+            json!(editable_ok),
+            json!({
+                "source_blend": {
+                    "path": "freeze/source.blend",
+                    "sha256": film.source_sha256,
+                    "bytes": film.source_bytes,
+                },
+                "runtime_version": freeze_manifest["runtime_version"],
+                "structure_matches_freeze_inventory": structure_matches,
+                "objects": object_count,
+                "meshes": mesh_count,
+                "modifiers": fresh_counts["objects"],
+                "source_structure": freeze_structure,
+                "reopened_structure": fresh_structure,
+                "edited_structure_note": "objects, base mesh topology, modifier stack and settings, material nodes and images, worlds, armatures and actions are compared, not only evaluated bounds or triangle counts",
+            }),
+            editable_ok,
+            "frozen blender source preserves editable objects, original topology, modifiers, materials and rig data",
+        )?;
+        add_check(
+            &mut records,
+            &plan,
+            "film.dependencies",
+            json!(dependencies_verified),
+            json!({
+                "expected_images": expected_images,
+                "verified_image_count": verified_images,
+                "verify_report": film.verify,
+                "frozen_files": frozen_file_evidence,
+                "libraries": dependencies["libraries"],
+                "unsupported": dependencies["unsupported"],
+            }),
+            dependencies_verified,
+            "all frozen dependencies reopen from the delivered package without external paths",
+        )?;
+        let fresh_ok = geometry_matches
+            && film.verify["action"].as_str() == Some("verify")
+            && film.source_sha256 == freeze_source_sha;
+        add_check(
+            &mut records,
+            &plan,
+            "film.fresh_runtime_reopen",
+            json!(fresh_ok),
+            json!({
+                "fresh_runtime_version": freeze_manifest["runtime_version"],
+                "source_sha256_before": freeze_source_sha,
+                "source_sha256_after_reopen": film.source_sha256,
+                "geometry_matches_freeze": geometry_matches,
+                "geometry": film.geometry,
+                "inventory_counts": fresh_counts,
+                "runtime_isolated": true,
+            }),
+            fresh_ok,
+            "a fresh isolated runtime reopens the delivered blend and matches frozen geometry",
+        )?;
+    }
+
+    if let Some(profile) = profile {
+        match profile {
+            DeliveryProfile::Mobile | DeliveryProfile::Web | DeliveryProfile::Game => {
+                let glb = glb_stage.as_ref().ok_or_else(|| {
+                    BkError::state("INVALID_CHECK_PLAN", "Realtime profile has no GLB output")
+                })?;
+                add_realtime_budget_checks(&mut records, &plan, profile, &glb.raw)?;
+                if profile == DeliveryProfile::Game {
+                    add_skipped_check(
+                        &mut records,
+                        &plan,
+                        "game.lod_chain",
+                        json!({
+                            "available": false,
+                            "reason": "No optimization stage is integrated; a single base GLB cannot prove a reduced LOD chain.",
+                            "base_glb_sha256": glb.sha256,
+                            "required_evidence": {
+                                "roles": ["glb", "lod"],
+                                "minimum_levels": 2,
+                                "reduced_lod_required": true,
+                                "per_lod": ["digest", "triangles", "part_mapping", "error"],
+                            },
+                        }),
+                        "game profile requires independently reopenable LOD evidence",
+                    )?;
+                    add_skipped_check(
+                        &mut records,
+                        &plan,
+                        "game.collision_mesh",
+                        json!({
+                            "available": false,
+                            "reason": "No optimization stage is integrated; no collision artifact exists.",
+                            "base_glb_sha256": glb.sha256,
+                            "required_evidence": {
+                                "mesh_count": 1,
+                                "non_empty": true,
+                                "checks": ["alignment", "coverage", "complexity", "not_duplicate_of_base_glb"],
+                            },
+                        }),
+                        "game profile requires collision mesh evidence",
+                    )?;
+                }
+            }
+            DeliveryProfile::Print => {
+                let stl = stl_stage.as_ref().ok_or_else(|| {
+                    BkError::state("INVALID_CHECK_PLAN", "Print profile has no STL output")
+                })?;
+                let (verified_sha, verified_bytes) =
+                    sha256::hash_file(&stl.path).map_err(|err| {
+                        io_error(format!("Could not reverify STL before validation: {err}"))
+                    })?;
+                if verified_sha != stl.sha256 || verified_bytes != stl.bytes {
+                    return Err(BkError::state(
+                        "DELIVERY_BINDING_MISMATCH",
+                        "Staged STL changed before wall-thickness validation handoff",
+                    ));
+                }
+                let request = PrintValidationRequest {
+                    stl_path: stl.path.display().to_string(),
+                    stl_sha256: verified_sha,
+                    stl_bytes: verified_bytes,
+                    total_triangles: stl.raw.triangles,
+                    degenerate_triangles: stl.raw.degenerate_triangles,
+                    min_wall_mm: 1.0,
+                    min_samples_per_non_degenerate_triangle: 1,
+                    min_coverage_ratio: 1.0,
+                };
+                let evidence = collect_print_wall_evidence(&request);
+                add_print_wall_checks(&mut records, &plan, &request, evidence)?;
+            }
+            DeliveryProfile::Product => {
+                let glb = glb_stage.as_ref().ok_or_else(|| {
+                    BkError::state("INVALID_CHECK_PLAN", "Product profile has no GLB output")
+                })?;
+                let materials = materials_analysis.as_ref().ok_or_else(|| {
+                    BkError::state(
+                        "INVALID_CHECK_PLAN",
+                        "Product profile has no material analysis",
+                    )
+                })?;
+                let matched = materials
+                    .expected_materials
+                    .iter()
+                    .filter(|name| {
+                        materials.raw_materials.contains(name)
+                            && materials.readback_materials.contains(name)
+                    })
+                    .count();
+                let material_ok = matched >= 1
+                    && matched == materials.expected_materials.len()
+                    && materials.issues.is_empty();
+                add_check(
+                    &mut records,
+                    &plan,
+                    "product.material",
+                    json!(matched),
+                    json!({
+                        "expected_materials": materials.expected_materials,
+                        "raw_materials": materials.raw_materials,
+                        "readback_materials": materials.readback_materials,
+                        "issues": materials.issues,
+                    }),
+                    material_ok,
+                    "product profile requires a source material that survives raw GLB and readback",
+                )?;
+                add_skipped_check(
+                    &mut records,
+                    &plan,
+                    "product.fixed_closeup",
+                    json!({
+                        "available": false,
+                        "reason": "No rendering stage is integrated; product close-up must be rendered from the reopened final GLB.",
+                        "reopened_input_glb_sha256": glb.sha256,
+                        "required_render": {
+                            "input": "reopened final GLB",
+                            "role": "render",
+                            "camera": "fixed",
+                            "view": "front",
+                            "resolution": [1024, 1024],
+                            "lock": ["target", "camera", "scale", "lighting", "exposure", "color_management", "resolution", "seed"],
+                            "must_decode_image": true,
+                            "must_show_target": true,
+                        },
+                    }),
+                    "product profile requires a fixed close-up rendered from the reopened final GLB",
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    let mut preservation = json!({});
+    let mut losses = Vec::new();
+    let has_formats = has_glb || has_stl;
+    if has_formats {
+        let formats_count = usize::from(has_glb) + usize::from(has_stl);
+        let (value, format_losses) = analyze_preservation(PreservationInputs {
+            inventory: &inventory,
+            dependencies: &dependencies,
+            materials: if has_glb {
+                materials_analysis.as_ref()
+            } else {
+                None
+            },
+            textures: if has_glb {
+                textures_analysis.as_ref()
+            } else {
+                None
+            },
+            ids: if has_glb { ids_analysis.as_ref() } else { None },
+            web: web_preservation_flags,
+            include_glb: has_glb,
+            include_stl: has_stl,
+        });
+        preservation = value;
+        losses = format_losses;
+        let preservation_pass = preservation.as_object().is_some_and(|map| {
+            let format_keys: Vec<&String> = map
+                .keys()
+                .filter(|key| key.as_str() == "glb" || key.as_str() == "stl")
+                .collect();
+            format_keys.len() == formats_count
+                && format_keys.iter().all(|format| {
+                    [
+                        "materials",
+                        "hierarchy",
+                        "ids",
+                        "skeleton",
+                        "actions",
+                        "textures",
+                    ]
+                    .iter()
+                    .all(|key| {
+                        matches!(
+                            preservation[format.as_str()][key].as_str(),
+                            Some("preserved" | "partial" | "lost" | "not_present")
+                        )
+                    })
+                })
+        });
+        add_check(
+            &mut records,
+            &plan,
+            "preservation.reported",
+            json!(preservation_pass),
+            json!({
+                "preservation": preservation,
+                "losses": losses,
+                "formats": if has_glb && has_stl { vec!["glb", "stl"] } else if has_glb { vec!["glb"] } else { vec!["stl"] },
+            }),
+            preservation_pass,
+            "materials, hierarchy, IDs, skeleton, actions and textures are reported per produced format",
+        )?;
+        if has_stl {
+            let stl_losses: Vec<&Value> = losses
+                .iter()
+                .filter(|loss| loss["format"].as_str() == Some("stl"))
+                .collect();
+            let stl_preservation = &preservation["stl"];
+            let mut print_format_losses_pass = true;
+            for key in [
+                "materials",
+                "hierarchy",
+                "ids",
+                "textures",
+                "skeleton",
+                "actions",
+            ] {
+                let status = stl_preservation[key].as_str().unwrap_or("unknown");
+                if status == "lost" {
+                    let recorded = stl_losses
+                        .iter()
+                        .any(|loss| loss["kind"].as_str() == Some(key));
+                    if !recorded {
+                        print_format_losses_pass = false;
+                    }
+                } else if status != "not_present" {
+                    print_format_losses_pass = false;
+                }
+            }
+            add_check(
+                &mut records,
+                &plan,
+                "print.format_losses",
+                json!(print_format_losses_pass),
+                json!({
+                    "preservation": preservation["stl"],
+                    "losses": stl_losses,
+                }),
+                print_format_losses_pass,
+                "STL format losses are explicitly recorded and never reported as preserved",
+            )?;
+        }
+    }
+
+    let binding_count = 1 + binding["outputs"].as_object().map(Map::len).unwrap_or(0);
+    add_check(
+        &mut records,
+        &plan,
+        "delivery.binding",
+        json!(binding_count),
         json!({
             "policy_version": POLICY_VERSION,
-            "freeze": freeze_binding,
-            "outputs": outputs_binding,
-            "part_ids": part_ids_binding,
+            "profile": plan.profile,
+            "freeze": binding["freeze"],
+            "outputs": binding["outputs"],
+            "part_ids": allowed_parts,
         }),
         true,
         "all required checks are bound to this freeze package and these staged outputs",
+    )?;
+
+    let freeze_transform = json!({
+        "kind": "freeze_relocation",
+        "runtime_version": freeze_manifest["runtime_version"],
+        "source_kind": freeze_manifest["source"]["kind"],
+        "input_sha256": freeze_manifest["source_blend"]["input_sha256"],
+        "output_sha256": freeze_source_sha,
+    });
+    let freeze_mapping = freeze_part_mapping(&plan.target_parts);
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        "freeze".to_string(),
+        artifact_entry(&binding, "freeze", None, &freeze_transform, &freeze_mapping)?,
     );
-    for record in &mut records {
-        if let Some(evidence) = record.evidence.as_object_mut() {
-            evidence.insert("binding".into(), binding.clone());
-        }
+    if let Some(glb) = &glb_stage {
+        let transform = json!({
+            "kind": "glb_export",
+            "runtime_version": freeze_manifest["runtime_version"],
+            "export_report": glb.export,
+        });
+        let mapping = glb_part_mapping(&plan.target_parts, &source_geometry, &glb.export);
+        entries.insert(
+            "glb".to_string(),
+            artifact_entry(&binding, "glb", Some(0), &transform, &mapping)?,
+        );
     }
-    let required_rules: Vec<String> = REQUIRED_RULES.iter().map(|rule| rule.to_string()).collect();
+    if let Some(stl) = &stl_stage {
+        let transform = json!({
+            "kind": "stl_export",
+            "runtime_version": freeze_manifest["runtime_version"],
+            "export_report": stl.export,
+        });
+        let mapping = stl_part_mapping(&plan.target_parts);
+        entries.insert(
+            "stl".to_string(),
+            artifact_entry(&binding, "stl", Some(0), &transform, &mapping)?,
+        );
+    }
+    attach_check_evidence(&mut records, &plan, &binding, &entries)?;
     let context = CheckContext {
         binding: &binding,
         allowed_parts: &allowed_parts,
     };
-    let gate = evaluate_checks(&records, &required_rules, &context);
+    let gate = evaluate_checks(&records, &plan, &context);
     let reports_dir = staging.join("reports");
     fs::create_dir_all(&reports_dir)
         .map_err(|err| io_error(format!("Could not create reports directory: {err}")))?;
     write_json(
         &reports_dir.join("checks.json"),
-        &gate_json(&records, &gate, &binding),
+        &gate_json(&records, &gate, &binding, &plan),
     )?;
-    write_json(
-        &reports_dir.join("raw-glb.json"),
-        &serde_json::to_value(&glb_raw).unwrap_or(Value::Null),
-    )?;
-    write_json(
-        &reports_dir.join("readback-glb.json"),
-        &json!({
-            "import": glb_import,
-            "geometry": glb_readback_geometry,
-            "inventory": glb_readback_inventory,
+    let mut report_paths = Map::new();
+    report_paths.insert("checks".into(), json!("reports/checks.json"));
+    if let Some(glb) = &glb_stage {
+        write_json(
+            &reports_dir.join("raw-glb.json"),
+            &serde_json::to_value(&glb.raw).unwrap_or(Value::Null),
+        )?;
+        write_json(
+            &reports_dir.join("readback-glb.json"),
+            &json!({
+                "import": glb.readback_import,
+                "geometry": glb.readback_geometry,
+                "inventory": glb.readback_inventory,
+            }),
+        )?;
+        report_paths.insert("raw_glb".into(), json!("reports/raw-glb.json"));
+        report_paths.insert("readback_glb".into(), json!("reports/readback-glb.json"));
+    }
+    if let Some(stl) = &stl_stage {
+        write_json(
+            &reports_dir.join("raw-stl.json"),
+            &serde_json::to_value(&stl.raw).unwrap_or(Value::Null),
+        )?;
+        write_json(
+            &reports_dir.join("readback-stl.json"),
+            &json!({
+                "import": stl.readback_import,
+                "geometry": stl.readback_geometry,
+            }),
+        )?;
+        report_paths.insert("raw_stl".into(), json!("reports/raw-stl.json"));
+        report_paths.insert("readback_stl".into(), json!("reports/readback-stl.json"));
+    }
+    let mut outputs = Map::new();
+    if let Some(glb) = &glb_stage {
+        outputs.insert(
+            "glb".into(),
+            json!({
+                "format": "glb",
+                "path": "web/asset.glb",
+                "sha256": glb.sha256,
+                "bytes": glb.bytes,
+                "units": "meters",
+                "coordinate_system": "glTF 2.0 Y-up, converted to Blender Z-up on import",
+                "preserves_part_ids": true,
+                "export": glb.export,
+                "raw": glb.raw,
+                "readback": {
+                    "import": glb.readback_import,
+                    "geometry": glb.readback_geometry,
+                    "inventory": glb.readback_inventory,
+                },
+            }),
+        );
+    }
+    if let Some(stl) = &stl_stage {
+        outputs.insert(
+            "stl".into(),
+            json!({
+                "format": "stl",
+                "path": "print/asset.stl",
+                "sha256": stl.sha256,
+                "bytes": stl.bytes,
+                "units": "millimeters",
+                "coordinate_system": "Z-up, forward Y",
+                "export": stl.export,
+                "raw": stl.raw,
+                "readback": {
+                    "import": stl.readback_import,
+                    "geometry": stl.readback_geometry,
+                },
+            }),
+        );
+    }
+    let unmeasured = match profile {
+        None => json!({
+            "wall_thickness": {
+                "status": "not_measured",
+                "rule": "print.wall_thickness_min",
+                "reason": "The default dual package does not run sampled wall-thickness validation; explicit print profile checks are required.",
+            }
         }),
-    )?;
-    write_json(
-        &reports_dir.join("raw-stl.json"),
-        &serde_json::to_value(&stl_raw).unwrap_or(Value::Null),
-    )?;
-    write_json(
-        &reports_dir.join("readback-stl.json"),
-        &json!({
-            "import": stl_import,
-            "geometry": stl_readback_geometry,
+        Some(DeliveryProfile::Print) => json!({
+            "wall_thickness": {
+                "status": "skipped_unmeasured",
+                "rule": "print.wall_thickness_min",
+                "reason": "No sampled wall-thickness validator is integrated; checks.json records required skipped checks.",
+            }
         }),
-    )?;
-
-    let outputs = json!({
-        "glb": {
-            "format": "glb",
-            "path": "web/asset.glb",
-            "sha256": glb_sha,
-            "bytes": glb_bytes,
-            "units": "meters",
-            "coordinate_system": "glTF 2.0 Y-up, converted to Blender Z-up on import",
-            "preserves_part_ids": true,
-            "export": glb_export,
-            "raw": glb_raw,
-            "readback": {
-                "import": glb_import,
-                "geometry": glb_readback_geometry,
-                "inventory": glb_readback_inventory,
-            },
-        },
-        "stl": {
-            "format": "stl",
-            "path": "print/asset.stl",
-            "sha256": stl_sha,
-            "bytes": stl_bytes,
-            "units": "millimeters",
-            "coordinate_system": "Z-up, forward Y",
-            "export": stl_export,
-            "raw": stl_raw,
-            "readback": {
-                "import": stl_import,
-                "geometry": stl_readback_geometry,
-            },
-        },
-    });
+        Some(DeliveryProfile::Film) => json!({
+            "wall_thickness": {
+                "status": "not_applicable",
+                "reason": "Film profile delivers only the editable freeze package and dependencies.",
+            }
+        }),
+        Some(_) => json!({
+            "wall_thickness": {
+                "status": "not_applicable",
+                "reason": "Profile does not produce an STL output.",
+            }
+        }),
+    };
     let mut manifest = json!({
         "schema": DELIVERY_SCHEMA,
         "policy_version": POLICY_VERSION,
         "binding": binding,
+        "profile": profile_json(profile),
+        "plan": plan,
+        "unmeasured": unmeasured,
         "created_at_unix_ms": now_unix_ms(),
         "runtime_version": freeze_manifest["runtime_version"],
         "session": session,
@@ -2264,7 +3906,7 @@ fn deliver_stage(
             "units": freeze_manifest["units"],
             "frame": freeze_manifest["frame"],
         },
-        "outputs": outputs,
+        "outputs": Value::Object(outputs),
         "preservation": preservation,
         "losses": losses,
         "checks": {
@@ -2274,13 +3916,7 @@ fn deliver_stage(
             "records": records,
             "gate": gate,
         },
-        "reports": {
-            "checks": "reports/checks.json",
-            "raw_glb": "reports/raw-glb.json",
-            "readback_glb": "reports/readback-glb.json",
-            "raw_stl": "reports/raw-stl.json",
-            "readback_stl": "reports/readback-stl.json",
-        },
+        "reports": Value::Object(report_paths),
         "result": {
             "command_ok": false,
             "checks_passed": gate.passed,
@@ -2329,22 +3965,40 @@ fn deliver_stage(
     });
     write_json(&staging.join("manifest.json"), &manifest)?;
     verify_bound_artifacts(staging, &binding)?;
+    verify_publish_bundle(staging, &plan, &binding, &allowed_parts)?;
     check_output_path(out, &all_protected)?;
     publish_new_directory(staging, out)?;
+    let mut published_outputs = Map::new();
+    if has_glb {
+        published_outputs.insert(
+            "glb".into(),
+            json!(out.join("web/asset.glb").display().to_string()),
+        );
+    }
+    if has_stl {
+        published_outputs.insert(
+            "stl".into(),
+            json!(out.join("print/asset.stl").display().to_string()),
+        );
+    }
+    published_outputs.insert(
+        "freeze".into(),
+        json!(out.join("freeze/manifest.json").display().to_string()),
+    );
+    published_outputs.insert(
+        "checks".into(),
+        json!(out.join("reports/checks.json").display().to_string()),
+    );
     Ok(json!({
         "status": "published",
+        "profile": profile_json(profile),
         "output": out.display().to_string(),
         "manifest": out.join("manifest.json").display().to_string(),
         "command_ok": true,
         "checks_passed": true,
         "allowed_to_publish": true,
         "published": true,
-        "outputs": {
-            "glb": out.join("web/asset.glb").display().to_string(),
-            "stl": out.join("print/asset.stl").display().to_string(),
-            "freeze": out.join("freeze/manifest.json").display().to_string(),
-            "checks": out.join("reports/checks.json").display().to_string(),
-        },
+        "outputs": Value::Object(published_outputs),
         "freeze": {
             "source": freeze_manifest["source"],
             "source_blend": freeze_manifest["source_blend"],
@@ -2358,6 +4012,7 @@ fn deliver_stage(
         },
         "preservation": preservation,
         "losses": losses,
+        "unmeasured": manifest["unmeasured"],
     }))
 }
 
@@ -2491,5 +4146,143 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    fn print_wall_plan() -> CheckPlan {
+        CheckPlan {
+            schema: CHECK_PLAN_SCHEMA.into(),
+            policy_version: POLICY_VERSION.into(),
+            profile: "print".into(),
+            outputs: vec!["stl".into()],
+            target_parts: vec!["shell".into()],
+            checks: vec![
+                PlannedCheck {
+                    rule: "print.wall_thickness_min".into(),
+                    stage: "print".into(),
+                    role: "stl".into(),
+                    lod: Some(0),
+                    scope: CheckScope::Artifact,
+                    unit: "mm".into(),
+                    threshold: json!(1.0),
+                    comparison: CheckComparison::GreaterOrEqual,
+                    parent_role: Some("freeze".into()),
+                    transform_kind: "stl_export".into(),
+                },
+                PlannedCheck {
+                    rule: "print.wall_thickness_coverage".into(),
+                    stage: "print".into(),
+                    role: "stl".into(),
+                    lod: Some(0),
+                    scope: CheckScope::Artifact,
+                    unit: "coverage ratio".into(),
+                    threshold: json!(1.0),
+                    comparison: CheckComparison::GreaterOrEqual,
+                    parent_role: Some("freeze".into()),
+                    transform_kind: "stl_export".into(),
+                },
+            ],
+        }
+    }
+
+    fn wall_request() -> PrintValidationRequest {
+        PrintValidationRequest {
+            stl_path: "/tmp/stage/print/asset.stl".into(),
+            stl_sha256: "a".repeat(64),
+            stl_bytes: 100,
+            total_triangles: 12,
+            degenerate_triangles: 0,
+            min_wall_mm: 1.0,
+            min_samples_per_non_degenerate_triangle: 1,
+            min_coverage_ratio: 1.0,
+        }
+    }
+
+    #[test]
+    fn print_wall_evidence_requires_full_coverage_digest_and_no_degenerates() {
+        let plan = print_wall_plan();
+        let request = wall_request();
+        let evidence = PrintWallEvidence {
+            min_wall_mm: 1.2,
+            valid_triangles: 12,
+            total_triangles: 12,
+            degenerate_triangles: 0,
+            min_samples_per_triangle: 1,
+            stl_sha256: request.stl_sha256.clone(),
+            method: "test samples".into(),
+        };
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, Some(evidence.clone()))
+            .expect("print wall checks");
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.status == CheckStatus::Pass));
+        assert_eq!(records[1].measured, Some(json!(1.0)));
+
+        let missed = PrintWallEvidence {
+            valid_triangles: 11,
+            ..evidence.clone()
+        };
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, Some(missed))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+        let coverage = records[1].measured.as_ref().unwrap().as_f64().unwrap();
+        assert!((coverage - 11.0 / 12.0).abs() < 1e-12);
+
+        let degenerate = PrintWallEvidence {
+            degenerate_triangles: 1,
+            ..evidence.clone()
+        };
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, Some(degenerate))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+
+        let wrong_digest = PrintWallEvidence {
+            stl_sha256: "b".repeat(64),
+            ..evidence
+        };
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, Some(wrong_digest))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+
+        let mut skipped = Vec::new();
+        add_print_wall_checks(&mut skipped, &plan, &request, None).expect("print wall checks");
+        assert!(skipped
+            .iter()
+            .all(|r| r.status == CheckStatus::Skipped && r.measured.is_none()));
+    }
+
+    #[test]
+    fn film_editable_structure_detects_baked_substitute_with_same_shape() {
+        let editable = json!({
+            "scene_name": "Scene",
+            "unit": {"system": "METRIC", "scale_length": 0.01, "world_scale": 0.01},
+            "frame": 1,
+            "objects": [{
+                "name": "Shell", "type": "MESH", "id": "shell", "label": "Shell",
+                "parent": null, "library": null, "instance_type": null,
+                "data_name": "Mesh",
+                "modifiers": [{"name": "ArrayX", "type": "ARRAY", "settings": {"count": 2}}],
+                "constraints": [],
+                "material_slots": [], "data_materials": [], "face_material_counts": [],
+                "topology": {"vertices": 8, "edges": 12, "loops": 24, "polygons": 6, "fingerprint": "aaaa"},
+                "vertex_groups": [], "shape_keys": []
+            }],
+            "materials": [], "images": [], "worlds": [],
+            "armatures": [], "armature_details": [],
+            "actions": [], "action_details": [],
+            "libraries": [], "linked_items": [], "non_static_objects": [],
+            "counts": {"objects": 1, "meshes": 1}
+        });
+        let mut baked = editable.clone();
+        baked["objects"][0]["modifiers"] = json!([]);
+        baked["objects"][0]["topology"] = json!({
+            "vertices": 16, "edges": 24, "loops": 48, "polygons": 12, "fingerprint": "bbbb"
+        });
+        assert_ne!(
+            canonical_editable_structure(&editable),
+            canonical_editable_structure(&baked)
+        );
     }
 }

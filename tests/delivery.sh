@@ -10,13 +10,18 @@
 # and revision snapshots; external texture byte freezing and relocation;
 # missing/dirty/unsupported dependency failures; centimeter textured single
 # closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
+# explicit mobile/web/game/print/film/product profiles with separated outputs,
+# budget checks and required skipped evidence for missing capabilities;
 # independent raw parsing and fresh-session readback; preservation/loss
-# reporting; bound internal required-check gating blocking skipped/failed,
-# missing, wrong-part and unbound records; new-directory-only publication that
-# preserves existing packages, protected source/dependency/script paths,
-# working directory and BK_HOME; final output symlink rejection, concurrent
-# same-target delivery, lock timeout and pre-publish recheck; retained
-# diagnostics; readback with original source resources unavailable.
+# reporting; planned internal required-check gating blocking forged,
+# duplicated, missing, wrong-stage/role/LOD/scope/part/unit/threshold,
+# skipped/failed and unbound records; plan-driven bound measurement artifact
+# verification; film editable-structure reopen check; new-directory-only
+# publication that preserves existing packages, protected
+# source/dependency/script paths, working directory and BK_HOME; final output
+# symlink rejection, concurrent same-target delivery, lock timeout and
+# pre-publish manifest/bundle recheck; retained diagnostics; readback with
+# original source resources unavailable.
 #
 # Environment:
 #   BK              bk executable (default: bk on PATH)
@@ -56,7 +61,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed"
+SESSIONS="live two missing dirty packed filmmod"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -77,6 +82,37 @@ bk() { "$BK" --json "$@"; }
 bk_session() { local s="$1"; shift; "$BK" --session "$s" --json "$@"; }
 tree_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+assert_manifest_files() {
+  python3 - "$1" <<'PY'
+import hashlib, json, os, sys
+root = sys.argv[1]
+manifest = json.load(open(os.path.join(root, "manifest.json"), encoding="utf-8"))
+def check(rel, label):
+    path = os.path.join(root, rel)
+    assert os.path.isfile(path), f"missing {label}: {rel}"
+assert isinstance(manifest["outputs"], dict)
+for key, value in manifest["outputs"].items():
+    assert isinstance(value, dict) and value.get("path"), (key, value)
+    check(value["path"], f"output {key}")
+    digest = hashlib.sha256(open(os.path.join(root, value["path"]), "rb").read()).hexdigest()
+    assert digest == value["sha256"], (key, digest, value["sha256"])
+for key, rel in manifest["reports"].items():
+    check(rel, f"report {key}")
+assert os.path.isfile(os.path.join(root, "freeze", "manifest.json"))
+assert set(manifest["binding"]["outputs"]) == set(manifest["outputs"])
+assert (os.path.isdir(os.path.join(root, "web")) == ("glb" in manifest["outputs"]))
+assert (os.path.isdir(os.path.join(root, "print")) == ("stl" in manifest["outputs"]))
+for record in manifest["checks"]["records"]:
+    if record["status"] != "skipped":
+        measurement = record["evidence"]["measurement"]
+        artifacts = measurement.get("artifacts")
+        if artifacts is None:
+            artifacts = [measurement["artifact"]]
+        for artifact in artifacts:
+            check(artifact["path"], f"measurement {record['rule']}")
+print("manifest files and digests ok")
+PY
+}
 
 # ---------------------------------------------------------------------------
 # 1. Centimeter fixture: external texture, parent EMPTY, one closed shell.
@@ -166,6 +202,7 @@ jq -e '
 ' "$WORK/deliver1.json" >/dev/null || fail "delivery result fields not separate/true"
 jq -e '
   .result == {allowed_to_publish:true, checks_passed:true, command_ok:true, published:true} and
+  .profile.name == "default" and .unmeasured.wall_thickness.status == "not_measured" and
   .freeze.source.kind == "live" and .freeze.source.session == "live" and
   .freeze.source.tip == "rev-000001" and .freeze.source.sequence == 1 and
   .freeze.source.expected_sequence == 1 and .freeze.source.expected_sequence_matched == true and
@@ -747,5 +784,219 @@ mv "$WORK/src/tex.png.hidden" "$WORK/src/tex.png"
 [[ "$(sha_of "$WORK/src/tex.png")" == "$TEX_SHA" ]] || fail "original tex.png changed"
 [[ "$(sha_of "$WORK/src/hand.js")" == "$HAND_SHA" ]] || fail "original hand.js changed"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "first published package changed"
+assert_manifest_files "$PKG"
+
+# ---------------------------------------------------------------------------
+# 11. Explicit Phase 3 profiles produce only their applicable artifacts.
+# ---------------------------------------------------------------------------
+log "11. Explicit profiles separate GLB/STL/freeze outputs and block missing evidence"
+MOBILE_PKG="$WORK/out/mobile-profile"
+"$BK" --session live --json deliver "$MOBILE_PKG" --profile mobile > "$WORK/deliver-mobile.json" \
+  || fail "mobile profile failed on single-shell fixture"
+jq -e '
+  .ok == true and .data.published == true and .data.profile.name == "mobile" and
+  .data.profile.outputs == ["glb"] and
+  .data.profile.config.max_triangles == 50000 and
+  .data.profile.config.max_texture_px == 2048 and
+  .data.profile.config.max_glb_bytes == 10485760 and
+  .data.checks.total == 16 and .data.checks.fail == 0 and .data.checks.skipped == 0 and
+  .data.checks.blocking == 0 and .data.unmeasured.wall_thickness.status == "not_applicable"
+' "$WORK/deliver-mobile.json" >/dev/null || fail "mobile profile result wrong"
+jq -e '
+  (.binding) as $b |
+  .profile.name == "mobile" and .profile.outputs == ["glb"] and
+  (.outputs | has("glb") and (has("stl") | not)) and
+  (.binding.outputs | has("glb") and (has("stl") | not)) and
+  (.reports | has("raw_glb") and (has("raw_stl") | not)) and
+  all(.checks.records[]; (.status == "pass") and (.role != null) and (.scope != null) and
+    (.rule | startswith("print.") | not) and (.evidence.binding == $b)) and
+  any(.checks.records[]; .rule == "mobile.max_triangles") and
+  any(.checks.records[]; .rule == "mobile.texture_max_px") and
+  any(.checks.records[]; .rule == "mobile.glb_bytes")
+' "$MOBILE_PKG/manifest.json" >/dev/null || fail "mobile manifest shape wrong"
+[[ -f "$MOBILE_PKG/web/asset.glb" && ! -e "$MOBILE_PKG/print/asset.stl" ]] \
+  || fail "mobile package should contain only GLB"
+assert_manifest_files "$MOBILE_PKG"
+
+# Two separate closed bodies: explicit web profile succeeds without an STL and
+# without print rules, while the default dual package and explicit print fail.
+WEB_TWO="$WORK/out/web-two-shell"
+"$BK" --session two --json deliver "$WEB_TWO" --profile web > "$WORK/deliver-web-two.json" \
+  || fail "web profile failed on two-shell scene"
+jq -e '
+  .ok == true and .data.published == true and .data.profile.name == "web" and
+  .data.profile.outputs == ["glb"] and
+  .data.profile.config.max_triangles == 100000 and
+  .data.profile.config.max_texture_px == 2048 and
+  .data.profile.config.max_glb_bytes == 20971520 and
+  .data.checks.fail == 0 and .data.checks.skipped == 0 and .data.checks.blocking == 0
+' "$WORK/deliver-web-two.json" >/dev/null || fail "web profile result on two shells wrong"
+jq -e '
+  (.outputs | has("glb") and (has("stl") | not)) and
+  all(.checks.records[]; (.rule | startswith("print.") | not)) and
+  any(.checks.records[]; .rule == "web.max_triangles" and .status == "pass") and
+  any(.checks.records[]; .rule == "web.texture_max_px" and .status == "pass") and
+  any(.checks.records[]; .rule == "web.glb_bytes" and .status == "pass") and
+  (.unmeasured.wall_thickness.status == "not_applicable")
+' "$WEB_TWO/manifest.json" >/dev/null || fail "web two-shell manifest wrong"
+[[ -f "$WEB_TWO/web/asset.glb" && ! -e "$WEB_TWO/print" ]] \
+  || fail "web profile exported STL or missing GLB"
+assert_manifest_files "$WEB_TWO"
+
+PRINT_TWO="$WORK/out/print-two-shell"
+set +e
+"$BK" --session two --json deliver "$PRINT_TWO" --profile print > "$WORK/deliver-print-two.json"
+PRINT_TWO_CODE=$?
+set -e
+[[ $PRINT_TWO_CODE -eq 5 ]] || fail "print profile on two shells exit code $PRINT_TWO_CODE"
+[[ ! -e "$PRINT_TWO" ]] || fail "blocked print profile created output"
+jq -e '
+  .ok == false and .error.code == "CHECKS_BLOCKED" and
+  (.data.blocking | map(.rule) | sort) == ["print.single_shell", "print.wall_thickness_coverage", "print.wall_thickness_min"]
+' "$WORK/deliver-print-two.json" >/dev/null || fail "print profile two-shell blocking wrong"
+PRINT_TWO_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-two.json")
+jq -e '
+  .profile.name == "print" and .profile.outputs == ["stl"] and
+  .profile.config.min_wall_mm == 1.0 and .profile.config.min_coverage_ratio == 1.0 and
+  .profile.config.min_samples_per_non_degenerate_triangle == 1 and
+  (.outputs | has("stl") and (has("glb") | not)) and
+  (.binding.outputs | has("stl") and (has("glb") | not)) and
+  all(.checks.records[]; (.rule | startswith("web.") | not)) and
+  any(.checks.records[]; .rule == "print.single_shell" and .status == "fail") and
+  all(.checks.records[] | select(.rule == "print.wall_thickness_min" or .rule == "print.wall_thickness_coverage");
+    .status == "skipped" and .measured == null and .severity == "required")
+' "$PRINT_TWO_DIAG/manifest.json" >/dev/null || fail "print two-shell diagnostics wrong"
+[[ -f "$PRINT_TWO_DIAG/print/asset.stl" && ! -e "$PRINT_TWO_DIAG/web" ]] \
+  || fail "print diagnostics should contain STL only"
+assert_manifest_files "$PRINT_TWO_DIAG"
+
+PRINT_SINGLE="$WORK/out/print-single"
+set +e
+"$BK" --session live --json deliver "$PRINT_SINGLE" --profile print > "$WORK/deliver-print-single.json"
+PRINT_SINGLE_CODE=$?
+set -e
+[[ $PRINT_SINGLE_CODE -eq 5 ]] || fail "print profile without wall evidence exit code $PRINT_SINGLE_CODE"
+[[ ! -e "$PRINT_SINGLE" ]] || fail "print profile missing evidence created output"
+jq -e '
+  (.data.blocking | map(.rule) | sort) == ["print.wall_thickness_coverage", "print.wall_thickness_min"]
+' "$WORK/deliver-print-single.json" >/dev/null || fail "print profile did not block only on missing wall evidence"
+PRINT_SINGLE_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-single.json")
+PRINT_STL_SHA=$(sha_of "$PRINT_SINGLE_DIAG/print/asset.stl")
+jq -e --arg sha "$PRINT_STL_SHA" '
+  any(.checks.records[]; .rule == "print.wall_thickness_min" and
+    .evidence.available == false and .evidence.digest_independently_verified == true and
+    .evidence.request.stl_sha256 == $sha and
+    (.evidence.request.stl_path | endswith("/print/asset.stl")) and
+    .evidence.request.min_wall_mm == 1.0 and .evidence.request.min_coverage_ratio == 1.0 and
+    .evidence.request.min_samples_per_non_degenerate_triangle == 1 and
+    .evidence.coverage_definition == "valid_measured_non_degenerate_triangles / total_triangles")
+' "$PRINT_SINGLE_DIAG/manifest.json" >/dev/null || fail "print wall handoff evidence wrong"
+[[ ! -e "$PRINT_SINGLE_DIAG/web" ]] || fail "print diagnostics created web output"
+assert_manifest_files "$PRINT_SINGLE_DIAG"
+
+GAME_PKG="$WORK/out/game-profile"
+set +e
+"$BK" --session live --json deliver "$GAME_PKG" --profile game > "$WORK/deliver-game.json"
+GAME_CODE=$?
+set -e
+[[ $GAME_CODE -eq 5 ]] || fail "game profile missing LOD/collision exit code $GAME_CODE"
+[[ ! -e "$GAME_PKG" ]] || fail "game profile missing evidence created output"
+jq -e '
+  .profile.name == "game" and .profile.outputs == ["glb"] and
+  .profile.config.max_triangles == 200000 and .profile.config.max_texture_px == 4096 and
+  .profile.config.lod_required == true and .profile.config.collision_required == true and
+  (.outputs | has("glb") and (has("stl") | not)) and
+  all(.checks.records[] | select(.rule == "game.lod_chain" or .rule == "game.collision_mesh");
+    .status == "skipped" and .severity == "required" and .measured == null) and
+  any(.checks.records[]; .rule == "game.max_triangles" and .status == "pass") and
+  any(.checks.records[]; .rule == "game.texture_max_px" and .status == "pass")
+' "$(jq -r '.data.diagnostics' "$WORK/deliver-game.json")/manifest.json" >/dev/null \
+  || fail "game profile diagnostics wrong"
+GAME_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-game.json")
+[[ ! -e "$GAME_DIAG/print" ]] || fail "game profile exported STL"
+assert_manifest_files "$GAME_DIAG"
+
+PRODUCT_PKG="$WORK/out/product-profile"
+set +e
+"$BK" --session live --json deliver "$PRODUCT_PKG" --profile product > "$WORK/deliver-product.json"
+PRODUCT_CODE=$?
+set -e
+[[ $PRODUCT_CODE -eq 5 ]] || fail "product profile missing close-up exit code $PRODUCT_CODE"
+[[ ! -e "$PRODUCT_PKG" ]] || fail "product profile missing evidence created output"
+PRODUCT_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-product.json")
+jq -e --arg sha "$(jq -r '.binding.outputs.glb.sha256' "$PRODUCT_DIAG/manifest.json")" '
+  .profile.name == "product" and .profile.outputs == ["glb"] and
+  .profile.config.material_required == true and .profile.config.fixed_closeup_required == true and
+  (.outputs | has("glb") and (has("stl") | not)) and
+  any(.checks.records[]; .rule == "product.material" and .status == "pass" and .measured >= 1) and
+  any(.checks.records[]; .rule == "product.fixed_closeup" and .status == "skipped" and
+    .evidence.reopened_input_glb_sha256 == $sha and
+    .evidence.required_render.input == "reopened final GLB" and
+    .evidence.required_render.role == "render")
+' "$PRODUCT_DIAG/manifest.json" >/dev/null || fail "product profile diagnostics wrong"
+[[ ! -e "$PRODUCT_DIAG/print" ]] || fail "product profile exported STL"
+assert_manifest_files "$PRODUCT_DIAG"
+
+FILM_PKG="$WORK/out/film-profile"
+"$BK" --session live --json deliver "$FILM_PKG" --profile film > "$WORK/deliver-film.json" \
+  || fail "film profile failed on editable fixture"
+jq -e '
+  .ok == true and .data.published == true and .data.profile.name == "film" and
+  .data.profile.outputs == [] and .data.profile.config.editable_source == true and
+  .data.profile.config.frozen_dependencies == true and
+  .data.profile.config.fresh_runtime_reopen == true and
+  .data.checks.total == 6 and .data.checks.fail == 0 and .data.checks.skipped == 0 and
+  .data.checks.blocking == 0 and .data.unmeasured.wall_thickness.status == "not_applicable"
+' "$WORK/deliver-film.json" >/dev/null || fail "film profile result wrong"
+jq -e '
+  (.outputs == {}) and (.binding.outputs == {}) and
+  .reports == {checks: "reports/checks.json"} and
+  (.checks.records | length) == 6 and
+  all(.checks.records[]; .status == "pass") and
+  any(.checks.records[]; .rule == "film.editable_source" and
+    (.evidence.modifiers | length) >= 0 and
+    .evidence.structure_matches_freeze_inventory == true and
+    .evidence.reopened_structure.objects[1].topology.vertices == 8 and
+    .evidence.reopened_structure.objects[1].topology.polygons == 6 and
+    .evidence.reopened_structure.objects[1].topology.fingerprint != null) and
+  any(.checks.records[]; .rule == "film.dependencies" and
+    .evidence.verified_image_count == 1 and .evidence.expected_images[0].name == "tex.png") and
+  any(.checks.records[]; .rule == "film.fresh_runtime_reopen" and
+    .evidence.geometry_matches_freeze == true and
+    .evidence.runtime_isolated == true)
+' "$FILM_PKG/manifest.json" >/dev/null || fail "film manifest/evidence wrong"
+[[ -f "$FILM_PKG/freeze/source.blend" && ! -e "$FILM_PKG/web" && ! -e "$FILM_PKG/print" ]] \
+  || fail "film package should contain only freeze and reports"
+assert_manifest_files "$FILM_PKG"
+
+# Film with a real modifier stack records editable modifier settings, not just
+# the evaluated triangles/bounds of a baked mesh.
+bk_session two session reset --width 64 --height 64 >/dev/null 2>&1 || true
+bk_session filmmod session reset --width 64 --height 64 >/dev/null 2>&1 || true
+bk_session filmmod script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const me = D.meshes.new("ArrayMesh");
+me.from_pydata([[-2,-2,-2],[2,-2,-2],[2,2,-2],[-2,2,-2],[-2,-2,2],[2,-2,2],[2,2,2],[-2,2,2]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("ArrayShell", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "array-shell";
+const mod = ob.modifiers.new("ArrayX", "ARRAY");
+mod.count = 2;
+mod.relative_offset_displace = [1.0, 0.0, 0.0];
+C.view_layer.update();
+return true;
+JS
+FILM_MOD="$WORK/out/film-modifier"
+"$BK" --session filmmod --json deliver "$FILM_MOD" --profile film > "$WORK/deliver-film-mod.json" \
+  || fail "film profile with modifier failed"
+jq -e '
+  any(.checks.records[]; .rule == "film.editable_source" and
+    .evidence.structure_matches_freeze_inventory == true and
+    any(.evidence.reopened_structure.objects[]; .name == "ArrayShell" and
+      any(.modifiers[]; .name == "ArrayX" and .type == "ARRAY" and .settings.count == 2)))
+' "$FILM_MOD/manifest.json" >/dev/null || fail "film did not preserve modifier stack/settings"
+assert_manifest_files "$FILM_MOD"
 
 log "delivery contract assertions passed"

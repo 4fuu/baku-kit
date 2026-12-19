@@ -28,17 +28,24 @@ mod common;
 mod formats;
 mod freeze;
 mod pipeline;
+mod profiles;
 mod sha256;
 
 #[allow(unused_imports)]
 pub use checks::{
-    evaluate_checks, gate_json, CheckContext, CheckCounts, CheckMeasurement, CheckRecord,
-    CheckStatus, GateReport, Severity, CHECK_SCHEMA, POLICY_VERSION, REQUIRED_RULES,
+    evaluate_checks, gate_json, CheckComparison, CheckContext, CheckCounts, CheckMeasurement,
+    CheckPlan, CheckRecord, CheckScope, CheckStatus, GateReport, PlannedCheck, Severity,
+    CHECK_PLAN_SCHEMA, CHECK_SCHEMA, POLICY_VERSION, REQUIRED_RULES,
 };
 #[allow(unused_imports)]
 pub use freeze::{freeze_scene, FreezePackage, FreezeRequest, FreezeSource, FREEZE_SCHEMA};
 #[allow(unused_imports)]
 pub use pipeline::{deliver, DeliverRequest, DELIVERY_SCHEMA};
+#[allow(unused_imports)]
+pub use profiles::{
+    output_formats, profile_json, required_rules, DeliveryProfile, PrintValidationRequest,
+    PrintWallEvidence, PROFILE_SCHEMA,
+};
 
 use crate::runtime::commands::with_session;
 use crate::runtime::protocol::CommandResult;
@@ -56,6 +63,9 @@ pub struct DeliverArgs {
     /// Freeze this committed revision instead of the live session
     #[arg(long, conflicts_with = "branch")]
     pub revision: Option<String>,
+    /// Phase 3 delivery profile; omitted means the default dual GLB + STL package
+    #[arg(long, value_enum, value_name = "PROFILE")]
+    pub profile: Option<DeliveryProfile>,
 }
 
 pub fn run(config: &Config, args: DeliverArgs, expected_sequence: Option<u64>) -> CommandResult {
@@ -70,6 +80,7 @@ pub fn run(config: &Config, args: DeliverArgs, expected_sequence: Option<u64>) -
         out: args.out,
         source,
         expected_sequence,
+        profile: args.profile,
     };
     with_session(config, "deliver", move |_adapter, session, meta| {
         let data = deliver(config, session, &request)?;
@@ -86,30 +97,56 @@ mod tests {
     fn internal_gate_rejects_skipped_rule() {
         let binding = json!({
             "policy_version": POLICY_VERSION,
-            "freeze": {"source_blend_sha256": "a".repeat(64)},
-            "outputs": {"glb": {"sha256": "b".repeat(64)}, "stl": {"sha256": "c".repeat(64)}},
+            "profile": "default",
+            "freeze": {
+                "source_path": "freeze/source.blend",
+                "source_blend_sha256": "b".repeat(64),
+                "source_blend_bytes": 10,
+                "input_sha256": "a".repeat(64),
+            },
+            "outputs": {
+                "glb": {"sha256": "c".repeat(64), "path": "web/asset.glb", "bytes": 1, "lod": 0},
+                "stl": {"sha256": "d".repeat(64), "path": "print/asset.stl", "bytes": 1, "lod": 0},
+            },
         });
-        let records = vec![CheckRecord {
-            stage: "print".into(),
-            rule: "print.single_shell".into(),
-            part: Some("shell".into()),
-            location: None,
-            measured: Some(json!(1)),
-            unit: Some("shells".into()),
-            threshold: Some(json!(1)),
-            evidence: json!({"binding": binding, "why": "skipped"}),
-            status: CheckStatus::Skipped,
-            severity: Severity::Required,
-            message: None,
-        }];
+        let plan = CheckPlan {
+            schema: CHECK_PLAN_SCHEMA.into(),
+            policy_version: POLICY_VERSION.into(),
+            profile: "default".into(),
+            outputs: vec!["glb".into(), "stl".into()],
+            target_parts: vec!["shell".into()],
+            checks: vec![PlannedCheck {
+                rule: "print.single_shell".into(),
+                stage: "raw-stl".into(),
+                role: "stl".into(),
+                lod: Some(0),
+                scope: CheckScope::Artifact,
+                unit: "connected shells".into(),
+                threshold: json!(1),
+                comparison: CheckComparison::Equal,
+                parent_role: Some("freeze".into()),
+                transform_kind: "stl_export".into(),
+            }],
+        };
+        let mut record = CheckRecord::skipped(
+            "raw-stl",
+            "print.single_shell",
+            Some("connected shells"),
+            Some(json!(1)),
+            json!({"binding": binding}),
+            "not measured",
+        );
+        record.role = Some("stl".into());
+        record.lod = Some(0);
+        record.scope = Some("artifact".into());
+        let records = vec![record];
         let parts = vec!["shell".to_string()];
         let context = CheckContext {
             binding: &binding,
             allowed_parts: &parts,
         };
-        let gate = evaluate_checks(&records, &["print.single_shell".to_string()], &context);
+        let gate = evaluate_checks(&records, &plan, &context);
         assert!(!gate.passed);
-        assert_eq!(gate.blocking.len(), 1);
         assert_eq!(gate.blocking[0].status, "skipped");
     }
 }

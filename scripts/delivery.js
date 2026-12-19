@@ -39,6 +39,134 @@ function labelValue(ob, raw) {
   return String(raw);
 }
 
+function safeScalar(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? clean(value) : null;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (value && typeof value === "object") {
+    if (typeof value.name === "string") return value.name;
+    try {
+      if (Array.isArray(value) || typeof value.length === "number") {
+        const out = [];
+        for (let i = 0; i < value.length; i++) out.push(safeScalar(value[i]));
+        return out;
+      }
+    } catch (err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function readFields(object, fields) {
+  const out = {};
+  if (!object || fields.length === 0) return out;
+  for (const key of fields) {
+    try {
+      const value = safeScalar(object[key]);
+      if (value !== null) out[key] = value;
+    } catch (err) {
+      // Missing optional properties stay absent.
+    }
+  }
+  return out;
+}
+
+function modifierInfo(mod) {
+  const type = String(mod.type);
+  const keys = ["show_viewport", "show_render"];
+  if (type === "ARRAY") {
+    keys.push("count", "fit_type", "use_relative_offset", "relative_offset_displace",
+      "use_constant_offset", "constant_offset_displace", "use_object_offset", "curve");
+  } else if (type === "MIRROR") {
+    keys.push("use_axis", "use_bisect_axis", "use_bisect_flip_axis", "use_mirror_merge",
+      "merge_threshold", "mirror_object");
+  } else if (type === "SUBSURF") {
+    keys.push("levels", "render_levels", "subdivision_type", "quality");
+  } else if (type === "BEVEL") {
+    keys.push("width", "segments", "limit_method", "angle_limit", "use_clamp_overlap");
+  } else if (type === "SOLIDIFY") {
+    keys.push("thickness", "offset", "use_even_offset", "use_rim");
+  } else if (type === "BOOLEAN") {
+    keys.push("operation", "solver", "object");
+  } else if (type === "DECIMATE") {
+    keys.push("decimate_type", "ratio", "iterations", "angle_limit", "vertex_group");
+  }
+  return {
+    name: String(mod.name),
+    type: type,
+    settings: readFields(mod, keys),
+  };
+}
+
+function meshTopology(me) {
+  const nv = me.vertices.length;
+  const ne = me.edges.length;
+  const nl = me.loops.length;
+  const nf = me.polygons.length;
+  const out = { vertices: nv, edges: ne, loops: nl, polygons: nf, material_indices: null, fingerprint: null };
+  try {
+    const coords = new Float32Array(nv * 3);
+    const edgeVerts = new Int32Array(ne * 2);
+    const loopVert = new Int32Array(nl);
+    const polyStart = new Int32Array(nf);
+    const polyTotal = new Int32Array(nf);
+    const materialIndex = new Int32Array(nf);
+    if (nv > 0) me.vertices.foreach_get("co", coords);
+    if (ne > 0) me.edges.foreach_get("vertices", edgeVerts);
+    if (nl > 0) me.loops.foreach_get("vertex_index", loopVert);
+    if (nf > 0) {
+      me.polygons.foreach_get("loop_start", polyStart);
+      me.polygons.foreach_get("loop_total", polyTotal);
+      me.polygons.foreach_get("material_index", materialIndex);
+    }
+    let h1 = 0x9e3779b9 >>> 0;
+    let h2 = 0x85ebca6b >>> 0;
+    const mix = (value) => {
+      const x = value >>> 0;
+      h1 = Math.imul(h1 ^ x, 0x01000193) >>> 0;
+      let k = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+      k = Math.imul(k ^ (k >>> 13), 0xc2b2ae35) >>> 0;
+      h2 = Math.imul(h2 ^ k, 0x27d4eb2d) >>> 0;
+    };
+    const mixTyped = (typed) => {
+      mix(typed.length);
+      const words = new Uint32Array(typed.buffer, typed.byteOffset, typed.length);
+      for (let i = 0; i < words.length; i++) mix(words[i]);
+    };
+    mix(0x45444954);
+    mixTyped(coords);
+    mixTyped(edgeVerts);
+    mixTyped(loopVert);
+    mixTyped(polyStart);
+    mixTyped(polyTotal);
+    mixTyped(materialIndex);
+    const hex = (value) => ("00000000" + (value >>> 0).toString(16)).slice(-8);
+    out.material_indices = Array.from(materialIndex);
+    out.fingerprint = hex(h1) + hex(h2);
+  } catch (err) {
+    out.error = String(err);
+  }
+  return out;
+}
+
+function armatureInfo(ob) {
+  const data = ob.data;
+  const bones = [];
+  try {
+    if (data && data.bones) {
+      for (const bone of data.bones) bones.push({ name: String(bone.name) });
+    }
+  } catch (err) {
+    // Keep object-level armature evidence if bone collection is unavailable.
+  }
+  return {
+    name: ob.name,
+    id: idValue(ob["bk_id"]),
+    data_name: data && typeof data.name === "string" ? data.name : null,
+    bones: bones,
+  };
+}
+
 function sceneWorldScale() {
   const settings = C.scene.unit_settings;
   if (
@@ -107,10 +235,21 @@ function nodeTreeReport(treeName, tree, objectsByMaterial) {
   for (const node of nodes) {
     const type = node.type === undefined || node.type === null ? null : String(node.type);
     const imageName = node.image && typeof node.image.name === "string" ? node.image.name : null;
+    const properties = readFields(node, ["label", "mute", "hide", "operation", "blend_type",
+      "noise_dimensions", "distortion", "interpolation", "extension", "projection"]);
+    if (node.image && typeof node.image === "object") {
+      properties.image_colorspace = node.image.colorspace_settings && node.image.colorspace_settings.name
+        ? String(node.image.colorspace_settings.name)
+        : null;
+      properties.image_source = node.image.source === undefined || node.image.source === null
+        ? null
+        : String(node.image.source);
+    }
     result.nodes.push({
       name: node.name,
       type: type,
       image: imageName,
+      properties: properties,
     });
     if (!imageName) continue;
     const channels = [];
@@ -163,10 +302,22 @@ function gatherInspect() {
     const parent = ob.parent;
     const data = ob.data && typeof ob.data === "object" ? ob.data : null;
     const modifiers = [];
+    const constraints = [];
     try {
-      for (const mod of ob.modifiers) modifiers.push({ name: mod.name, type: String(mod.type) });
+      for (const mod of ob.modifiers) modifiers.push(modifierInfo(mod));
     } catch (err) {
       // EMPTY objects have no modifiers list.
+    }
+    try {
+      for (const con of ob.constraints) {
+        constraints.push({
+          name: String(con.name),
+          type: con.type === undefined || con.type === null ? null : String(con.type),
+          settings: readFields(con, ["influence", "mute", "target", "subtarget"]),
+        });
+      }
+    } catch (err) {
+      // Objects without constraints have no constraint list.
     }
     const objectInfo = {
       name: ob.name,
@@ -182,11 +333,28 @@ function gatherInspect() {
       data_name: data && typeof data.name === "string" ? data.name : null,
       data_library: data ? libraryName(data) : null,
       modifiers: modifiers,
+      constraints: constraints,
+      topology: ob.type === "MESH" && data ? meshTopology(data) : null,
+      vertex_groups: null,
+      shape_keys: null,
       material_slots: [],
       data_materials: [],
       face_material_counts: [],
     };
     if (ob.type === "MESH" && data) {
+      try {
+        objectInfo.vertex_groups = Array.from(ob.vertex_groups, (group) => String(group.name));
+      } catch (err) {
+        objectInfo.vertex_groups = [];
+      }
+      try {
+        const keyBlocks = data.shape_keys && data.shape_keys.key_blocks
+          ? Array.from(data.shape_keys.key_blocks, (key) => String(key.name))
+          : [];
+        objectInfo.shape_keys = keyBlocks;
+      } catch (err) {
+        objectInfo.shape_keys = [];
+      }
       try {
         const slots = Array.from(ob.material_slots);
         for (let i = 0; i < slots.length; i++) {
@@ -362,14 +530,35 @@ function gatherInspect() {
   for (const img of images) if (img.library) linkedItems.push("image:" + img.name + ":" + img.library);
 
   const actions = [];
+  const actionDetails = [];
   if (D.actions) {
-    for (const action of D.actions) actions.push(action.name);
+    for (const action of D.actions) {
+      actions.push(action.name);
+      const detail = {
+        name: String(action.name),
+        settings: readFields(action, ["frame_start", "frame_end", "use_frame_range", "curve_frame_range"]),
+      };
+      try {
+        if (action.frame_range && typeof action.frame_range.length === "number") {
+          detail.frame_range = Array.from(action.frame_range, (value) => safeScalar(value));
+        }
+      } catch (err) {
+        // Optional range property.
+      }
+      actionDetails.push(detail);
+    }
   }
   actions.sort();
+  actionDetails.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const armatures = objects.filter((ob) => ob.type === "ARMATURE").map((ob) => ({
     name: ob.name,
     id: ob.id,
   }));
+  const armatureDetails = [];
+  for (const ob of C.scene.objects) {
+    if (ob.type === "ARMATURE") armatureDetails.push(armatureInfo(ob));
+  }
+  armatureDetails.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const nonStatic = objects
     .filter((ob) => (ob.type !== "MESH" && ob.type !== "EMPTY") || (ob.type === "EMPTY" && ob.instance_type && ob.instance_type !== "NONE"))
     .map((ob) => ({ name: ob.name, type: ob.type, instance_type: ob.instance_type }));
@@ -395,7 +584,9 @@ function gatherInspect() {
     libraries: libraries,
     linked_items: linkedItems,
     actions: actions,
+    action_details: actionDetails,
     armatures: armatures,
+    armature_details: armatureDetails,
     non_static_objects: nonStatic,
     counts: {
       objects: objects.length,

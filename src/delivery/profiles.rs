@@ -1,0 +1,285 @@
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::checks::REQUIRED_RULES;
+
+pub const PROFILE_SCHEMA: &str = "bk.delivery.profile/1";
+pub const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryProfile {
+    Mobile,
+    Web,
+    Game,
+    Print,
+    Film,
+    Product,
+}
+
+impl DeliveryProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Web => "web",
+            Self::Game => "game",
+            Self::Print => "print",
+            Self::Film => "film",
+            Self::Product => "product",
+        }
+    }
+
+    pub fn has_glb(self) -> bool {
+        !matches!(self, Self::Print | Self::Film)
+    }
+
+    pub fn has_stl(self) -> bool {
+        matches!(self, Self::Print)
+    }
+
+    pub fn outputs(self) -> Vec<&'static str> {
+        match self {
+            Self::Mobile | Self::Web | Self::Game | Self::Product => vec!["glb"],
+            Self::Print => vec!["stl"],
+            Self::Film => Vec::new(),
+        }
+    }
+
+    pub fn config_json(self) -> Value {
+        match self {
+            Self::Mobile => realtime_config(50_000, 2048, Some(10 * MIB)),
+            Self::Web => realtime_config(100_000, 2048, Some(20 * MIB)),
+            Self::Game => json!({
+                "max_triangles": 200_000u64,
+                "max_texture_px": 4096u32,
+                "lod_required": true,
+                "collision_required": true,
+            }),
+            Self::Print => json!({
+                "min_wall_mm": 1.0,
+                "min_samples_per_non_degenerate_triangle": 1u32,
+                "min_coverage_ratio": 1.0,
+                "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
+                "coverage_note": "triangle-level sample coverage, not a full surface guarantee",
+                "degenerate_triangles_allowed": 0u64,
+            }),
+            Self::Film => json!({
+                "editable_source": true,
+                "frozen_dependencies": true,
+                "fresh_runtime_reopen": true,
+            }),
+            Self::Product => json!({
+                "material_required": true,
+                "fixed_closeup_required": true,
+                "closeup_camera": "fixed",
+                "closeup_view": "front",
+                "closeup_resolution": [1024u32, 1024u32],
+            }),
+        }
+    }
+
+    fn profile_rules(self) -> &'static [&'static str] {
+        match self {
+            Self::Mobile => &[
+                "mobile.max_triangles",
+                "mobile.texture_max_px",
+                "mobile.glb_bytes",
+            ],
+            Self::Web => &["web.max_triangles", "web.texture_max_px", "web.glb_bytes"],
+            Self::Game => &[
+                "game.max_triangles",
+                "game.texture_max_px",
+                "game.lod_chain",
+                "game.collision_mesh",
+            ],
+            Self::Print => &["print.wall_thickness_min", "print.wall_thickness_coverage"],
+            Self::Film => &[
+                "film.editable_source",
+                "film.dependencies",
+                "film.fresh_runtime_reopen",
+            ],
+            Self::Product => &["product.material", "product.fixed_closeup"],
+        }
+    }
+}
+
+fn realtime_config(max_triangles: u64, max_texture_px: u32, max_glb_bytes: Option<u64>) -> Value {
+    match max_glb_bytes {
+        Some(bytes) => json!({
+            "max_triangles": max_triangles,
+            "max_texture_px": max_texture_px,
+            "max_glb_bytes": bytes,
+        }),
+        None => json!({
+            "max_triangles": max_triangles,
+            "max_texture_px": max_texture_px,
+        }),
+    }
+}
+
+pub fn output_formats(profile: Option<DeliveryProfile>) -> (bool, bool) {
+    match profile {
+        None => (true, true),
+        Some(profile) => (profile.has_glb(), profile.has_stl()),
+    }
+}
+
+pub fn required_rules(profile: Option<DeliveryProfile>) -> Vec<String> {
+    let Some(profile) = profile else {
+        return REQUIRED_RULES.iter().map(|rule| rule.to_string()).collect();
+    };
+    let (has_glb, has_stl) = output_formats(Some(profile));
+    let mut rules = Vec::new();
+    for rule in REQUIRED_RULES {
+        if *rule == "delivery.binding" {
+            continue;
+        }
+        let included = match *rule {
+            "web.raw_bounds_m"
+            | "web.raw_triangles"
+            | "web.readback_bounds_m"
+            | "web.readback_triangles"
+            | "web.ids"
+            | "web.hierarchy"
+            | "web.materials"
+            | "web.textures"
+            | "web.no_external_uris" => has_glb,
+            "print.raw_bounds_mm_zup"
+            | "print.raw_triangles"
+            | "print.single_shell"
+            | "print.closed_manifold"
+            | "print.readback_bounds_m"
+            | "print.readback_triangles"
+            | "print.format_losses" => has_stl,
+            "preservation.reported" => has_glb || has_stl,
+            _ => true,
+        };
+        if included {
+            rules.push((*rule).to_string());
+        }
+    }
+    rules.extend(
+        profile
+            .profile_rules()
+            .iter()
+            .map(|rule| (*rule).to_string()),
+    );
+    rules.push("delivery.binding".to_string());
+    rules
+}
+
+pub fn profile_json(profile: Option<DeliveryProfile>) -> Value {
+    match profile {
+        None => json!({
+            "schema": PROFILE_SCHEMA,
+            "name": "default",
+            "configured": false,
+            "outputs": ["glb", "stl"],
+            "config": {"dual_output": true, "existing_rules": REQUIRED_RULES.len()},
+            "required_rules": required_rules(None),
+        }),
+        Some(profile) => json!({
+            "schema": PROFILE_SCHEMA,
+            "name": profile.as_str(),
+            "configured": true,
+            "outputs": profile.outputs(),
+            "config": profile.config_json(),
+            "required_rules": required_rules(Some(profile)),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrintValidationRequest {
+    pub stl_path: String,
+    pub stl_sha256: String,
+    pub stl_bytes: u64,
+    pub total_triangles: u64,
+    pub degenerate_triangles: u64,
+    pub min_wall_mm: f64,
+    pub min_samples_per_non_degenerate_triangle: u32,
+    pub min_coverage_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrintWallEvidence {
+    pub min_wall_mm: f64,
+    pub valid_triangles: u64,
+    pub total_triangles: u64,
+    pub degenerate_triangles: u64,
+    pub min_samples_per_triangle: u32,
+    pub stl_sha256: String,
+    pub method: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn six_profiles_have_exact_outputs_and_configs() {
+        assert_eq!(
+            DeliveryProfile::Mobile.config_json()["max_triangles"],
+            50_000
+        );
+        assert_eq!(
+            DeliveryProfile::Mobile.config_json()["max_texture_px"],
+            2048
+        );
+        assert_eq!(
+            DeliveryProfile::Mobile.config_json()["max_glb_bytes"],
+            10 * MIB
+        );
+        assert_eq!(DeliveryProfile::Web.config_json()["max_triangles"], 100_000);
+        assert_eq!(DeliveryProfile::Web.config_json()["max_texture_px"], 2048);
+        assert_eq!(
+            DeliveryProfile::Web.config_json()["max_glb_bytes"],
+            20 * MIB
+        );
+        assert_eq!(
+            DeliveryProfile::Game.config_json()["max_triangles"],
+            200_000
+        );
+        assert_eq!(DeliveryProfile::Game.config_json()["max_texture_px"], 4096);
+        assert_eq!(DeliveryProfile::Game.config_json()["lod_required"], true);
+        assert_eq!(
+            DeliveryProfile::Game.config_json()["collision_required"],
+            true
+        );
+        assert_eq!(DeliveryProfile::Print.config_json()["min_wall_mm"], 1.0);
+        assert_eq!(
+            DeliveryProfile::Print.config_json()["min_coverage_ratio"],
+            1.0
+        );
+        assert_eq!(
+            DeliveryProfile::Print.config_json()["min_samples_per_non_degenerate_triangle"],
+            1
+        );
+        assert!(DeliveryProfile::Film.outputs().is_empty());
+        assert_eq!(DeliveryProfile::Product.outputs(), vec!["glb"]);
+    }
+
+    #[test]
+    fn explicit_profiles_include_only_relevant_rules() {
+        let web = required_rules(Some(DeliveryProfile::Web));
+        assert!(!web.iter().any(|rule| rule.starts_with("print.")));
+        assert!(web.iter().any(|rule| rule == "web.max_triangles"));
+
+        let print = required_rules(Some(DeliveryProfile::Print));
+        assert!(!print.iter().any(|rule| rule.starts_with("web.")));
+        assert!(print.iter().any(|rule| rule == "print.single_shell"));
+        assert!(print.iter().any(|rule| rule == "print.wall_thickness_min"));
+
+        let film = required_rules(Some(DeliveryProfile::Film));
+        assert!(!film.iter().any(|rule| rule.starts_with("web.")));
+        assert!(!film.iter().any(|rule| rule.starts_with("print.")));
+        assert!(!film.iter().any(|rule| rule == "preservation.reported"));
+        assert!(film.iter().any(|rule| rule == "film.fresh_runtime_reopen"));
+
+        assert_eq!(required_rules(None).len(), 20);
+        assert!(!required_rules(None)
+            .iter()
+            .any(|rule| rule.starts_with("mobile.")));
+    }
+}
