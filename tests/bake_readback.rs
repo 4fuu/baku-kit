@@ -15,12 +15,6 @@ struct KeptFixture {
     work: PathBuf,
 }
 
-impl Drop for KeptFixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.work);
-    }
-}
-
 fn baku_path() -> PathBuf {
     std::env::var_os("BK_BA")
         .map(PathBuf::from)
@@ -53,12 +47,19 @@ fn real_fixture() -> KeptFixture {
         "tests/basecolor.sh failed with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code()
     );
-    let work = stdout
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("Kept test outputs: "))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("tests/basecolor.sh did not report kept outputs\n{stdout}"));
+    let work = fs::read_dir(tmp.path())
+        .expect("read fixture temp dir")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("bkbc."))
+        })
+        .unwrap_or_else(|| {
+            panic!("tests/basecolor.sh did not create a kept bkbc.* directory\nstdout:\n{stdout}\nstderr:\n{stderr}")
+        });
     assert!(
         work.is_dir(),
         "kept fixture dir is missing: {}",
@@ -91,6 +92,24 @@ fn save_png(image: &RgbaImage, path: &Path) {
     image
         .save_with_format(path, ImageFormat::Png)
         .unwrap_or_else(|error| panic!("save {}: {error}", path.display()));
+}
+
+fn write_palette_png(input: &Path, output: &Path) {
+    let status = Command::new("convert")
+        .arg(input)
+        .args(["-colors", "8"])
+        .arg(format!("PNG8:{}", output.display()))
+        .status()
+        .expect("run convert for palette PNG");
+    assert!(
+        status.success(),
+        "convert failed to write palette PNG {}",
+        output.display()
+    );
+    let bytes = fs::read(output)
+        .unwrap_or_else(|error| panic!("read palette PNG {}: {error}", output.display()));
+    assert_eq!(bytes[24], 8, "palette fixture bit depth");
+    assert_eq!(bytes[25], 3, "palette fixture color type");
 }
 
 fn sample_pixel(group: &Value, index: usize) -> (u32, u32) {
@@ -182,6 +201,56 @@ fn real_basecolor_fixture_and_counterexamples() {
         .map(|sample| sample["island"].as_u64().expect("reference island"))
         .collect();
     assert!(!reference_islands.contains(&24));
+
+    let mut blacked_image = image::open(&twenty_five_png)
+        .expect("open twenty_five PNG")
+        .to_rgba8();
+    for y in 102..=122 {
+        let row = output_row(&blacked_image, y);
+        for x in 102..=122 {
+            blacked_image.put_pixel(x, row, Rgba([0, 0, 0, 255]));
+        }
+    }
+    let blacked_path = tmp.path().join("twenty_five_blacked_region.png");
+    save_png(&blacked_image, &blacked_path);
+    let error = verify_basecolor(&twenty_five_report, &blacked_path, &empty_sources)
+        .expect_err("blackened bottom island region must fail");
+    assert!(error.contains("island 24"), "{error}");
+    assert!(error.contains("channel error 118"), "{error}");
+
+    let mut copied_group_report = twenty_five_report.clone();
+    let group_zero = copied_group_report["target_uv"]["coverage"]["groups"][0].clone();
+    copied_group_report["target_uv"]["coverage"]["groups"][24] = group_zero;
+    let error = verify_basecolor(&copied_group_report, &blacked_path, &empty_sources)
+        .expect_err("replacing group 24 with a copy of group 0 must fail");
+    assert!(
+        error.contains("does not match coverage.islands[].groups"),
+        "{error}"
+    );
+    assert!(error.contains("island 24"), "{error}");
+
+    let mut reused_report = twenty_five_report.clone();
+    let mut reused_samples =
+        reused_report["target_uv"]["coverage"]["groups"][0]["verification_samples"].clone();
+    for sample in reused_samples.as_array_mut().expect("samples array") {
+        sample["island"] = json!(24);
+    }
+    reused_report["target_uv"]["coverage"]["groups"][24]["verification_samples"] = reused_samples;
+    let error = verify_basecolor(&reused_report, &twenty_five_png, &empty_sources)
+        .expect_err("strict interior pixels reused across groups must fail");
+    assert!(error.contains("reuses strict interior pixel"), "{error}");
+
+    let mut missing_group_meta = twenty_five_report.clone();
+    missing_group_meta["target_uv"]["coverage"]["islands"][24]["groups"] = json!([]);
+    let error = verify_basecolor(&missing_group_meta, &twenty_five_png, &empty_sources)
+        .expect_err("island metadata missing its group reference must fail");
+    assert!(error.contains("lists 0 groups for 1 slots"), "{error}");
+
+    let mut reused_group_meta = twenty_five_report.clone();
+    reused_group_meta["target_uv"]["coverage"]["islands"][24]["groups"] = json!([23]);
+    let error = verify_basecolor(&reused_group_meta, &twenty_five_png, &empty_sources)
+        .expect_err("island metadata reusing a group index must fail");
+    assert!(error.contains("reuses coverage group 23"), "{error}");
 
     let panel_image = image::open(&panel_png).expect("open panel PNG").to_rgba8();
     assert_eq!(panel_image.dimensions(), (128, 128));
@@ -286,6 +355,24 @@ fn real_basecolor_fixture_and_counterexamples() {
     .expect_err("constant_linear not matching slot default must fail");
     assert!(error.contains("does not match slot default"), "{error}");
 
+    let mut bad_center = panel_report.clone();
+    let shifted_u = bad_center["target_uv"]["coverage"]["groups"][0]["verification_samples"][0]
+        ["target_uv"][0]
+        .as_f64()
+        .expect("sample target u")
+        + 0.001;
+    bad_center["target_uv"]["coverage"]["groups"][0]["verification_samples"][0]["target_uv"][0] =
+        json!(shifted_u);
+    let error = verify_basecolor(&bad_center, &panel_png, &panel_sources)
+        .expect_err("target_uv not matching pixel center must fail");
+    assert!(error.contains("does not match pixel center"), "{error}");
+
+    let mut bad_island_slot = panel_report.clone();
+    bad_island_slot["target_uv"]["coverage"]["islands"][0]["slots"] = json!([1]);
+    let error = verify_basecolor(&bad_island_slot, &panel_png, &panel_sources)
+        .expect_err("group slot not listed by island metadata must fail");
+    assert!(error.contains("is not listed for island 0"), "{error}");
+
     let error = verify_basecolor(
         &panel_report,
         &work.join("delivery/out/gray.png"),
@@ -309,7 +396,26 @@ fn real_basecolor_fixture_and_counterexamples() {
         .expect("save 16-bit PNG");
     let error = verify_basecolor(&panel_report, &deep_png_path, &panel_sources)
         .expect_err("16-bit PNG must fail");
+    assert!(error.contains("raw IHDR"), "{error}");
+    assert!(error.contains("bit depth 16"), "{error}");
     assert!(error.contains("8-bit RGBA"), "{error}");
+
+    let palette_output_path = tmp.path().join("panel_palette.png");
+    write_palette_png(&panel_png, &palette_output_path);
+    let error = verify_basecolor(&panel_report, &palette_output_path, &panel_sources)
+        .expect_err("palette output PNG must fail raw IHDR color type check");
+    assert!(error.contains("raw IHDR"), "{error}");
+    assert!(error.contains("color type 3"), "{error}");
+    assert!(error.contains("palette"), "{error}");
+
+    let palette_source_path = tmp.path().join("pattern_palette.png");
+    write_palette_png(&delivery_tex, &palette_source_path);
+    let palette_sources = sources_for(&panel_report, &palette_source_path);
+    let error = verify_basecolor(&panel_report, &panel_png, &palette_sources)
+        .expect_err("palette source PNG must fail raw IHDR color type check");
+    assert!(error.contains("raw IHDR"), "{error}");
+    assert!(error.contains("color type 3"), "{error}");
+    assert!(error.contains("palette"), "{error}");
 
     let (alpha_x, alpha_y) = sample_pixel(&panel_report["target_uv"]["coverage"]["groups"][0], 0);
     let mut alpha_image = panel_image.clone();

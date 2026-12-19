@@ -1,5 +1,5 @@
 use image::codecs::png::PngDecoder;
-use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -7,6 +7,15 @@ use std::io::Cursor;
 use std::path::Path;
 
 const MAX_CHANNEL_ERROR: u8 = 2;
+const PIXEL_CENTER_TOLERANCE: f64 = 1e-6;
+
+#[derive(Clone, Copy)]
+struct PngHeader {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BaseKind {
@@ -34,6 +43,11 @@ struct SourceImage {
     height: usize,
     rgb: Vec<u8>,
     depth: u64,
+}
+
+struct CoverageLayout {
+    group_islands: BTreeMap<usize, u64>,
+    island_slots: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 impl SourceImage {
@@ -81,15 +95,29 @@ pub fn verify_basecolor(
         }
     }
 
-    let (color_type, width, height, decoded) = read_png(png, "base-color PNG")?;
-    if color_type != ColorType::Rgba8 {
+    let resolution = report
+        .pointer("/target_uv/resolution")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "report.target_uv.resolution must be a nonnegative integer".to_string())?;
+    let (header, decoded) = read_png(png, "base-color PNG")?;
+    if header.bit_depth != 8 || header.color_type != 6 {
         return Err(format!(
-            "base-color PNG must be 8-bit RGBA, got {color_type:?}"
+            "base-color PNG raw IHDR must be 8-bit RGBA (bit depth 8, color type 6), got bit depth {}, color type {} ({})",
+            header.bit_depth,
+            header.color_type,
+            png_color_type_name(header.color_type)
         ));
     }
+    let width = header.width;
+    let height = header.height;
     if u64::from(width) != report_width || u64::from(height) != report_height {
         return Err(format!(
             "base-color PNG dimensions {width}x{height} do not match report.output {report_width}x{report_height}"
+        ));
+    }
+    if resolution == 0 || resolution != u64::from(width) || resolution != u64::from(height) {
+        return Err(format!(
+            "report.target_uv.resolution is {resolution}, but base-color PNG is {width}x{height}"
         ));
     }
     let rgba = decoded.into_rgba8();
@@ -147,35 +175,36 @@ pub fn verify_basecolor(
             let declared_depth = entry.get("depth").and_then(Value::as_u64);
             if !decoded_sources.contains_key(file_path) {
                 let label = format!("source image '{file_path}'");
-                let (source_type, source_width, source_height, source_image) =
-                    read_png(mapped.as_path(), &label)?;
-                let actual_depth = match source_type {
-                    ColorType::Rgb8 => 24,
-                    ColorType::Rgba8 => 32,
-                    other => {
-                        return Err(format!(
-                            "{label} must be an 8-bit RGB or RGBA PNG, got {other:?}"
-                        ))
-                    }
-                };
-                let rgb = match source_type {
-                    ColorType::Rgb8 => source_image.into_rgb8().into_raw(),
-                    ColorType::Rgba8 => {
+                let (header, source_image) = read_png(mapped.as_path(), &label)?;
+                if header.bit_depth != 8 {
+                    return Err(format!(
+                        "{label} raw IHDR bit depth must be 8, got {}",
+                        header.bit_depth
+                    ));
+                }
+                let (actual_depth, rgb) = match header.color_type {
+                    2 => (24u64, source_image.into_rgb8().into_raw()),
+                    6 => {
                         let rgba = source_image.into_rgba8();
                         let mut rgb =
-                            Vec::with_capacity(source_width as usize * source_height as usize * 3);
+                            Vec::with_capacity(header.width as usize * header.height as usize * 3);
                         for pixel in rgba.pixels() {
                             rgb.extend_from_slice(&[pixel[0], pixel[1], pixel[2]]);
                         }
-                        rgb
+                        (32u64, rgb)
                     }
-                    _ => unreachable!(),
+                    other => {
+                        return Err(format!(
+                            "{label} raw IHDR color type {other} ({}) is not native RGB (2) or RGBA (6)",
+                            png_color_type_name(other)
+                        ))
+                    }
                 };
                 decoded_sources.insert(
                     file_path.to_string(),
                     SourceImage {
-                        width: source_width as usize,
-                        height: source_height as usize,
+                        width: header.width as usize,
+                        height: header.height as usize,
                         rgb,
                         depth: actual_depth,
                     },
@@ -259,6 +288,25 @@ pub fn verify_basecolor(
     if groups.is_empty() {
         return Err("report.target_uv.coverage.groups is empty".to_string());
     }
+    if let Some(cov_resolution) = coverage.get("resolution") {
+        if cov_resolution.as_u64() != Some(resolution) {
+            return Err(format!(
+                "report.target_uv.coverage.resolution is {cov_resolution}, expected {resolution}"
+            ));
+        }
+    }
+    let layout = parse_coverage_layout(coverage, groups.len(), &slots)?;
+    if let Some(declared_islands) = coverage
+        .pointer("/totals/island_count")
+        .and_then(Value::as_u64)
+    {
+        if declared_islands != layout.island_slots.len() as u64 {
+            return Err(format!(
+                "report.target_uv.coverage.totals.island_count is {declared_islands}, but coverage.islands lists {} islands",
+                layout.island_slots.len()
+            ));
+        }
+    }
     let declared_total = coverage
         .pointer("/totals/verification_sample_count")
         .and_then(Value::as_u64);
@@ -271,6 +319,8 @@ pub fn verify_basecolor(
     let mut max_error = 0u8;
     let mut min_pixel = [u32::MAX, u32::MAX];
     let mut max_pixel = [0u32, 0u32];
+    let mut seen_pixels = BTreeMap::<(u32, u32), (u64, u64)>::new();
+    let mut seen_group_pairs = BTreeSet::new();
 
     for (group_index, group_value) in groups.iter().enumerate() {
         let group_context = format!("report.target_uv.coverage.groups[{group_index}]");
@@ -279,6 +329,31 @@ pub fn verify_basecolor(
             .ok_or_else(|| format!("{group_context} must be an object"))?;
         let island = required_u64(group, "island", &group_context)?;
         let slot = required_u64(group, "slot", &group_context)?;
+        let metadata_island = layout
+            .group_islands
+            .get(&group_index)
+            .copied()
+            .ok_or_else(|| {
+                format!("{group_context} is not referenced by coverage.islands[].groups")
+            })?;
+        if island != metadata_island {
+            return Err(format!(
+                "{group_context} island {island} does not match coverage.islands[].groups reference to island {metadata_island}"
+            ));
+        }
+        let island_metadata_slots = layout.island_slots.get(&island).ok_or_else(|| {
+            format!("{group_context} island {island} is missing from coverage.islands[]")
+        })?;
+        if !island_metadata_slots.contains(&slot) {
+            return Err(format!(
+                "{group_context} slot {slot} is not listed for island {island} in coverage.islands[].slots"
+            ));
+        }
+        if !seen_group_pairs.insert((island, slot)) {
+            return Err(format!(
+                "{group_context} duplicates coverage group (island {island}, slot {slot})"
+            ));
+        }
         let samples_value = group.get("verification_samples").ok_or_else(|| {
             format!(
                 "{group_context} (island {island}, slot {slot}) is missing verification_samples"
@@ -335,7 +410,6 @@ pub fn verify_basecolor(
             format!("{group_context} references slot {slot} missing from report.materials.slots")
         })?;
 
-        let mut seen_pixels = BTreeSet::new();
         let mut group_max_error = 0u8;
         for (sample_index, sample_value) in samples.iter().enumerate() {
             let sample_context = format!("{group_context}.verification_samples[{sample_index}]");
@@ -373,10 +447,24 @@ pub fn verify_basecolor(
                     pixel
                 ));
             }
-            if !seen_pixels.insert((pixel[0], pixel[1])) {
+            let target_uv = parse_uv(
+                sample.get("target_uv"),
+                &format!("{sample_context}.target_uv"),
+            )?;
+            let expected_u = (f64::from(pixel[0]) + 0.5) / resolution as f64;
+            let expected_v = (f64::from(pixel[1]) + 0.5) / resolution as f64;
+            if (target_uv.0 - expected_u).abs() > PIXEL_CENTER_TOLERANCE
+                || (target_uv.1 - expected_v).abs() > PIXEL_CENTER_TOLERANCE
+            {
                 return Err(format!(
-                    "{sample_context} duplicates pixel {:?} within its group",
-                    pixel
+                    "{sample_context} target_uv {target_uv:?} does not match pixel center ({expected_u}, {expected_v}) for pixel {pixel:?}"
+                ));
+            }
+            if let Some((owner_island, owner_slot)) =
+                seen_pixels.insert((pixel[0], pixel[1]), (island, slot))
+            {
+                return Err(format!(
+                    "{sample_context} (island {island}, slot {slot}) reuses strict interior pixel {pixel:?} already verified for island {owner_island} slot {owner_slot}"
                 ));
             }
             let expected = match slot_spec.kind {
@@ -522,6 +610,96 @@ pub fn verify_basecolor(
             "color_type": "RGBA",
         },
     }))
+}
+
+fn parse_coverage_layout(
+    coverage: &Value,
+    group_count: usize,
+    slots: &BTreeMap<u64, SlotSpec>,
+) -> Result<CoverageLayout, String> {
+    let islands = coverage
+        .get("islands")
+        .ok_or_else(|| "report.target_uv.coverage.islands is missing".to_string())?
+        .as_array()
+        .ok_or_else(|| "report.target_uv.coverage.islands must be an array".to_string())?;
+    if islands.is_empty() {
+        return Err("report.target_uv.coverage.islands is empty".to_string());
+    }
+    let mut group_islands = BTreeMap::new();
+    let mut island_slots = BTreeMap::new();
+    for (position, value) in islands.iter().enumerate() {
+        let context = format!("report.target_uv.coverage.islands[{position}]");
+        let entry = value
+            .as_object()
+            .ok_or_else(|| format!("{context} must be an object"))?;
+        let index = required_u64(entry, "index", &context)?;
+        if island_slots.contains_key(&index) {
+            return Err(format!("{context} duplicates island index {index}"));
+        }
+        let slots_array = entry
+            .get("slots")
+            .ok_or_else(|| format!("{context}.slots is missing"))?
+            .as_array()
+            .ok_or_else(|| format!("{context}.slots must be an array"))?;
+        if slots_array.is_empty() {
+            return Err(format!("{context}.slots is empty"));
+        }
+        let mut slot_ids = BTreeSet::new();
+        for (slot_position, value) in slots_array.iter().enumerate() {
+            let slot = value.as_u64().ok_or_else(|| {
+                format!("{context}.slots[{slot_position}] must be a nonnegative integer")
+            })?;
+            if !slot_ids.insert(slot) {
+                return Err(format!("{context}.slots duplicates slot {slot}"));
+            }
+            if !slots.contains_key(&slot) {
+                return Err(format!(
+                    "{context}.slots references slot {slot} missing from report.materials.slots"
+                ));
+            }
+        }
+        let groups_array = entry
+            .get("groups")
+            .ok_or_else(|| format!("{context}.groups is missing"))?
+            .as_array()
+            .ok_or_else(|| format!("{context}.groups must be an array"))?;
+        if groups_array.len() != slot_ids.len() {
+            return Err(format!(
+                "{context} lists {} groups for {} slots",
+                groups_array.len(),
+                slot_ids.len()
+            ));
+        }
+        for (group_position, value) in groups_array.iter().enumerate() {
+            let raw_group = value.as_u64().ok_or_else(|| {
+                format!("{context}.groups[{group_position}] must be a nonnegative integer")
+            })?;
+            let group_index = usize::try_from(raw_group).map_err(|_| {
+                format!("{context}.groups[{group_position}] is too large: {raw_group}")
+            })?;
+            if group_index >= group_count {
+                return Err(format!(
+                    "{context}.groups[{group_position}] references group {group_index}, but coverage has {group_count} groups"
+                ));
+            }
+            if group_islands.insert(group_index, index).is_some() {
+                return Err(format!(
+                    "{context}.groups[{group_position}] reuses coverage group {group_index}"
+                ));
+            }
+        }
+        island_slots.insert(index, slot_ids);
+    }
+    if group_islands.len() != group_count {
+        return Err(format!(
+            "coverage.islands[].groups covers {} of {group_count} coverage groups",
+            group_islands.len()
+        ));
+    }
+    Ok(CoverageLayout {
+        group_islands,
+        island_slots,
+    })
 }
 
 fn parse_slots(materials: &Map<String, Value>) -> Result<BTreeMap<u64, SlotSpec>, String> {
@@ -700,7 +878,51 @@ fn validate_nearest_repeat(value: &Value, context: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_png(path: &Path, label: &str) -> Result<(ColorType, u32, u32, DynamicImage), String> {
+fn parse_png_ihdr(bytes: &[u8], label: &str, path: &Path) -> Result<PngHeader, String> {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || &bytes[..8] != SIGNATURE {
+        return Err(format!(
+            "{label}: PNG {} is missing a complete PNG signature and IHDR",
+            path.display()
+        ));
+    }
+    let length = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if length != 13 || &bytes[12..16] != b"IHDR" {
+        return Err(format!(
+            "{label}: PNG {} does not begin with a 13-byte IHDR chunk",
+            path.display()
+        ));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "{label}: PNG {} has zero dimensions",
+            path.display()
+        ));
+    }
+    Ok(PngHeader {
+        width,
+        height,
+        bit_depth,
+        color_type,
+    })
+}
+
+fn png_color_type_name(color_type: u8) -> &'static str {
+    match color_type {
+        0 => "grayscale",
+        2 => "RGB",
+        3 => "palette",
+        4 => "grayscale+alpha",
+        6 => "RGBA",
+        _ => "unknown",
+    }
+}
+
+fn read_png(path: &Path, label: &str) -> Result<(PngHeader, DynamicImage), String> {
     let bytes = fs::read(path)
         .map_err(|error| format!("{label}: cannot read {}: {error}", path.display()))?;
     let format = image::guess_format(&bytes).map_err(|error| {
@@ -715,19 +937,23 @@ fn read_png(path: &Path, label: &str) -> Result<(ColorType, u32, u32, DynamicIma
             path.display()
         ));
     }
+    let header = parse_png_ihdr(&bytes, label, path)?;
     let decoder = PngDecoder::new(Cursor::new(&bytes))
         .map_err(|error| format!("{label}: cannot decode PNG {}: {error}", path.display()))?;
-    let color_type = decoder.color_type();
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 {
+    let (decoder_width, decoder_height) = decoder.dimensions();
+    if decoder_width != header.width || decoder_height != header.height {
         return Err(format!(
-            "{label}: PNG {} has zero dimensions",
-            path.display()
+            "{label}: PNG {} IHDR {}x{} disagrees with decoded dimensions {}x{}",
+            path.display(),
+            header.width,
+            header.height,
+            decoder_width,
+            decoder_height
         ));
     }
     let image = DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("{label}: cannot decode PNG {}: {error}", path.display()))?;
-    Ok((color_type, width, height, image))
+    Ok((header, image))
 }
 
 fn object_field<'a>(
