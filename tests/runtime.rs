@@ -826,6 +826,47 @@ fn assert_lit_png_contrast(path: &Path) {
 }
 
 #[test]
+fn export_isolates_unit_conversion_and_preserves_the_last_good_asset() {
+    let temp = TempDir::new("export");
+    let home = temp.path();
+    let _cleanup = Cleanup::new(home, &["live"]);
+    let run = |args: &[&str]| real_session(home, "live", args);
+    run(&["session", "reset"]);
+    let script = |code| {
+        ok(real_session_run(
+            home,
+            "live",
+            &["script", "-"],
+            Some(code),
+            &[],
+        ))
+    };
+    script(
+        r#"C.scene.unit_settings.system="METRIC"; C.scene.unit_settings.scale_length=0.01;
+        bpy.ops.mesh.primitive_cube_add({size:20}); C.active_object.delta_scale=[2,1,1];
+        C.active_object["bk_id"]="seat"; C.active_object["private_note"]="internal-only"; return true;"#,
+    );
+    let before = run(&["inspect"]);
+    let path = home.join("chair seat.glb");
+    let args = ["export", path.to_str().unwrap()];
+    let exported = run(&args);
+    assert_eq!(exported["data"]["parts"][0]["id"], "seat");
+    assert_eq!(before, run(&["inspect"]));
+    assert_eq!(
+        script(r#"return [D.filepath,D.objects.get("Cube")["private_note"]];"#)["data"]["result"],
+        serde_json::json!(["", "internal-only"])
+    );
+    let asset = fs::read(&path).unwrap();
+    assert!(asset.starts_with(b"glTF"));
+    assert!(!String::from_utf8_lossy(&asset).contains("internal-only"));
+    script(
+        r#"C.scene.collection.objects.link(D.objects.new("Bad",D.curves.new("Bad","CURVE"))); return true;"#,
+    );
+    assert_ne!(real_session_run(home, "live", &args, None, &[]).code, 0);
+    assert_eq!(fs::read(path).unwrap(), asset);
+}
+
+#[test]
 fn release_gate_real_cpu_workflow_reconnect_snapshots_render_and_symlink_save() {
     let temp = TempDir::new("real-flow");
     let home = temp.path().join("home");

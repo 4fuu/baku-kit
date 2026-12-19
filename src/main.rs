@@ -2,6 +2,7 @@
 
 pub mod images;
 mod runtime;
+mod scene;
 
 use clap::{error::ErrorKind, ArgAction, Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -53,6 +54,8 @@ enum Command {
     Doctor,
     /// Report part IDs, evaluated geometry, bounds and dimensions in meters
     Inspect,
+    /// Export static meshes and their hierarchy in meters using a disposable session
+    Export { path: std::path::PathBuf },
     /// List, switch, open, save, reset, close and inspect named sessions
     Session {
         #[command(subcommand)]
@@ -190,6 +193,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Doctor => "doctor",
         Command::Inspect => "inspect",
+        Command::Export { .. } => "export",
         Command::Session { action } => match action {
             SessionAction::List => "session.list",
             SessionAction::Use { .. } => "session.use",
@@ -452,6 +456,7 @@ fn dispatch(config: &Config, command: Command) -> CommandResult {
     match command {
         Command::Doctor => commands::doctor(config),
         Command::Inspect => commands::inspect(config),
+        Command::Export { path } => scene::export(config, &path),
         Command::Session { action } => match action {
             SessionAction::List => commands::session_list(config),
             SessionAction::Use { name } => commands::session_use(config, name),
