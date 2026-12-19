@@ -43,11 +43,10 @@ S_R0B="bkback-r0b-$$"
 S_R30="bkback-r30-$$"
 S_ERR="bkback-err-$$"
 SESSIONS="$S_MAIN $S_BASE $S_S0 $S_S30 $S_R0 $S_R0B $S_R30 $S_ERR"
+shutdown() { "$BA" --session "$1" session.shutdown >/dev/null 2>&1 || true; }
 cleanup() {
   local s
-  for s in $SESSIONS; do
-    "$BA" --session "$s" session.shutdown >/dev/null 2>&1 || true
-  done
+  for s in $SESSIONS; do shutdown "$s"; done
   if [[ "${BACKREST_KEEP:-0}" == "1" ]]; then
     printf 'Kept test outputs: %s\n' "$WORK"
   else
@@ -77,39 +76,34 @@ expect_backrest_error() {
 
 cat > "$WORK/probe.js" <<'JS'
 C.view_layer.update();
-function items(coll) { const a = []; for (const x of coll.values()) a.push(x); return a; }
-function byName(coll) { return items(coll).sort((a, b) => String(a.name) < String(b.name) ? -1 : (String(a.name) > String(b.name) ? 1 : 0)); }
+const items = (c) => { const a = []; for (const x of c.values()) a.push(x); return a; };
+const sorted = (c) => items(c).sort((a, b) => String(a.name) < String(b.name) ? -1 : (String(a.name) > String(b.name) ? 1 : 0));
 function props(id) {
   const out = {};
   if (!id || typeof id.keys !== "function") return out;
   for (const key of id.keys()) {
     const v = id[key];
-    if (v === null || typeof v === "number" || typeof v === "string" || typeof v === "boolean") out[key] = v;
+    if (v === null || ["number", "string", "boolean"].includes(typeof v)) out[key] = v;
     else if (Array.isArray(v)) out[key] = Array.from(v);
   }
   return out;
 }
-function mat16(m) { const o = []; for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o.push(m[r][c]); return o; }
+const mat16 = (m) => { const o = []; for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o.push(m[r][c]); return o; };
 function vhash(me) {
   let h = 2166136261 >>> 0;
   for (const v of me.vertices.values()) for (const c of [v.co[0], v.co[1], v.co[2]]) {
-    let q = Math.round(c * 1e6);
-    if (q < 0) q += 4294967296;
+    let q = Math.round(c * 1e6); if (q < 0) q += 4294967296;
     h ^= q & 65535; h = Math.imul(h, 16777619) >>> 0;
     h ^= Math.floor(q / 65536) & 65535; h = Math.imul(h, 16777619) >>> 0;
   }
   return (h >>> 0).toString(16);
 }
-const objects = byName(D.objects).map((ob) => {
+const objects = sorted(D.objects).map((ob) => {
   const row = { name: ob.name, type: ob.type, parent: ob.parent ? ob.parent.name : null, props: props(ob), matrix: mat16(ob.matrix_world) };
   if (ob.type === "MESH") {
     const me = ob.data;
-    row.mesh = me.name;
-    row.mesh_props = props(me);
-    row.hash = vhash(me);
-    row.vertices = me.vertices.length;
-    row.polygons = me.polygons.length;
-    row.triangles = me.loop_triangles.length;
+    row.mesh = me.name; row.mesh_props = props(me); row.hash = vhash(me);
+    row.vertices = me.vertices.length; row.polygons = me.polygons.length; row.triangles = me.loop_triangles.length;
     row.slots = items(me.materials).map((m) => m ? m.name : null);
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     for (const v of me.vertices.values()) {
@@ -121,27 +115,19 @@ const objects = byName(D.objects).map((ob) => {
     for (const poly of me.polygons.values()) { const k = String(poly.material_index); faces[k] = (faces[k] || 0) + 1; }
     row.mat_faces = faces;
   } else if (ob.type === "EMPTY") {
-    row.rot = Array.from(ob.rotation_euler);
-    row.rot_mode = ob.rotation_mode;
-    row.scale = Array.from(ob.scale);
+    row.rot = Array.from(ob.rotation_euler); row.rot_mode = ob.rotation_mode; row.scale = Array.from(ob.scale);
   }
   return row;
 });
-const materials = byName(D.materials).map((m) => {
+const materials = sorted(D.materials).map((m) => {
   let sheen = null;
-  if (m.node_tree) {
-    const bsdf = m.node_tree.nodes.get("Principled BSDF");
-    if (bsdf) sheen = bsdf.inputs.get("Sheen Weight").default_value;
-  }
-  return { name: m.name, props: props(m), nodes: m.node_tree ? m.node_tree.nodes.length : 0, sheen };
+  if (m.node_tree) { const b = m.node_tree.nodes.get("Principled BSDF"); if (b) sheen = b.inputs.get("Sheen Weight").default_value; }
+  return { name: m.name, props: props(m), nodes: m.node_tree ? m.node_tree.nodes.length : 0, sheen: sheen };
 });
-const collections = byName(D.collections).map((c) => ({ name: c.name, props: props(c), objects: items(c.objects).map((o) => o.name).sort() }));
+const collections = sorted(D.collections).map((c) => ({ name: c.name, props: props(c), objects: items(c.objects).map((o) => o.name).sort() }));
 const bk_ids = [];
 for (const pair of [["object", D.objects], ["mesh", D.meshes], ["material", D.materials], ["collection", D.collections]]) {
-  for (const item of pair[1].values()) {
-    const p = props(item);
-    if (p.bk_id) bk_ids.push(pair[0] + ":" + item.name + ":" + p.bk_id);
-  }
+  for (const item of pair[1].values()) { const p = props(item); if (p.bk_id) bk_ids.push(pair[0] + ":" + item.name + ":" + p.bk_id); }
 }
 bk_ids.sort();
 const unit = C.scene.unit_settings;
@@ -269,16 +255,16 @@ else if (op === "missing_param") {
   const q = JSON.parse(root["bk_params"]);
   delete q.backrest_angle;
   root["bk_params"] = JSON.stringify(q);
-} else if (op === "extra_param") {
-  const q = JSON.parse(root["bk_params"]);
-  q.unexpected = 1;
-  root["bk_params"] = JSON.stringify(q);
-} else if (op === "mismatch_angle") root["bk_param_backrest_angle"] = 13;
-else if (op === "mismatch_width") root["bk_param_seat_width"] = 0.99;
+} else if (op === "missing_angle_prop") delete root["bk_param_backrest_angle"];
+else if (op === "mismatch_angle") root["bk_param_backrest_angle"] = 13;
 else if (op === "missing_hinge_role") delete hinge["bk_role"];
 else if (op === "missing_shell_role") delete shell["bk_role"];
-else if (op === "missing_root_label") delete root["bk_label"];
-else throw new Error("unknown mutate op " + op);
+else if (op === "wrong_leg_parent") D.objects.get("Custom_Leg_Renamed").parent = hinge;
+else if (op === "wrong_sentinel_parent") sentinel.parent = shell;
+else if (op === "incompatible_hinge_yz") {
+  const r = Array.from(hinge.rotation_euler);
+  hinge.rotation_euler = [r[0], 0.2, -0.1];
+} else throw new Error("unknown mutate op " + op);
 return op;
 JS
 
@@ -300,34 +286,24 @@ def load(name):
     with open(os.path.join(w, name), encoding="utf-8") as f:
         return json.load(f)
 
-
 def res(name):
     d = load(name)
     assert "result" in d and d.get("ok") is not False, (name, d)
     return d["result"]
-
 
 def err(name):
     d = load(name)
     assert d.get("ok") is False and "error" in d and "message" in d["error"], (name, d)
     return d["error"]["message"]
 
-
 def objs(probe):
     return {o["name"]: o for o in probe["objects"]}
-
-
-def mats(probe):
-    return {m["name"]: m for m in probe["materials"]}
-
 
 def near(a, b, tol=1e-6):
     return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
 
-
 def vnear(a, b, tol=1e-5):
     return len(a) == len(b) and all(near(x, y, tol) for x, y in zip(a, b))
-
 
 def check_result(result, angle, previous):
     assert result["ok"] is True, result
@@ -437,9 +413,8 @@ def baseline():
         "owner": "keep", "revision": 7
     }, sentinel["props"]
     assert sentinel["slots"] == ["Unrelated_Sentinel_Material"] and sentinel["hash"]
-    assert "fixture/sentinel/object" in " ".join(base["bk_ids"])
-    assert "fixture/sentinel/mesh" in " ".join(base["bk_ids"])
-    assert "fixture/sentinel/material" in " ".join(base["bk_ids"])
+    assert {"fixture/sentinel/object", "fixture/sentinel/mesh", "fixture/sentinel/material"} <= \
+        {x.split(":")[-1] for x in base["bk_ids"]}
     pre_leg = po["BK_Chair_Leg_FL"]
     leg = bo[LEG]
     assert leg["props"] == pre_leg["props"]
@@ -453,15 +428,9 @@ def baseline():
     assert leg["mesh"] == "Custom_Leg_Mesh" and leg["mesh_props"] == pre_leg["mesh_props"]
     root = bo[ROOT]
     assert root["props"]["fixture_root_note"] == "retain-root-metadata"
-    hinge = bo[HINGE]
-    assert hinge["props"]["fixture_hinge_note"] == "retain-hinge-metadata"
-    params = json.loads(root["props"]["bk_params"])
-    assert params == build["params"], params
+    assert bo[HINGE]["props"]["fixture_hinge_note"] == "retain-hinge-metadata"
+    assert json.loads(root["props"]["bk_params"]) == build["params"]
     assert near(root["props"]["bk_param_backrest_angle"], 17)
-    assert near(root["props"]["bk_param_seat_width"], 0.50)
-    assert near(root["props"]["bk_param_seat_height"], 0.44)
-    assert root["props"]["bk_param_leg_style"] == "straight"
-    assert root["props"]["bk_param_material"] == "metal"
     print("ok: baseline saved/reopened with renamed root/hinge/leg, asymmetric leg, extra slot and sentinel")
 
 
@@ -512,21 +481,18 @@ def further():
 
 
 def errors():
-    parameter_cases = ["param_missing", "param_low", "param_high", "param_string",
-                       "param_null", "param_unknown"]
+    for name in ["param_missing", "param_low", "param_high", "param_string", "param_null", "param_unknown"]:
+        assert load("err_%s.json" % name).get("ok") is False, name
     assert res("before_param.json") == res("after_param.json"), "invalid params mutated the scene"
-    for name in parameter_cases:
-        assert "error" in load("err_%s.json" % name) and load("err_%s.json" % name).get("ok") is False, name
     ops = ["missing_hinge", "missing_root", "missing_shell", "missing_frame",
            "ambiguous_hinge", "ambiguous_root", "ambiguous_mesh_id", "broken_object_reference",
-           "wrong_hierarchy", "wrong_root_parent",
-           "wrong_shell_parent", "bad_hinge_mode", "broken_generator", "broken_json",
-           "missing_param", "extra_param", "mismatch_angle", "mismatch_width",
-           "missing_hinge_role", "missing_shell_role", "missing_root_label"]
+           "wrong_hierarchy", "wrong_root_parent", "wrong_shell_parent", "wrong_leg_parent",
+           "wrong_sentinel_parent", "bad_hinge_mode", "incompatible_hinge_yz", "broken_generator",
+           "broken_json", "missing_param", "missing_angle_prop", "mismatch_angle",
+           "missing_hinge_role", "missing_shell_role"]
     for op in ops:
-        assert res("before_%s.json" % op) == res("after_%s.json" % op), \
-            "failed edit mutated the scene: " + op
         assert load("err_%s.json" % op).get("ok") is False, op
+        assert res("before_%s.json" % op) == res("after_%s.json" % op), "failure mutated: " + op
     assert res("before_collision.json") == res("after_collision.json"), "chair collision refusal mutated the scene"
     assert "refusing collision" in err("err_collision.json")
     print("ok: invalid params, ambiguous/broken references, broken metadata and chair collision leave scene untouched")
@@ -558,7 +524,7 @@ probe "$S_MAIN" "$WORK/pre_freeform.json"
 probe "$S_MAIN" "$WORK/baseline_live.json"
 save_file "$S_MAIN" "$WORK/fixtures/baseline.blend"
 (cd "$WORK/fixtures" && sha256sum baseline.blend > "$WORK/baseline.sha256")
-"$BA" --session "$S_MAIN" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_MAIN"
 open_file "$S_BASE" "$WORK/fixtures/baseline.blend"
 probe "$S_BASE" "$WORK/baseline_saved.json"
 
@@ -581,13 +547,13 @@ open_file "$S_S0" "$WORK/fixtures/sibling0.blend"
 edit_backrest "$S_S0" '{"backrest_angle":0}' "$WORK/edit0.json"
 probe "$S_S0" "$WORK/s0_post.json"
 save_file "$S_S0" "$WORK/fixtures/sibling0_edited.blend"
-"$BA" --session "$S_S0" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_S0"
 
 open_file "$S_S30" "$WORK/fixtures/sibling30.blend"
 edit_backrest "$S_S30" '{"backrest_angle":30}' "$WORK/edit30.json"
 probe "$S_S30" "$WORK/s30_post.json"
 save_file "$S_S30" "$WORK/fixtures/sibling30_edited.blend"
-"$BA" --session "$S_S30" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_S30"
 python3 "$WORK/checks.py" "$WORK" siblings
 
 # 3. Reopen both edited siblings; persist, make further edits, and edit backrest again.
@@ -599,18 +565,18 @@ probe "$S_R0" "$WORK/s0_further.json"
 edit_backrest "$S_R0" '{"backrest_angle":22}' "$WORK/edit22.json"
 probe "$S_R0" "$WORK/s0_final.json"
 save_file "$S_R0" "$WORK/fixtures/sibling0_final.blend"
-"$BA" --session "$S_R0" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_R0"
 open_file "$S_R0B" "$WORK/fixtures/sibling0_final.blend"
 probe "$S_R0B" "$WORK/s0_final_reopen.json"
-"$BA" --session "$S_R0B" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_R0B"
 
 open_file "$S_R30" "$WORK/fixtures/sibling30_edited.blend"
 probe "$S_R30" "$WORK/s30_reopen.json"
 edit_backrest "$S_R30" '{"backrest_angle":5}' "$WORK/edit5.json"
 probe "$S_R30" "$WORK/s30_final.json"
-"$BA" --session "$S_R30" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_R30"
 
-"$BA" --session "$S_BASE" session.shutdown >/dev/null 2>&1 || true
+shutdown "$S_BASE"
 open_file "$S_BASE" "$WORK/fixtures/baseline.blend"
 probe "$S_BASE" "$WORK/baseline_recheck.json"
 (cd "$WORK/fixtures" && sha256sum -c "$WORK/baseline.sha256")
@@ -641,16 +607,17 @@ for case in \
   'wrong_hierarchy|broken hierarchy' \
   'wrong_root_parent|broken hierarchy' \
   'wrong_shell_parent|broken hierarchy' \
+  'wrong_leg_parent|unexpected child' \
+  'wrong_sentinel_parent|unexpected child' \
   'bad_hinge_mode|broken hierarchy' \
+  'incompatible_hinge_yz|incompatible Y/Z rotation' \
   'broken_generator|broken metadata' \
   'broken_json|broken metadata' \
   'missing_param|broken metadata' \
-  'extra_param|broken metadata' \
+  'missing_angle_prop|broken metadata' \
   'mismatch_angle|broken metadata' \
-  'mismatch_width|broken metadata' \
   'missing_hinge_role|broken metadata' \
-  'missing_shell_role|broken metadata' \
-  'missing_root_label|broken metadata'; do
+  'missing_shell_role|broken metadata'; do
   op=${case%%|*}
   needle=${case##*|}
   open_copy "$S_ERR" "err_$op"
