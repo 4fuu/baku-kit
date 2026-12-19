@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b0f0e">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#ffffff">
   <meta name="description" content="Baku Kit 3D review workspace">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f47d4e'/%3E%3Cpath d='M16 5.5 26 11v10L16 26.5 6 21V11z' fill='%2317110e'/%3E%3Cpath d='M16 10 21.5 13.2v5.6L16 22 10.5 18.8v-5.6z' fill='none' stroke='%23ffd9c6' stroke-width='1.4'/%3E%3C/svg%3E">
   <title>Baku Kit Viewer</title>
@@ -15,17 +15,12 @@
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" id="brand-mark" aria-hidden="true"></span>
-        <span class="brand-copy">
-          <span class="brand-name">Baku Kit</span>
-          <span class="brand-tagline">Review workspace</span>
-        </span>
+        <span class="brand-name">Baku Kit</span>
       </div>
-      <span class="topbar-rule" aria-hidden="true"></span>
       <div class="scene-block">
         <span class="eyebrow">Scene</span>
         <h1 id="scene-name" class="scene-name">Connecting</h1>
       </div>
-      <div class="topbar-spacer"></div>
       <div class="revision-block" id="revision-block" aria-live="polite">
         <span class="revision-item">
           <span class="revision-key">HEAD</span>
@@ -77,7 +72,6 @@
             <img id="overlay-image" alt="" draggable="false" decoding="async">
           </div>
           <div class="dim-labels" id="dim-labels" aria-hidden="true"></div>
-          <div class="stage-vignette" aria-hidden="true"></div>
 
           <div class="stage-top">
             <div class="mode-switch" role="tablist" aria-label="Workspace mode">
@@ -156,7 +150,6 @@
       </section>
 
       <aside class="inspector" id="inspector" aria-label="Scene inspector">
-        <div class="sheet-handle" aria-hidden="true"><span></span></div>
         <div class="inspector-tabs" role="tablist" aria-label="Inspector sections">
           <button type="button" class="inspector-tab is-active" id="tab-parts" role="tab" aria-selected="true" aria-controls="panel-parts">
             <span class="btn-icon" data-icon="cube"></span><span>Parts</span><span class="tab-count" id="parts-tab-count">0</span>
@@ -171,7 +164,6 @@
             <div class="overview-block">
               <div class="section-heading">
                 <div>
-                  <span class="eyebrow">Model</span>
                   <h2>Scene metrics</h2>
                 </div>
                 <span class="unit-tag" title="Blender convention from glTF Y-up: X width, Y depth, Z height">meters · XYZ</span>
@@ -201,7 +193,6 @@
 
             <div class="section-heading hierarchy-heading">
               <div>
-                <span class="eyebrow">Outline</span>
                 <h2>Hierarchy</h2>
               </div>
               <button type="button" class="text-btn" id="btn-tree-collapse" title="Collapse all branches">Collapse</button>

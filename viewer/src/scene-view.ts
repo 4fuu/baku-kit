@@ -54,9 +54,9 @@ const PRESET_DIRECTIONS: Record<ViewPreset, THREE.Vector3> = {
   top: new THREE.Vector3(0, 1, 0),
 };
 const AXIS_COLORS = {
-  x: 0xff956c,
-  y: 0x72d6b0,
-  z: 0xf4ca72,
+  x: 0xcf4239,
+  y: 0x00855d,
+  z: 0x2164d9,
 } as const;
 
 function niceCeil(value: number): number {
@@ -194,7 +194,7 @@ export class SceneView {
     this.grid = this.createGrid(10);
     this.scene.add(this.grid);
 
-    this.selectionHelper = new THREE.Box3Helper(new THREE.Box3(), 0xff8a5b);
+    this.selectionHelper = new THREE.Box3Helper(new THREE.Box3(), 0x1665ed);
     const selectionMaterial = this.selectionHelper.material as THREE.LineBasicMaterial;
     selectionMaterial.depthTest = false;
     selectionMaterial.transparent = true;
@@ -237,7 +237,7 @@ export class SceneView {
 
   private createGrid(size: number): THREE.GridHelper {
     const divisions = 20;
-    const grid = new THREE.GridHelper(size, divisions, 0x4f625b, 0x30403a);
+    const grid = new THREE.GridHelper(size, divisions, 0x8794a8, 0xc3cad4);
     const materials = Array.isArray(grid.material) ? grid.material : [grid.material];
     for (const material of materials) {
       material.transparent = true;

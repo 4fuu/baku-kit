@@ -1392,7 +1392,7 @@ export class ViewerApp {
       if (part.bkId && part.bkId !== part.name) {
         const idBadge = document.createElement('span');
         idBadge.className = 'tree-bkid';
-        idBadge.textContent = part.bkId;
+        idBadge.textContent = part.bkId.split('/').pop() || part.bkId;
         idBadge.title = `bk_id: ${part.bkId}`;
         row.append(idBadge);
       }
@@ -1848,7 +1848,6 @@ export class ViewerApp {
     const percent = Math.round(clampOpacity(this.overlayOpacity) * 100);
     document.querySelectorAll<HTMLInputElement>('[data-opacity-input]').forEach((input) => {
       input.value = String(percent);
-      input.style.setProperty('--fill', `${percent}%`);
     });
     document.querySelectorAll<HTMLOutputElement>('[data-opacity-output]').forEach((output) => {
       output.textContent = `${percent}%`;
