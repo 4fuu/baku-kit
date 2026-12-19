@@ -92,17 +92,13 @@ pub struct ParameterSpec {
     pub operation: String,
 }
 
-/// Generate a standalone script from chronological history records.
+/// Generate a standalone script from chronological history records with the
+/// selected branch from `ResolvedHistory.branch`.
 ///
 /// `empty_start` must come from the history resolver's start evidence. When it
-/// is false the report can never claim complete reproduction.
-pub fn generate(records: &[RevisionRecord], empty_start: bool) -> CodegenOutcome {
-    generate_with_context(records, empty_start, None)
-}
-
-/// Like [`generate`], with the selected branch from `ResolvedHistory.branch`.
-/// The report keeps `branch` (selected branch) separate from `tip_branch` (the
-/// branch recorded on the tip revision, which can differ after switch/undo).
+/// is false the report can never claim complete reproduction. The report keeps
+/// `branch` (selected branch) separate from `tip_branch` (the branch recorded
+/// on the tip revision, which can differ after switch/undo).
 pub fn generate_with_context(
     records: &[RevisionRecord],
     empty_start: bool,
@@ -2222,7 +2218,7 @@ impl Planner {
                 blockers.into_iter().collect(),
                 parts,
             );
-            self.taint_ids(&[edit.target.clone()], revision);
+            self.taint_ids(std::slice::from_ref(&edit.target), revision);
             return;
         }
         for part_id in &reads {
@@ -2358,6 +2354,7 @@ impl Planner {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn omit_unknown(
         &mut self,
         revision: &str,

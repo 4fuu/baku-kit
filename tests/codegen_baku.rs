@@ -4,12 +4,7 @@
 //! with the real `ba` executable, and compare source vs generated scenes. When
 //! Baku 0.7.5 is not installed the tests print a skip notice and pass.
 
-#![allow(
-    dead_code,
-    clippy::cloned_ref_to_slice_refs,
-    clippy::result_large_err,
-    clippy::too_many_arguments
-)]
+#![allow(dead_code)]
 
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -51,10 +46,11 @@ mod history {
     }
 }
 
+#[allow(clippy::result_large_err)]
 #[path = "../src/codegen.rs"]
 mod codegen;
 
-use codegen::{generate, parse_overrides, write_script};
+use codegen::{generate_with_context, parse_overrides, write_script};
 use history::RevisionRecord;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -354,23 +350,27 @@ fn approx_value(a: &Value, b: &Value, tolerance: f64, path: &str) {
     }
 }
 
-fn render_fixed_preview(
-    session: &BaSession<'_>,
-    preview_script: &Path,
-    output: &Path,
-    view: &str,
+struct PreviewSettings<'a> {
+    view: &'a str,
     target: [f64; 3],
     ortho_scale: f64,
     resolution: u32,
     samples: u32,
+}
+
+fn render_fixed_preview(
+    session: &BaSession<'_>,
+    preview_script: &Path,
+    output: &Path,
+    settings: &PreviewSettings<'_>,
 ) -> Result<(), String> {
     let code =
         fs::read_to_string(preview_script).map_err(|err| format!("read preview.js: {err}"))?;
     let params = json!({
-        "view": view,
-        "target": target,
-        "ortho_scale": ortho_scale,
-        "resolution": resolution,
+        "view": settings.view,
+        "target": settings.target,
+        "ortho_scale": settings.ortho_scale,
+        "resolution": settings.resolution,
         "wireframe": false
     });
     let prepared = session.call_params("script.run", json!({"code": code, "params": params}))?;
@@ -385,7 +385,7 @@ fn render_fixed_preview(
             "preset": "scene",
             "engine": "CYCLES",
             "device": "CPU",
-            "samples": samples,
+            "samples": settings.samples,
             "attach": "none"
         }),
     )?;
@@ -511,7 +511,7 @@ fn real_baku_vase_matches_source() {
         baseline(1, "rev-000001"),
         geometry_record(2, "rev-000002", vase_params()),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete");
     assert!(outcome.report.complete);
     let script = outcome.script.expect("complete vase script");
@@ -540,11 +540,13 @@ fn real_baku_vase_matches_source() {
         &source_preview_session,
         &preview_script,
         &source_preview,
-        "isometric",
-        [0.0, 0.0, 0.135],
-        0.36,
-        192,
-        8,
+        &PreviewSettings {
+            view: "isometric",
+            target: [0.0, 0.0, 0.135],
+            ortho_scale: 0.36,
+            resolution: 192,
+            samples: 8,
+        },
     )
     .unwrap_or_else(|err| panic!("source vase preview: {err}"));
     let generated_preview_session = BaSession::new(&ba, &runtime, "gen-vase-preview");
@@ -553,11 +555,13 @@ fn real_baku_vase_matches_source() {
         &generated_preview_session,
         &preview_script,
         &generated_preview,
-        "isometric",
-        [0.0, 0.0, 0.135],
-        0.36,
-        192,
-        8,
+        &PreviewSettings {
+            view: "isometric",
+            target: [0.0, 0.0, 0.135],
+            ortho_scale: 0.36,
+            resolution: 192,
+            samples: 8,
+        },
     )
     .unwrap_or_else(|err| panic!("generated vase preview: {err}"));
     compare_pngs(
@@ -569,7 +573,7 @@ fn real_baku_vase_matches_source() {
     let source_after = source.inspect();
     approx_value(&source_inspect, &source_after, 0.0, "source");
 
-    let old_outcome = generate(&records, false);
+    let old_outcome = generate_with_context(&records, false, None);
     assert_eq!(old_outcome.report.status, "partial");
     assert!(!old_outcome.report.complete);
     assert_eq!(old_outcome.report.omitted[0].reason_code, "unproven_start");
@@ -644,7 +648,7 @@ fn real_baku_mixed_chair_backrest_edit_geometry_label_matches_source_and_overrid
         geometry_record(6, "rev-000006", vase_params()),
         record(7, "rev-000007", "main", label_operation(label.clone())),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     assert!(outcome.report.complete);
     assert_eq!(outcome.report.emitted.len(), 6);
@@ -738,7 +742,7 @@ fn real_baku_enclosure_matches_source_and_preflight_rejects_collision_without_wr
             params.clone(),
         ));
     }
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     assert!(outcome.report.complete);
     assert_eq!(outcome.report.emitted.len(), 4);
@@ -777,11 +781,13 @@ fn real_baku_enclosure_matches_source_and_preflight_rejects_collision_without_wr
         &source_preview_session,
         &preview_script,
         &source_preview,
-        "isometric",
-        [0.0, 0.0, 0.15],
-        0.75,
-        192,
-        8,
+        &PreviewSettings {
+            view: "isometric",
+            target: [0.0, 0.0, 0.15],
+            ortho_scale: 0.75,
+            resolution: 192,
+            samples: 8,
+        },
     )
     .unwrap_or_else(|err| panic!("source enclosure preview: {err}"));
     let generated_preview_session = BaSession::new(&ba, &runtime, "gen-enclosure-preview");
@@ -790,11 +796,13 @@ fn real_baku_enclosure_matches_source_and_preflight_rejects_collision_without_wr
         &generated_preview_session,
         &preview_script,
         &generated_preview,
-        "isometric",
-        [0.0, 0.0, 0.15],
-        0.75,
-        192,
-        8,
+        &PreviewSettings {
+            view: "isometric",
+            target: [0.0, 0.0, 0.15],
+            ortho_scale: 0.75,
+            resolution: 192,
+            samples: 8,
+        },
     )
     .unwrap_or_else(|err| panic!("generated enclosure preview: {err}"));
     compare_pngs(
@@ -870,7 +878,7 @@ fn real_baku_all_six_geometry_operations_match_source() {
             params.clone(),
         ));
     }
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     let script = outcome.script.expect("six-op script");
     let path = write_generated(temp.path(), "six.js", &script);
@@ -908,7 +916,7 @@ fn real_baku_post_write_edit_failure_rolls_back_generated_batch() {
             })),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     let script = outcome.script.expect("script");
     assert!(
@@ -973,7 +981,7 @@ fn real_baku_hand_edited_function_survives_two_sizes_and_leaves_source_unchanged
         baseline(1, "rev-000001"),
         geometry_record(2, "rev-000002", vase_params()),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     let script = outcome.script.expect("vase script");
     let edited = script
         .replacen(
@@ -1174,7 +1182,7 @@ fn real_baku_mixed_unsupported_history_emits_partial_script_without_invented_ste
             edit_operation(json!({"action":"transform","target":knob_id,"translate":[0,0,0.02]})),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     assert_eq!(outcome.report.emitted.len(), 4);
@@ -1276,7 +1284,7 @@ fn real_baku_boolean_before_moving_operand_matches_source() {
         record(4, "rev-000004", "main", edit_operation(boolean)),
         record(5, "rev-000005", "main", edit_operation(move_cutter)),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     let script = outcome.script.expect("boolean script");
     assert_eq!(
@@ -1316,7 +1324,7 @@ fn real_baku_preflight_rejects_invalid_overrides_without_writes() {
             params.clone(),
         ));
     }
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     let path = write_generated(
         temp.path(),
         "enclosure-preflight.js",

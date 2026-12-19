@@ -6,7 +6,7 @@ use crate::runtime::{
     acquire_writer_lock,
     adapter::BaAdapter,
     commands::{inspect_scene, script_result, sync_mutation, sync_read, with_session},
-    io_error, parse_json_object,
+    io_error, is_internal_state_path, parse_json_object,
     protocol::{commit_state, BkError, CommandResult, EXIT_NOT_FOUND, EXIT_UNCERTAIN},
     resolve_existing_path, resolve_output_path, Config, WriterLock,
 };
@@ -832,6 +832,85 @@ fn parts_params(op: &str, part: &str, options: Option<&str>) -> Result<Value, Bk
     Ok(params)
 }
 
+fn validate_codegen_output(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Refusing to write codegen output through symlink {}", path.display()),
+            )
+            .fix_hint(
+                "Choose a non-symlink .js output path; source files and imported assets are never overwritten.",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "Could not inspect codegen output {}: {error}",
+                path.display()
+            )))
+        }
+    }
+    let resolved = resolve_output_path(config, path)?;
+    match fs::symlink_metadata(&resolved) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Codegen output must be a regular file: {}", path.display()),
+            )
+            .fix_hint("Choose a new or existing .js script output path."));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "Could not inspect codegen output {}: {error}",
+                path.display()
+            )))
+        }
+    }
+    if resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("js"))
+    {
+        return Err(BkError::usage(
+            "INVALID_PATH",
+            format!("Codegen output must be a .js script file: {}", path.display()),
+        )
+        .fix_hint(
+            "Choose a .js output path; source .blend files, imported assets and internal state are never overwritten.",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn validate_run_script(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+    let script_path = resolve_existing_path(path)?;
+    if !script_path.is_file() {
+        return Err(BkError::new(
+            "NOT_FOUND",
+            format!("Script file not found: {}", path.display()),
+            EXIT_NOT_FOUND,
+        )
+        .fix_hint("Check the script path and retry."));
+    }
+    if is_internal_state_path(config, &script_path)? {
+        return Err(BkError::usage(
+            "RESERVED_PATH",
+            format!(
+                "Refusing to run a script from Baku Kit internal state: {}",
+                script_path.display()
+            ),
+        )
+        .fix_hint(
+            "Copy the Psychoscript outside $BK_HOME/scenes, $BK_HOME/runtime, $BK_HOME/locks and $BK_HOME/session before running it.",
+        ));
+    }
+    Ok(script_path)
+}
+
 struct Scene<'a> {
     config: &'a Config,
     adapter: &'a BaAdapter,
@@ -1293,7 +1372,7 @@ impl Scene<'_> {
                 resolved.empty_start,
                 resolved.branch.as_deref(),
             );
-            let out_path = resolve_output_path(self.config, out)?;
+            let out_path = validate_codegen_output(self.config, out)?;
             let written = outcome.script.is_some();
             if let Some(script) = outcome.script.as_deref() {
                 crate::codegen::write_script(&out_path, script, *force)?;
@@ -1590,15 +1669,7 @@ impl Scene<'_> {
                 self.edit(&baseline(&head)?, kind, glb, params)
             }
             Model::Run { path, set } => {
-                let script_path = resolve_existing_path(&path)?;
-                if !script_path.is_file() {
-                    return Err(BkError::new(
-                        "NOT_FOUND",
-                        format!("Script file not found: {}", path.display()),
-                        EXIT_NOT_FOUND,
-                    )
-                    .fix_hint("Check the script path and retry."));
-                }
+                let script_path = validate_run_script(self.config, &path)?;
                 let overrides = crate::codegen::parse_overrides(&set)?;
                 self.run_script(&baseline(&head)?, &script_path, Value::Object(overrides))
             }

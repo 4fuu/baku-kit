@@ -3681,6 +3681,134 @@ esac
     assert_eq!(selected["data"]["report"]["branch"], "empty-alt");
     assert_eq!(selected["data"]["report"]["tip_branch"], "empty-alt");
     assert!(revision_out.is_file());
+
+    let source_blend = temp.path().join("source.blend");
+    fs::write(&source_blend, b"BLENDER-source-scene").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            source_blend.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_blend).unwrap(), b"BLENDER-source-scene");
+
+    let source_import = temp.path().join("imported.glb");
+    fs::write(&source_import, b"glTF-imported-source").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            source_import.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_import).unwrap(), b"glTF-imported-source");
+
+    let source_script = temp.path().join("source-script.js");
+    fs::write(&source_script, b"// source script\n").unwrap();
+    let linked_output = temp.path().join("linked-output.js");
+    std::os::unix::fs::symlink(&source_script, &linked_output).unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            linked_output.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_script).unwrap(), b"// source script\n");
+    assert!(fs::symlink_metadata(&linked_output)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let internal_paths = [
+        (
+            "scene blend",
+            home.join("scenes/cg/blends/rev-000001.blend"),
+        ),
+        ("head", home.join("scenes/cg/head.json")),
+        ("runtime", home.join("runtime/evil.js")),
+        ("locks", home.join("locks/evil.js")),
+        ("session", home.join("session")),
+    ];
+    for (label, path) in &internal_paths {
+        let before = fs::read(path).ok();
+        fake_err(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "cg",
+                "codegen",
+                "feature",
+                "--out",
+                path.to_str().unwrap(),
+                "--force",
+            ],
+            None,
+            &fake,
+            &envs,
+            2,
+            "RESERVED_PATH",
+        );
+        assert_eq!(fs::read(path).ok(), before, "{label}");
+    }
+
+    let escape_dir = temp.path().join("escape");
+    std::os::unix::fs::symlink(home.join("scenes/cg"), &escape_dir).unwrap();
+    let escaped_output = escape_dir.join("escaped.js");
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            escaped_output.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    assert!(!home.join("scenes/cg/escaped.js").exists());
 }
 
 #[cfg(unix)]
@@ -3741,6 +3869,7 @@ esac
     let script_dir = temp.path().join("scripts");
     fs::create_dir_all(&script_dir).unwrap();
     let script = write_file(&script_dir, "demo.js", "return params;\n");
+    let script_bytes = fs::read(&script).unwrap();
     let canonical_script = fs::canonicalize(&script).unwrap();
     let canonical_root = canonical_script.parent().unwrap().to_path_buf();
     let envs = [
@@ -3795,6 +3924,53 @@ esac
             .unwrap_or(0),
         0
     );
+
+    let internal_dir = home.join("runtime");
+    fs::create_dir_all(&internal_dir).unwrap();
+    let internal_script = internal_dir.join("internal.js");
+    fs::write(&internal_script, "return 1;\n").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "run",
+            internal_script.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    let linked_script = temp.path().join("linked-internal.js");
+    std::os::unix::fs::symlink(&internal_script, &linked_script).unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "run",
+            linked_script.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    assert_eq!(fs::read_to_string(&internal_script).unwrap(), "return 1;\n");
+    let history_after_internal = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history_after_internal, history_before);
+    assert!(!log.exists());
 
     let failed = fake_err(
         &home,
@@ -4024,6 +4200,7 @@ esac
             .count(),
         0
     );
+    assert_eq!(fs::read(&script).unwrap(), script_bytes);
 }
 
 #[test]
@@ -4081,6 +4258,7 @@ fn real_codegen_and_run_round_trip() {
         "geometry"
     );
     assert!(generated_path.is_file());
+    let generated_bytes = fs::read(&generated_path).unwrap();
     let source_history_after = real_session(&home, "cg-source", &["history"]);
     assert_eq!(source_history_after, source_history_before);
     real_session_err(
@@ -4183,6 +4361,7 @@ fn real_codegen_and_run_round_trip() {
         "unsupported_kind"
     );
     assert!(!after_run_out.exists());
+    assert_eq!(fs::read(&generated_path).unwrap(), generated_bytes);
 }
 
 #[test]

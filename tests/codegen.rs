@@ -1,12 +1,7 @@
 //! Dedicated codegen tests. Real Baku 0.7.5 execution tests live in codegen_baku.rs
 //! behind the same codegen module so this file stays fast and deterministic.
 
-#![allow(
-    dead_code,
-    clippy::cloned_ref_to_slice_refs,
-    clippy::result_large_err,
-    clippy::too_many_arguments
-)]
+#![allow(dead_code)]
 
 use serde_json::{json, Value};
 use std::fs;
@@ -46,10 +41,11 @@ mod history {
     }
 }
 
+#[allow(clippy::result_large_err)]
 #[path = "../src/codegen.rs"]
 mod codegen;
 
-use codegen::{generate, generate_with_context, parse_overrides, write_script};
+use codegen::{generate_with_context, parse_overrides, write_script};
 use history::RevisionRecord;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -215,7 +211,7 @@ fn smoke_vase_generates_complete_script() {
         baseline(1, "rev-000001"),
         record(2, "rev-000002", "main", vase_operation()),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete");
     assert!(outcome.report.complete);
     assert!(outcome.report.omitted.is_empty());
@@ -300,7 +296,7 @@ fn mixed_history_groups_parts_keeps_order_and_embeds_each_implementation_once() 
             label_operation(json!({"BK_Geometry_vase": "Vessel", cushion: "Cushion"})),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     assert!(outcome.report.complete);
     assert!(outcome.report.omitted.is_empty());
@@ -434,7 +430,7 @@ fn boolean_then_move_operand_preserves_chronological_call_order() {
             })),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     let emitted = &outcome.report.emitted;
     assert_eq!(emitted[2].kind, "edit");
@@ -524,7 +520,7 @@ fn unknown_edit_or_sync_blocks_dependents_but_allows_independent_new_parts() {
             ),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     let emitted_functions: Vec<&str> = outcome
@@ -625,7 +621,7 @@ fn closed_boundary_import_only_emits_no_script_and_dependent_edits_are_omitted()
         baseline(1, "rev-000001"),
         record(2, "rev-000002", "main", import_operation("model.glb")),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert!(outcome.script.is_none());
     assert_eq!(outcome.report.status, "nothing");
     assert!(!outcome.report.complete);
@@ -646,7 +642,7 @@ fn closed_boundary_import_only_emits_no_script_and_dependent_edits_are_omitted()
             ),
         ),
     ];
-    let outcome = generate(&mixed, true);
+    let outcome = generate_with_context(&mixed, true, None);
     assert!(outcome.script.is_none());
     assert_eq!(outcome.report.status, "nothing");
     let edit = outcome
@@ -672,7 +668,7 @@ fn closed_boundary_import_only_emits_no_script_and_dependent_edits_are_omitted()
             ),
         ),
     ];
-    let outcome = generate(&independent, true);
+    let outcome = generate_with_context(&independent, true, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     assert_eq!(outcome.report.emitted.len(), 2);
@@ -684,7 +680,7 @@ fn closed_boundary_import_only_emits_no_script_and_dependent_edits_are_omitted()
 #[test]
 fn empty_baseline_and_old_records_never_claim_complete() {
     let empty_records: Vec<RevisionRecord> = vec![];
-    let outcome = generate(&empty_records, true);
+    let outcome = generate_with_context(&empty_records, true, None);
     assert!(outcome.script.is_none());
     assert_eq!(outcome.report.status, "nothing");
     assert!(!outcome.report.complete);
@@ -692,7 +688,7 @@ fn empty_baseline_and_old_records_never_claim_complete() {
     assert!(outcome.report.omitted.is_empty());
 
     let only_baseline = vec![baseline(1, "rev-000001")];
-    let outcome = generate(&only_baseline, true);
+    let outcome = generate_with_context(&only_baseline, true, None);
     assert!(outcome.script.is_none());
     assert_eq!(outcome.report.status, "nothing");
     assert!(!outcome.report.complete);
@@ -704,7 +700,7 @@ fn empty_baseline_and_old_records_never_claim_complete() {
         baseline(1, "rev-000001"),
         record(2, "rev-000002", "main", vase_operation()),
     ];
-    let outcome = generate(&old, false);
+    let outcome = generate_with_context(&old, false, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     assert!(!outcome.report.start.proven_empty);
@@ -721,7 +717,7 @@ fn empty_baseline_and_old_records_never_claim_complete() {
         .any(|warning| warning.contains("not a proven empty scene")));
 
     let no_baseline = vec![record(1, "rev-000001", "main", vase_operation())];
-    let outcome = generate(&no_baseline, false);
+    let outcome = generate_with_context(&no_baseline, false, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     assert!(outcome.report.omitted.is_empty());
@@ -785,7 +781,7 @@ fn geometry_all_operations_and_name_conflicts_are_handled() {
             ),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "complete", "{:?}", outcome.report);
     assert_eq!(outcome.report.emitted.len(), 6);
     let script = outcome.script.unwrap();
@@ -851,7 +847,7 @@ fn geometry_all_operations_and_name_conflicts_are_handled() {
             ),
         ),
     ];
-    let outcome = generate(&conflict, true);
+    let outcome = generate_with_context(&conflict, true, None);
     assert_eq!(outcome.report.status, "partial");
     assert_eq!(outcome.report.emitted.len(), 1);
     assert_eq!(outcome.report.omitted.len(), 1);
@@ -905,7 +901,7 @@ fn unsupported_versions_operations_actions_and_targets_are_conservative() {
             json!({"kind":"edit","version":1,"params":{"action":"transform","target":"baku-kit/geometry/v1/object/vase","translate":[0,0,1]}}),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "partial");
     assert!(!outcome.report.complete);
     let codes: Vec<&str> = outcome
@@ -960,7 +956,7 @@ fn label_and_edit_edge_cases_are_reported() {
             label_operation(json!({"BK_Chair_Seat_Cushion":"A", cushion:"B"})),
         ),
     ];
-    let outcome = generate(&records, true);
+    let outcome = generate_with_context(&records, true, None);
     assert_eq!(outcome.report.status, "partial");
     let invalid_target = outcome
         .report
