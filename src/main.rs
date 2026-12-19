@@ -1,10 +1,13 @@
 #![allow(clippy::result_large_err)]
 
+mod compare;
 pub mod history;
 pub mod images;
+mod live;
 mod modeling;
 mod runtime;
 mod scene;
+mod viewer;
 
 use clap::{error::ErrorKind, ArgAction, Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -60,6 +63,24 @@ enum Command {
     Doctor,
     /// Report part IDs, evaluated geometry, bounds and dimensions in meters
     Inspect,
+    /// Serve a read-only 3D viewer on loopback, refreshing after published edits
+    Viewer {
+        #[arg(long, default_value_t = 7400)]
+        port: u16,
+        /// Retry publishing the current frame without starting a server or repeating an edit
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Render CPU views and a contact sheet from a copy of the live scene
+    Preview(compare::CompareArgs),
+    /// Compare with an image, repeat the saved reference, or compare two variants
+    Compare {
+        /// A reference image, or two branch, revision or snapshot names
+        #[arg(num_args = 0..=2)]
+        inputs: Vec<String>,
+        #[command(flatten)]
+        options: compare::CompareArgs,
+    },
     #[command(flatten)]
     Model(modeling::Model),
     /// Export static meshes and their hierarchy in meters using a disposable session
@@ -201,6 +222,9 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Doctor => "doctor",
         Command::Inspect => "inspect",
+        Command::Viewer { .. } => "viewer",
+        Command::Preview(_) => "preview",
+        Command::Compare { .. } => "compare",
         Command::Model(command) => command.name(),
         Command::Export { .. } => "export",
         Command::Session { action } => match action {
@@ -385,6 +409,30 @@ fn human_success(result: &CommandResult) -> String {
             }
             out
         }
+        "preview" | "compare" => {
+            let mut lines = vec![format!(
+                "{}: {}",
+                display(&data["kind"]),
+                display(&data["settings"]["views"])
+            )];
+            for key in [
+                "render",
+                "contact_sheet",
+                "side_by_side",
+                "overlay",
+                "difference",
+                "manifest",
+            ] {
+                if let Some(path) = data["paths"][key].as_str() {
+                    lines.push(format!("{key}: {path}"));
+                }
+            }
+            lines
+        }
+        "viewer" if data["url"].is_string() => vec![format!(
+            "Viewer: {} (refresh after edit)",
+            display(&data["url"])
+        )],
         _ => vec![pretty(data)],
     };
     for warning in &result.warnings {
@@ -461,7 +509,12 @@ fn emit(result: CommandResult, json_mode: bool) -> i32 {
     exit_code
 }
 
-fn dispatch(config: &Config, command: Command, expected: Option<u64>) -> CommandResult {
+fn dispatch(
+    config: &Config,
+    command: Command,
+    expected: Option<u64>,
+    json_mode: bool,
+) -> CommandResult {
     if expected.is_some() && !matches!(command, Command::Model(_)) {
         return CommandResult::failure(
             Meta::new(command_name(&command), config.session_override.clone()),
@@ -474,6 +527,9 @@ fn dispatch(config: &Config, command: Command, expected: Option<u64>) -> Command
     match command {
         Command::Doctor => commands::doctor(config),
         Command::Inspect => commands::inspect(config),
+        Command::Viewer { port, refresh } => live::run(config, port, refresh, json_mode),
+        Command::Preview(options) => scene::review(config, None, &options),
+        Command::Compare { inputs, options } => scene::review(config, Some(&inputs), &options),
         Command::Model(command) => modeling::run(config, command, expected),
         Command::Export { path } => scene::export(config, &path),
         Command::Session { action } => match action {
@@ -553,6 +609,6 @@ fn main() {
             std::process::exit(emit(result, json_mode));
         }
     };
-    let result = dispatch(&config, cli.command, cli.expect_sequence);
+    let result = dispatch(&config, cli.command, cli.expect_sequence, json_mode);
     std::process::exit(emit(result, json_mode));
 }

@@ -264,20 +264,15 @@ impl Scene<'_> {
         Ok(out)
     }
 
-    fn datablocks_changed(&self, id: &str) -> Result<bool, BkError> {
-        let info = sync_read(self.adapter, self.session, "session.info", json!({}))?;
+    fn datablocks_changed(adapter: &BaAdapter, session: &str, id: &str) -> Result<bool, BkError> {
+        let info = sync_read(adapter, session, "session.info", json!({}))?;
         if !info["snapshots"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["name"] == id))
         {
             return Ok(false);
         }
-        let diff = sync_read(
-            self.adapter,
-            self.session,
-            "snapshot.diff",
-            json!({"name":id}),
-        )?;
+        let diff = sync_read(adapter, session, "snapshot.diff", json!({"name":id}))?;
         Ok(["added", "changed", "removed"]
             .iter()
             .any(|key| diff["summary"][*key] != 0))
@@ -392,15 +387,7 @@ impl Scene<'_> {
         }
         if let Some(rev) = &head.head {
             let record = self.store.revision(rev)?;
-            if record.inspection != live || self.datablocks_changed(&record.request_id)? {
-                return Err(BkError::state(
-                    "UNTRACKED_CHANGES",
-                    "Live scene differs from its published revision",
-                )
-                .fix_hint(
-                    "Inspect the scene and run `bk sync` to preserve the changes before editing.",
-                ));
-            }
+            check_live(self.adapter, self.session, &record, &live)?;
         } else {
             head = self.capture(
                 &head,
@@ -528,6 +515,21 @@ impl Scene<'_> {
     }
 }
 
+pub(crate) fn check_live(
+    adapter: &BaAdapter,
+    session: &str,
+    record: &crate::history::RevisionRecord,
+    live: &Value,
+) -> Result<(), BkError> {
+    if record.inspection != *live
+        || Scene::datablocks_changed(adapter, session, &record.request_id)?
+    {
+        return Err(BkError::state("UNTRACKED_CHANGES", "Live scene differs from its published revision. Inspect it and run `bk sync` to preserve changes.")
+            .fix_hint("Inspect the scene and run `bk sync` to preserve the changes before editing."));
+    }
+    Ok(())
+}
+
 pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandResult {
     with_session(config, command.name(), |adapter, session, meta| {
         let scene = Scene {
@@ -537,12 +539,12 @@ pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandRes
             store: HistoryStore::open(config, session)?,
         };
         let read = matches!(command, Model::History | Model::Select { .. });
-        let result = CommandResult::success(meta, scene.apply(command, expected)?);
-        Ok(if read {
-            result
-        } else {
-            result.with_commit(commit_state("committed"))
-        })
+        let mut result = CommandResult::success(meta, scene.apply(command, expected)?);
+        if !read {
+            result.commit = commit_state("committed");
+            crate::live::refresh(config, adapter, session, &mut result);
+        }
+        Ok(result)
     })
 }
 

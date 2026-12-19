@@ -403,6 +403,7 @@ pub fn session_reset(config: &Config, mut params: Map<String, Value>) -> Command
             config.force_no_start,
         )?;
         Ok(CommandResult::success(meta, Value::Object(body_map(call)))
+            .with_warnings(crate::live::native(config, adapter, session))
             .with_commit(commit_state("committed")))
     })
 }
@@ -428,10 +429,9 @@ pub fn session_open(config: &Config, raw_path: String) -> CommandResult {
         )?;
         let mut data = body_map(call);
         data.insert("path".into(), path.display().to_string().into());
-        Ok(
-            CommandResult::success(meta, Value::Object(data))
-                .with_commit(commit_state("committed")),
-        )
+        Ok(CommandResult::success(meta, Value::Object(data))
+            .with_warnings(crate::live::native(config, adapter, session))
+            .with_commit(commit_state("committed")))
     })
 }
 
@@ -503,11 +503,16 @@ pub fn snapshot_save(config: &Config, name: Option<String>, note: Option<String>
             Value::Object(params),
             true,
         )?;
+        let indexed = crate::scene::index_snapshot(config, session, &call);
         let mut data = body_map(call);
         data.insert("kind".into(), "temporary_snapshot".into());
         data.insert("durable".into(), false.into());
         data.insert("temporary".into(), true.into());
-        Ok(CommandResult::success(meta, Value::Object(data)))
+        let mut result = CommandResult::success(meta, Value::Object(data));
+        if let Err(err) = indexed {
+            result = result.with_warnings(vec![json!({"code":"SNAPSHOT_NOT_INDEXED","message":format!("Snapshot saved but unavailable to compare: {}",err.message)})]);
+        }
+        Ok(result)
     })
 }
 
@@ -545,10 +550,9 @@ pub fn snapshot_restore(
         )?;
         let mut data = body_map(call);
         data.insert("kind".into(), "temporary_snapshot".into());
-        Ok(
-            CommandResult::success(meta, Value::Object(data))
-                .with_commit(commit_state("committed")),
-        )
+        Ok(CommandResult::success(meta, Value::Object(data))
+            .with_warnings(crate::live::native(config, adapter, session))
+            .with_commit(commit_state("committed")))
     })
 }
 
@@ -755,7 +759,7 @@ pub fn script(config: &Config, command: ScriptCmd) -> CommandResult {
             }
         };
         reject_queued(&reply, "script.run")?;
-        let mut warnings = Vec::new();
+        let mut warnings = crate::live::native(config, adapter, session);
         let mut data = body_map(reply);
         if data
             .get("result_file")
