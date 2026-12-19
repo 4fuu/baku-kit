@@ -1,6 +1,6 @@
 use crate::history::{
-    BeginRequest, CreateBranchRequest, Gap, Head, HistoryStore, PublishRequest, RestoreRequest,
-    SwitchBranchRequest,
+    BeginRequest, CreateBranchRequest, Gap, Head, HistorySource, HistoryStore, PublishRequest,
+    RestoreRequest, RevisionRecord, StartEvidence, SwitchBranchRequest,
 };
 use crate::runtime::{
     acquire_writer_lock,
@@ -68,7 +68,14 @@ pub enum Model {
     /// Set part labels by ID or object name (JSON map, @FILE or - for stdin)
     Label { labels: String },
     /// Show active history and named branches without starting a session
-    History,
+    History {
+        /// Resolve a named branch tip and its ancestry without switching workspace
+        #[arg(long, conflicts_with = "revision")]
+        branch: Option<String>,
+        /// Resolve a committed revision and its ancestry without switching workspace
+        #[arg(long, conflicts_with = "branch")]
+        revision: Option<String>,
+    },
     /// Capture unrecorded changes as a non-replayable revision
     Sync {
         /// Acknowledge an interrupted request after checking the idle session and its geometry
@@ -96,7 +103,7 @@ impl Model {
             Self::Edit { .. } => "edit",
             Self::Import { .. } => "import",
             Self::Label { .. } => "label",
-            Self::History => "history",
+            Self::History { .. } => "history",
             Self::Sync { .. } => "sync",
             Self::Branch { .. } => "branch",
             Self::Switch { .. } => "switch",
@@ -107,6 +114,41 @@ impl Model {
 
 fn status(head: &Head) -> Value {
     json!({"head":head.head,"sequence":head.sequence,"branch":head.branch,"branches":head.branches})
+}
+
+fn ancestry_entries(records: &[RevisionRecord]) -> Vec<Value> {
+    let mut ancestry = Vec::new();
+    let mut previous = std::collections::BTreeMap::new();
+    for record in records {
+        let mut current = std::collections::BTreeMap::new();
+        for part in record.inspection["parts"].as_array().into_iter().flatten() {
+            if let Some(id) = part["id"].as_str() {
+                current.insert(id.to_owned(), part.clone());
+            }
+        }
+        let changed: Vec<_> = current
+            .iter()
+            .filter(|(id, part)| previous.get(*id) != Some(*part))
+            .map(|(id, _)| id)
+            .collect();
+        let removed: Vec<_> = previous
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .collect();
+        ancestry.push(json!({
+            "revision": record.revision,
+            "parent": record.parent,
+            "branch": record.branch,
+            "operation": record.operation,
+            "recorded": record.gaps.is_empty(),
+            "gaps": record.gaps,
+            "dimensions": record.inspection["dimensions"],
+            "changed": changed,
+            "removed": removed,
+        }));
+        previous = current;
+    }
+    ancestry
 }
 
 fn check_selection(report: &Value) -> Result<(), BkError> {
@@ -141,6 +183,7 @@ impl Scene<'_> {
         operation: Value,
         inspection: Value,
         gaps: Vec<Gap>,
+        start: Option<StartEvidence>,
         id: &str,
     ) -> Result<Head, BkError> {
         let snapshot = sync_mutation(
@@ -155,7 +198,40 @@ impl Scene<'_> {
             .ok_or_else(|| BkError::state("INVALID_SNAPSHOT", "Missing snapshot file path"))?;
         let mut request = PublishRequest::new(id, head.expected(), path, operation, inspection);
         request.gaps = gaps;
+        request.start = start;
         Ok(self.store.publish(&self.lock, request)?.head)
+    }
+
+    fn capture_reconciled(
+        &self,
+        head: &Head,
+        reconcile_id: &str,
+        operation: Value,
+        inspection: Value,
+        gaps: Vec<Gap>,
+    ) -> Result<Head, BkError> {
+        let snapshot = sync_mutation(
+            self.adapter,
+            self.session,
+            "snapshot.save",
+            json!({"name":reconcile_id,"note":"Baku Kit reconciliation"}),
+            true,
+        )
+        .map_err(|mut error| {
+            error.fix_hint = Some(format!(
+                "No revision was published and pending request '{reconcile_id}' was kept. Confirm the session is idle, then retry `bk sync --reconcile {reconcile_id}`."
+            ));
+            error
+        })?;
+        let path = snapshot["path"].as_str().ok_or_else(|| {
+            BkError::state("INVALID_SNAPSHOT", "Missing snapshot file path").fix_hint(format!(
+                "No revision was published and pending request '{reconcile_id}' was kept. Confirm the session is idle, then retry `bk sync --reconcile {reconcile_id}`."
+            ))
+        })?;
+        let mut request =
+            PublishRequest::new(reconcile_id, head.expected(), path, operation, inspection);
+        request.gaps = gaps;
+        Ok(self.store.reconcile(&self.lock, request)?.head)
     }
 
     fn edit(&self, head: &Head, kind: &str, code: &str, params: Value) -> Result<Value, BkError> {
@@ -193,7 +269,7 @@ impl Scene<'_> {
         let (dimensions, next) = (|| {
             let inspection = inspect_scene(self.adapter, self.session)?;
             let dimensions = inspection["dimensions"].clone();
-            let next = self.capture(head, operation, inspection, Vec::new(), &id)?;
+            let next = self.capture(head, operation, inspection, Vec::new(), None, &id)?;
             Ok((dimensions, next))
         })()
         .map_err(uncertain)?;
@@ -274,8 +350,8 @@ impl Scene<'_> {
                     .fix_hint("Check `bk history` and review the latest scene."),
             );
         }
-        if let Model::Select { target, selection } = command {
-            let selector = parse_json_object(&selection, "selection", &mut false)?;
+        if let Model::Select { target, selection } = &command {
+            let selector = parse_json_object(selection, "selection", &mut false)?;
             let params = json!({"action":"preview","target":target,"selection":selector});
             let mut report = script_result(sync_read(
                 self.adapter,
@@ -288,13 +364,46 @@ impl Scene<'_> {
             return Ok(report);
         }
         let pending = self.store.pending_requests()?;
-        if !matches!(command, Model::History | Model::Sync { reconcile: Some(_) }) {
+        if !matches!(
+            command,
+            Model::History { .. } | Model::Sync { reconcile: Some(_) }
+        ) {
             if let Some(intent) = pending.first() {
                 return Err(BkError::state("REQUEST_PENDING", "An interrupted edit needs review before further modeling")
                     .fix_hint(format!("After confirming the session is idle, inspect it and run `bk sync --reconcile {}` to preserve its current state.",intent.request_id)));
             }
         }
-        if matches!(command, Model::History) {
+        if let Model::History { branch, revision } = &command {
+            let selected = match (branch, revision) {
+                (Some(_), Some(_)) => {
+                    return Err(BkError::usage(
+                        "CONFLICTING_ARGUMENTS",
+                        "history accepts either --branch or --revision, not both",
+                    ))
+                }
+                (Some(name), None) => Some(
+                    self.store
+                        .resolve_history(&self.lock, HistorySource::Branch(name.clone()))?,
+                ),
+                (None, Some(id)) => Some(
+                    self.store
+                        .resolve_history(&self.lock, HistorySource::Revision(id.clone()))?,
+                ),
+                (None, None) => None,
+            };
+            if let Some(resolved) = selected {
+                return Ok(json!({
+                    "source": {"kind": resolved.source.kind(), "name": resolved.source.name()},
+                    "branch": resolved.branch,
+                    "tip": resolved.tip,
+                    "start": resolved.start,
+                    "empty_start": resolved.empty_start,
+                    "ancestry": ancestry_entries(&resolved.records),
+                    "workspace": status(&head),
+                }));
+            }
+            let records = self.store.active_ancestry()?;
+            let start = records.first().and_then(|record| record.start.clone());
             let mut out = status(&head);
             out["pending"] = Value::Array(
                 pending
@@ -302,36 +411,13 @@ impl Scene<'_> {
                     .map(|p| json!({"request_id":p.request_id,"operation":p.operation}))
                     .collect(),
             );
-            let mut ancestry = Vec::new();
-            let mut previous = std::collections::BTreeMap::new();
-            for r in self.store.active_ancestry()? {
-                let mut current = std::collections::BTreeMap::new();
-                for part in r.inspection["parts"].as_array().into_iter().flatten() {
-                    if let Some(id) = part["id"].as_str() {
-                        current.insert(id.to_owned(), part.clone());
-                    }
-                }
-                let changed: Vec<_> = current
-                    .iter()
-                    .filter(|(id, p)| previous.get(*id) != Some(*p))
-                    .map(|(id, _)| id)
-                    .collect();
-                let removed: Vec<_> = previous
-                    .keys()
-                    .filter(|id| !current.contains_key(*id))
-                    .collect();
-                ancestry.push(json!({
-                    "revision":r.revision, "parent":r.parent, "branch":r.branch,
-                    "operation":r.operation, "recorded":r.gaps.is_empty(),
-                    "dimensions":r.inspection["dimensions"], "changed":changed, "removed":removed,
-                }));
-                previous = current;
-            }
-            out["ancestry"] = Value::Array(ancestry);
+            out["start"] = json!(start);
+            out["empty_start"] = json!(start.as_ref().is_some_and(StartEvidence::is_empty));
+            out["ancestry"] = Value::Array(ancestry_entries(&records));
             return Ok(out);
         }
         let live = inspect_scene(self.adapter, self.session)?;
-        if let Model::Sync { reconcile } = command {
+        if let Model::Sync { reconcile } = &command {
             let mut missing = Vec::new();
             if let Some(rev) = &head.head {
                 let old = self.store.revision(rev)?;
@@ -348,29 +434,30 @@ impl Scene<'_> {
                 }
             }
             let duplicates = live["duplicate_ids"].clone();
-            if let Some(id) = reconcile {
-                if !pending.iter().any(|p| p.request_id == id) {
-                    return Err(BkError::state(
-                        "NOT_PENDING",
-                        "Check `bk history` for the pending request ID",
-                    ));
-                }
-                self.store.discard_intent(&self.lock, &id)?;
-            }
-            return self
-                .capture(
+            let next = if let Some(id) = reconcile {
+                self.store
+                    .check_reconcile(&self.lock, id, &head.expected())?;
+                self.capture_reconciled(
+                    &head,
+                    id,
+                    json!({"kind":"sync"}),
+                    live,
+                    vec![Gap::native("Unrecorded session changes")],
+                )?
+            } else {
+                self.capture(
                     &head,
                     json!({"kind":"sync"}),
                     live,
                     vec![Gap::native("Unrecorded session changes")],
+                    None,
                     &request_id(),
-                )
-                .map(|h| {
-                    let mut out = status(&h);
-                    out["missing_ids"] = json!(missing);
-                    out["duplicate_ids"] = duplicates;
-                    out
-                });
+                )?
+            };
+            let mut out = status(&next);
+            out["missing_ids"] = json!(missing);
+            out["duplicate_ids"] = duplicates;
+            return Ok(out);
         }
         if let Some(rev) = &head.head {
             let record = self.store.revision(rev)?;
@@ -387,11 +474,17 @@ impl Scene<'_> {
             if head.head.is_some() {
                 return Ok(head.clone());
             }
+            let start = self.store.baseline_start(
+                &self.lock,
+                &live,
+                &crate::runtime::commands::start_fingerprint(self.adapter, self.session, &live)?,
+            )?;
             self.capture(
                 head,
                 json!({"kind":"baseline"}),
-                live,
-                vec![Gap::external("Initial scene")],
+                live.clone(),
+                start.gaps,
+                Some(start.evidence),
                 &request_id(),
             )
         };
@@ -511,7 +604,9 @@ impl Scene<'_> {
             Model::Switch { .. } | Model::Branch { .. } | Model::Undo { .. } => {
                 self.check_out(&baseline(&head)?, command)
             }
-            Model::History | Model::Sync { .. } | Model::Select { .. } => unreachable!(),
+            Model::History { .. } | Model::Sync { .. } | Model::Select { .. } => {
+                unreachable!()
+            }
         }
     }
 }
@@ -566,7 +661,7 @@ pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandRes
             lock: acquire_writer_lock(config, session, None)?,
             store: HistoryStore::open(config, session)?,
         };
-        let read = matches!(command, Model::History | Model::Select { .. });
+        let read = matches!(command, Model::History { .. } | Model::Select { .. });
         let mut result = CommandResult::success(meta, scene.apply(command, expected)?);
         if !read {
             result.commit = commit_state("committed");

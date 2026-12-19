@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SCHEMA_HEAD: &str = "bk.history.head/1";
 pub const SCHEMA_REVISION: &str = "bk.history.revision/1";
 pub const SCHEMA_INTENT: &str = "bk.history.intent/1";
+pub const SCHEMA_SCENE_CLAIM: &str = "bk.history.scene_claim/1";
 pub const DEFAULT_BRANCH: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,104 @@ impl Gap {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StartEvidence {
+    /// A fresh session.reset scene was observed empty before the first edit.
+    Empty {
+        source: String,
+        token: String,
+        inspection: Value,
+    },
+    /// The initial scene came from an external file rather than an empty reset.
+    External { detail: String },
+    /// The initial scene has no proof of a fresh empty origin.
+    Insufficient { reason: String },
+}
+
+impl StartEvidence {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty { .. })
+    }
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Empty { .. } => "empty",
+            Self::External { .. } => "external",
+            Self::Insufficient { .. } => "insufficient",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaselineStart {
+    pub evidence: StartEvidence,
+    pub gaps: Vec<Gap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistorySource {
+    Branch(String),
+    Revision(String),
+    Snapshot(String),
+}
+
+impl HistorySource {
+    pub fn branch(name: impl Into<String>) -> Self {
+        Self::Branch(name.into())
+    }
+    pub fn revision(revision: impl Into<String>) -> Self {
+        Self::Revision(revision.into())
+    }
+    pub fn snapshot(name: impl Into<String>) -> Self {
+        Self::Snapshot(name.into())
+    }
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Branch(_) => "branch",
+            Self::Revision(_) => "revision",
+            Self::Snapshot(_) => "snapshot",
+        }
+    }
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Branch(name) | Self::Revision(name) | Self::Snapshot(name) => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedHistory {
+    pub source: HistorySource,
+    pub branch: Option<String>,
+    pub tip: String,
+    pub records: Vec<RevisionRecord>,
+    pub start: Option<StartEvidence>,
+    pub empty_start: bool,
+}
+
+impl ResolvedHistory {
+    fn from_records(
+        source: HistorySource,
+        branch: Option<String>,
+        tip: String,
+        records: Vec<RevisionRecord>,
+    ) -> Self {
+        let start = records.first().and_then(|record| record.start.clone());
+        let empty_start = start.as_ref().is_some_and(StartEvidence::is_empty)
+            && records
+                .first()
+                .is_some_and(|record| record.parent.is_none() && record.gaps.is_empty());
+        Self {
+            source,
+            branch,
+            tip,
+            records,
+            start,
+            empty_start,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevisionRecord {
     pub schema: String,
     pub session: String,
@@ -96,6 +195,8 @@ pub struct RevisionRecord {
     pub blend_bytes: u64,
     pub operation: Value,
     pub inspection: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartEvidence>,
     pub gaps: Vec<Gap>,
     pub recorded_at_unix_ms: u64,
 }
@@ -130,6 +231,42 @@ impl RevisionRecord {
         if !self.operation.is_object() || !self.inspection.is_object() {
             return Err(bad("has non-object operation or inspection evidence"));
         }
+        match (&self.parent, &self.start) {
+            (Some(_), Some(_)) => {
+                return Err(bad("attaches start evidence to a non-initial revision"));
+            }
+            (
+                None,
+                Some(StartEvidence::Empty {
+                    source,
+                    token,
+                    inspection,
+                }),
+            ) => {
+                if source != "session.reset"
+                    || !valid_name(token, 128)
+                    || self.operation["kind"] != "baseline"
+                    || !self.gaps.is_empty()
+                    || inspection != &self.inspection
+                    || !inspection_is_empty(inspection)
+                {
+                    return Err(bad("has invalid trusted empty-start evidence"));
+                }
+            }
+            (None, Some(StartEvidence::External { detail }))
+                if detail.trim().is_empty()
+                    || !self.gaps.iter().any(|gap| gap.kind == GapKind::External) =>
+            {
+                return Err(bad("has invalid external baseline evidence"));
+            }
+            (None, Some(StartEvidence::Insufficient { reason }))
+                if reason.trim().is_empty()
+                    || !self.gaps.iter().any(|gap| gap.kind == GapKind::External) =>
+            {
+                return Err(bad("has invalid insufficient-evidence baseline"));
+            }
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -151,6 +288,29 @@ struct IntentFile {
     intent: RequestIntent,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SceneClaim {
+    FreshEmpty {
+        source: String,
+        token: String,
+        fingerprint: Value,
+        recorded_at_unix_ms: u64,
+    },
+    External {
+        detail: String,
+        recorded_at_unix_ms: u64,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SceneClaimFile {
+    schema: String,
+    session: String,
+    #[serde(flatten)]
+    claim: SceneClaim,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishRequest {
     pub request_id: String,
@@ -159,6 +319,7 @@ pub struct PublishRequest {
     pub operation: Value,
     pub inspection: Value,
     pub gaps: Vec<Gap>,
+    pub start: Option<StartEvidence>,
 }
 
 impl PublishRequest {
@@ -176,6 +337,7 @@ impl PublishRequest {
             operation,
             inspection,
             gaps: Vec::new(),
+            start: None,
         }
     }
 }
@@ -331,6 +493,257 @@ impl HistoryStore {
         self.collect_ancestry(&stored, &record.revision)
     }
 
+    pub fn resolve_history(
+        &self,
+        _lock: &WriterLock,
+        source: HistorySource,
+    ) -> Result<ResolvedHistory, BkError> {
+        let stored = self.read_head()?;
+        let pending = self.pending_for_head(&stored)?;
+        if !pending.is_empty() {
+            let label = format!("{}:{}", source.kind(), source.name());
+            return Err(pending_resolution_error(&label, &stored, &pending));
+        }
+        self.resolve_with_stored(&stored, source)
+    }
+
+    pub fn resolve_history_name(
+        &self,
+        _lock: &WriterLock,
+        name: &str,
+    ) -> Result<ResolvedHistory, BkError> {
+        let stored = self.read_head()?;
+        let pending = self.pending_for_head(&stored)?;
+        if !pending.is_empty() {
+            return Err(pending_resolution_error(name, &stored, &pending));
+        }
+        if stored.branches.contains_key(name) {
+            return self.resolve_with_stored(&stored, HistorySource::Branch(name.to_string()));
+        }
+        if valid_revision_id(name) && stored.is_committed_revision(name) {
+            return self.resolve_with_stored(&stored, HistorySource::Revision(name.to_string()));
+        }
+        if self.snapshot_index_contains(name)? {
+            return Err(snapshot_unbound(name));
+        }
+        Err(source_not_found(name, &stored))
+    }
+
+    fn resolve_with_stored(
+        &self,
+        stored: &StoredHead,
+        source: HistorySource,
+    ) -> Result<ResolvedHistory, BkError> {
+        let (branch, tip) = match &source {
+            HistorySource::Branch(name) => {
+                validate_branch_name(name)?;
+                let tip = stored
+                    .branches
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| branch_not_found(name, stored))?;
+                (Some(name.clone()), tip)
+            }
+            HistorySource::Revision(revision) => {
+                if !valid_revision_id(revision) || !stored.is_committed_revision(revision) {
+                    return Err(revision_not_found(revision));
+                }
+                (None, revision.clone())
+            }
+            HistorySource::Snapshot(name) => return Err(snapshot_unbound(name)),
+        };
+        let records = self.collect_ancestry(stored, &tip)?;
+        Ok(ResolvedHistory::from_records(source, branch, tip, records))
+    }
+
+    fn snapshot_index_contains(&self, name: &str) -> Result<bool, BkError> {
+        let path = self.root.join("snapshots.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(io_context("read snapshot index", &path, err)),
+        };
+        let value: Value = parse_json(&bytes, &path)?;
+        Ok(value
+            .as_object()
+            .is_some_and(|index| index.contains_key(name)))
+    }
+
+    pub fn mark_fresh_empty(&self, _lock: &WriterLock, fingerprint: &Value) -> Result<(), BkError> {
+        if !valid_fresh_fingerprint(fingerprint) {
+            return Err(BkError::state(
+                "INVALID_START_FINGERPRINT",
+                "A fresh session.reset fingerprint must record an empty inspection before any scene change.",
+            ));
+        }
+        self.write_scene_claim(&SceneClaim::FreshEmpty {
+            source: "session.reset".to_string(),
+            token: new_reset_token(),
+            fingerprint: fingerprint.clone(),
+            recorded_at_unix_ms: now_unix_ms(),
+        })
+    }
+
+    pub fn mark_external_scene(
+        &self,
+        _lock: &WriterLock,
+        detail: impl Into<String>,
+    ) -> Result<(), BkError> {
+        let detail = detail.into();
+        if detail.trim().is_empty() {
+            return Err(BkError::usage(
+                "INVALID_ARGUMENT",
+                "External scene detail must not be empty.",
+            ));
+        }
+        self.write_scene_claim(&SceneClaim::External {
+            detail,
+            recorded_at_unix_ms: now_unix_ms(),
+        })
+    }
+
+    pub fn clear_scene_claim(&self, _lock: &WriterLock) -> Result<(), BkError> {
+        self.remove_scene_claim_file()
+    }
+
+    pub fn baseline_start(
+        &self,
+        _lock: &WriterLock,
+        inspection: &Value,
+        fingerprint: &Value,
+    ) -> Result<BaselineStart, BkError> {
+        let claim = self.read_scene_claim()?;
+        Ok(match claim {
+            Some(SceneClaim::FreshEmpty {
+                source,
+                token,
+                fingerprint: recorded,
+                ..
+            }) if source == "session.reset"
+                && valid_name(&token, 128)
+                && valid_fresh_fingerprint(&recorded)
+                && recorded == *fingerprint
+                && inspection_is_empty(inspection) =>
+            {
+                BaselineStart {
+                    evidence: StartEvidence::Empty {
+                        source,
+                        token,
+                        inspection: inspection.clone(),
+                    },
+                    gaps: Vec::new(),
+                }
+            }
+            Some(SceneClaim::FreshEmpty { .. }) => {
+                baseline_insufficient("fresh session.reset scene changed before the first baseline")
+            }
+            Some(SceneClaim::External { detail, .. }) => BaselineStart {
+                evidence: StartEvidence::External {
+                    detail: detail.clone(),
+                },
+                gaps: vec![Gap::external(detail)],
+            },
+            None => baseline_insufficient("no trusted empty-start evidence"),
+        })
+    }
+
+    fn scene_claim_path(&self) -> PathBuf {
+        self.root.join("scene_claim.json")
+    }
+
+    fn write_scene_claim(&self, claim: &SceneClaim) -> Result<(), BkError> {
+        let file = SceneClaimFile {
+            schema: SCHEMA_SCENE_CLAIM.to_string(),
+            session: self.session.clone(),
+            claim: claim.clone(),
+        };
+        write_atomic(&self.root, &self.scene_claim_path(), &pretty_json(&file)?)
+    }
+
+    fn read_scene_claim(&self) -> Result<Option<SceneClaim>, BkError> {
+        let path = self.scene_claim_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_context("read scene claim", &path, err)),
+        };
+        let file: SceneClaimFile = parse_json(&bytes, &path)?;
+        if file.schema != SCHEMA_SCENE_CLAIM || file.session != self.session {
+            return Err(corrupt(format!(
+                "scene claim {} has an invalid schema or session",
+                path.display()
+            )));
+        }
+        match &file.claim {
+            SceneClaim::FreshEmpty {
+                source,
+                token,
+                fingerprint,
+                ..
+            } if source == "session.reset"
+                && valid_name(token, 128)
+                && valid_fresh_fingerprint(fingerprint) =>
+            {
+                Ok(Some(file.claim))
+            }
+            SceneClaim::External { detail, .. } if !detail.trim().is_empty() => {
+                Ok(Some(file.claim))
+            }
+            _ => Err(corrupt(format!(
+                "scene claim {} has invalid provenance evidence",
+                path.display()
+            ))),
+        }
+    }
+
+    fn remove_scene_claim_file(&self) -> Result<(), BkError> {
+        let path = self.scene_claim_path();
+        match fs::remove_file(&path) {
+            Ok(()) => sync_dir(&self.root),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(io_context("remove scene claim", &path, err)),
+        }
+    }
+
+    fn validate_start_claim(&self, start: &StartEvidence) -> Result<(), BkError> {
+        match start {
+            StartEvidence::Empty {
+                source,
+                token,
+                inspection,
+            } => {
+                let Some(SceneClaim::FreshEmpty {
+                    source: claim_source,
+                    token: claim_token,
+                    fingerprint: claim_fingerprint,
+                    ..
+                }) = self.read_scene_claim()?
+                else {
+                    return Err(invalid_start(
+                        "Trusted empty-start evidence requires an active fresh session.reset claim.",
+                    ));
+                };
+                if claim_source != *source
+                    || claim_token != *token
+                    || !inspection_is_empty(inspection)
+                    || claim_fingerprint.get("inspection") != Some(inspection)
+                {
+                    return Err(invalid_start(
+                        "Trusted empty-start evidence does not match the recorded fresh scene claim.",
+                    ));
+                }
+                Ok(())
+            }
+            StartEvidence::External { detail } if detail.trim().is_empty() => Err(invalid_start(
+                "External baseline evidence requires a detail.",
+            )),
+            StartEvidence::Insufficient { reason } if reason.trim().is_empty() => Err(
+                invalid_start("Insufficient baseline evidence requires a reason."),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     pub fn begin_request(
         &self,
         _lock: &WriterLock,
@@ -431,6 +844,15 @@ impl HistoryStore {
                 deduplicated: true,
             });
         }
+        if request.start.is_some() && request.expected.head.is_some() {
+            return Err(invalid_start(
+                "Start evidence can only be attached to the initial revision.",
+            ));
+        }
+        if let Some(start) = &request.start {
+            self.validate_start_claim(start)?;
+            validate_request_start(&request, start)?;
+        }
         let intent = self.read_intent_if_exists(&request.request_id)?;
         if let Some(intent) = &intent {
             ensure_intent_matches(
@@ -456,6 +878,104 @@ impl HistoryStore {
                 started_at_unix_ms: now_unix_ms(),
             })?;
         }
+        let initial = stored.head.is_none();
+        let published = self.commit_revision(stored, &request)?;
+        if initial {
+            let _ = self.remove_scene_claim_file();
+        }
+        self.remove_intent_if_exists(&request.request_id);
+        Ok(published)
+    }
+
+    pub fn check_reconcile(
+        &self,
+        _lock: &WriterLock,
+        request_id: &str,
+        expected: &ExpectedHead,
+    ) -> Result<(), BkError> {
+        validate_request_id(request_id)?;
+        validate_expected_input(expected)?;
+        let stored = self.read_head()?;
+        let pending = self.read_intent_if_exists(request_id)?;
+        if let Some(revision) = stored.requests.get(request_id) {
+            if pending.is_some() {
+                let _ = self.load_record_file(revision)?;
+                return Ok(());
+            }
+            return Err(not_pending_request(request_id));
+        }
+        if pending.is_none() {
+            return Err(not_pending_request(request_id));
+        }
+        self.ensure_idle(&stored, Some(request_id))?;
+        self.check_expected(&stored, expected)?;
+        Ok(())
+    }
+
+    pub fn reconcile(
+        &self,
+        _lock: &WriterLock,
+        request: PublishRequest,
+    ) -> Result<PublishedRevision, BkError> {
+        validate_request_id(&request.request_id)?;
+        validate_expected_input(&request.expected)?;
+        require_object("Operation", &request.operation, "INVALID_OPERATION")?;
+        require_object(
+            "Inspection evidence",
+            &request.inspection,
+            "INVALID_INSPECTION",
+        )?;
+        if request.start.is_some() {
+            return Err(invalid_start(
+                "Reconciliation cannot attach start evidence.",
+            ));
+        }
+        let stored = self.read_head()?;
+        let pending = self.read_intent_if_exists(&request.request_id)?;
+        if let Some(revision) = stored.requests.get(&request.request_id) {
+            let existing = self.load_record_file(revision)?;
+            if pending.is_none() {
+                return Err(not_pending_request(&request.request_id));
+            }
+            if existing.operation != request.operation
+                || existing.gaps != request.gaps
+                || existing.branch != request.expected.branch
+            {
+                return Err(request_conflict(
+                    &request.request_id,
+                    format!(
+                        "Request '{}' conflicts with committed revision '{}'.",
+                        request.request_id, existing.revision
+                    ),
+                ));
+            }
+            self.remove_intent_if_exists(&request.request_id);
+            return Ok(PublishedRevision {
+                revision: existing,
+                head: stored.to_head(),
+                deduplicated: true,
+            });
+        }
+        if pending.is_none() {
+            return Err(not_pending_request(&request.request_id));
+        }
+        self.ensure_idle(&stored, Some(&request.request_id))?;
+        self.check_expected(&stored, &request.expected)?;
+        validate_staged(&request.staged_blend)?;
+        let initial = stored.head.is_none();
+        let published = self.commit_revision(stored, &request)?;
+        if initial {
+            let _ = self.remove_scene_claim_file();
+        }
+        self.remove_intent_if_exists(&request.request_id);
+        Ok(published)
+    }
+
+    fn commit_revision(
+        &self,
+        stored: StoredHead,
+        request: &PublishRequest,
+    ) -> Result<PublishedRevision, BkError> {
         let sequence = next_sequence(stored.sequence)?;
         let revision = self.next_revision_id(sequence, &stored);
         let blends_dir = self.blends_dir();
@@ -476,21 +996,23 @@ impl HistoryStore {
             blend_bytes,
             operation: request.operation.clone(),
             inspection: request.inspection.clone(),
+            start: request.start.clone(),
             gaps: request.gaps.clone(),
             recorded_at_unix_ms: now_unix_ms(),
         };
         let records_dir = self.records_dir();
         fs::create_dir_all(&records_dir)
             .map_err(|err| io_context("create history records directory", &records_dir, err))?;
-        write_new_file(&self.record_path(&revision), &pretty_json(&record)?)?;
+        let record_path = self.record_path(&revision);
+        record.validate(&self.session, &revision, &record_path)?;
+        write_new_file(&record_path, &pretty_json(&record)?)?;
         let mut next = stored;
-        next.branch = request.expected.branch;
+        next.branch = request.expected.branch.clone();
         next.head = Some(revision.clone());
         next.sequence = sequence;
         next.branches.insert(next.branch.clone(), revision.clone());
         next.requests.insert(request.request_id.clone(), revision);
         self.write_head(&next)?;
-        self.remove_intent_if_exists(&request.request_id);
         Ok(PublishedRevision {
             revision: record,
             head: next.to_head(),
@@ -1145,6 +1667,151 @@ fn revision_not_found(revision: &str) -> BkError {
         EXIT_NOT_FOUND,
     )
     .fix_hint("Use a committed revision ID from the session's head or records.")
+}
+
+fn branch_not_found(name: &str, stored: &StoredHead) -> BkError {
+    BkError::new(
+        "BRANCH_NOT_FOUND",
+        format!("Branch '{name}' does not exist."),
+        EXIT_NOT_FOUND,
+    )
+    .details(json!({
+        "branch": name,
+        "branches": stored.branches.keys().collect::<Vec<_>>(),
+    }))
+}
+
+fn source_not_found(name: &str, stored: &StoredHead) -> BkError {
+    BkError::new(
+        "SOURCE_NOT_FOUND",
+        format!("History source '{name}' is not a branch or committed revision."),
+        EXIT_NOT_FOUND,
+    )
+    .fix_hint(
+        "Select a named branch or committed revision ID. Snapshots and external files are not bound to revision history.",
+    )
+    .details(json!({
+        "source": name,
+        "branches": stored.branches.keys().collect::<Vec<_>>(),
+        "head": summary(stored),
+    }))
+}
+
+fn snapshot_unbound(name: &str) -> BkError {
+    BkError::state(
+        "SNAPSHOT_UNBOUND",
+        format!("Snapshot '{name}' is not bound to a committed history revision."),
+    )
+    .fix_hint("Select the branch or committed revision that produced the snapshot.")
+    .details(json!({ "snapshot": name }))
+}
+
+fn pending_resolution_error(
+    label: &str,
+    stored: &StoredHead,
+    pending: &[RequestIntent],
+) -> BkError {
+    BkError::state(
+        "REQUEST_PENDING",
+        format!(
+            "Cannot resolve history source '{label}' while {} interrupted request(s) are pending.",
+            pending.len()
+        ),
+    )
+    .fix_hint("Reconcile or discard the pending request before reading selected history.")
+    .details(json!({
+        "source": label,
+        "pending": pending.iter().map(|intent| json!({
+            "request_id": &intent.request_id,
+            "base": &intent.expected,
+        })).collect::<Vec<_>>(),
+        "head": summary(stored),
+    }))
+}
+
+fn not_pending_request(request_id: &str) -> BkError {
+    BkError::state(
+        "NOT_PENDING",
+        "Check `bk history` for the pending request ID",
+    )
+    .details(json!({ "request_id": request_id }))
+}
+
+fn validate_request_start(request: &PublishRequest, start: &StartEvidence) -> Result<(), BkError> {
+    match start {
+        StartEvidence::Empty { inspection, .. } => {
+            if request.operation["kind"] != "baseline"
+                || !request.gaps.is_empty()
+                || inspection != &request.inspection
+                || !inspection_is_empty(inspection)
+            {
+                return Err(invalid_start(
+                    "Trusted empty-start evidence must match an empty baseline inspection without external gaps.",
+                ));
+            }
+        }
+        StartEvidence::External { .. } | StartEvidence::Insufficient { .. } => {
+            if !request.gaps.iter().any(|gap| gap.kind == GapKind::External) {
+                return Err(invalid_start(
+                    "External or insufficient baseline evidence requires an external gap.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn invalid_start(message: impl Into<String>) -> BkError {
+    BkError::usage("INVALID_START", message).fix_hint(
+        "A trusted empty start requires a fresh session reset with an empty inspection; use bk sync after other scene changes.",
+    )
+}
+
+fn baseline_insufficient(reason: &str) -> BaselineStart {
+    BaselineStart {
+        evidence: StartEvidence::Insufficient {
+            reason: reason.to_string(),
+        },
+        gaps: vec![Gap::external(reason)],
+    }
+}
+
+fn valid_fresh_fingerprint(fingerprint: &Value) -> bool {
+    let Some(object) = fingerprint.as_object() else {
+        return false;
+    };
+    object.get("inspection").is_some_and(inspection_is_empty)
+        && object
+            .get("session")
+            .and_then(Value::as_object)
+            .is_some_and(|session| session.get("filepath").and_then(Value::as_str) == Some(""))
+        && object.get("scene").is_some_and(Value::is_object)
+}
+
+pub fn inspection_is_empty(inspection: &Value) -> bool {
+    let Some(object) = inspection.as_object() else {
+        return false;
+    };
+    object
+        .get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && object.get("complete").and_then(Value::as_bool) == Some(true)
+        && object.get("triangles").and_then(Value::as_u64) == Some(0)
+        && object.get("bounds").is_some_and(Value::is_null)
+        && object
+            .get("duplicate_ids")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && object.get("scale").and_then(Value::as_f64) == Some(1.0)
+}
+
+fn new_reset_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("reset-{}-{nanos}", std::process::id())
 }
 
 fn corrupt(message: impl Into<String>) -> BkError {
@@ -2293,6 +2960,7 @@ mod tests {
             blend_bytes: 12,
             operation: operation.clone(),
             inspection: inspection.clone(),
+            start: None,
             gaps: vec![],
             recorded_at_unix_ms: 1,
         };
@@ -2427,5 +3095,595 @@ mod tests {
             )
             .unwrap();
         assert_eq!(next.head.sequence, 2);
+    }
+
+    fn empty_inspection() -> Value {
+        json!({
+            "parts": [],
+            "bounds": null,
+            "dimensions": null,
+            "triangles": 0,
+            "complete": true,
+            "scale": 1.0,
+            "duplicate_ids": [],
+        })
+    }
+
+    fn empty_fingerprint(inspection: &Value) -> Value {
+        json!({
+            "inspection": inspection,
+            "session": {"dirty": false, "filepath": ""},
+            "scene": {"scene_name": "Scene", "scene_props": {}, "objects": []},
+        })
+    }
+
+    #[test]
+    fn selected_history_resolves_branch_and_revision_without_switching_workspace() {
+        let h = Harness::new("selected");
+        let shell = h
+            .publish("req-shell", b"shell", json!({ "kind": "shell" }))
+            .unwrap();
+        let branch = h.create_branch("a", None).unwrap();
+        assert_eq!((branch.branch.as_str(), branch.sequence), ("a", 2));
+        let hole = h
+            .publish_with_expected(
+                "req-hole",
+                branch.expected(),
+                b"hole",
+                json!({ "kind": "hole" }),
+            )
+            .unwrap();
+        assert_eq!(hole.revision.revision, "rev-000003");
+        let main = h.switch_branch("main").unwrap();
+        let extra = h
+            .publish_with_expected(
+                "req-extra",
+                main.expected(),
+                b"extra",
+                json!({ "kind": "extra" }),
+            )
+            .unwrap();
+        assert_eq!(extra.revision.revision, "rev-000005");
+        let undone = h.restore("rev-000001").unwrap();
+        assert_eq!(
+            (
+                undone.branch.as_str(),
+                undone.head.as_deref(),
+                undone.sequence
+            ),
+            ("main", Some("rev-000001"), 6)
+        );
+        let working = h.store.root().join("working.blend");
+        fs::write(&working, b"workspace-sentinel").unwrap();
+        let head_before = fs::read(h.store.head_path()).unwrap();
+
+        let lock = h.lock();
+        let resolved = h
+            .store
+            .resolve_history(&lock, HistorySource::branch("a"))
+            .unwrap();
+        assert_eq!(resolved.tip, "rev-000003");
+        assert_eq!(resolved.branch.as_deref(), Some("a"));
+        assert_eq!(ids(&resolved.records), vec!["rev-000001", "rev-000003"]);
+        assert_eq!(resolved.records[0].parent, None);
+        assert_eq!(resolved.records[1].parent.as_deref(), Some("rev-000001"));
+        assert_eq!(resolved.records[0].operation["kind"], "shell");
+        assert_eq!(resolved.records[1].operation["kind"], "hole");
+        assert!(!resolved.empty_start);
+
+        let by_revision = h
+            .store
+            .resolve_history(&lock, HistorySource::revision("rev-000003"))
+            .unwrap();
+        assert_eq!(by_revision.tip, "rev-000003");
+        assert_eq!(by_revision.branch, None);
+        assert_eq!(ids(&by_revision.records), vec!["rev-000001", "rev-000003"]);
+        let abandoned = h
+            .store
+            .resolve_history(&lock, HistorySource::revision("rev-000005"))
+            .unwrap();
+        assert_eq!(ids(&abandoned.records), vec!["rev-000001", "rev-000005"]);
+        assert_eq!(
+            h.store.resolve_history_name(&lock, "a").unwrap().tip,
+            "rev-000003"
+        );
+        assert_eq!(
+            h.store
+                .resolve_history_name(&lock, "rev-000005")
+                .unwrap()
+                .tip,
+            "rev-000005"
+        );
+        expect_err(
+            h.store
+                .resolve_history(&lock, HistorySource::snapshot("snap")),
+            "SNAPSHOT_UNBOUND",
+        );
+        expect_err(
+            h.store
+                .resolve_history(&lock, HistorySource::branch("missing")),
+            "BRANCH_NOT_FOUND",
+        );
+        expect_err(
+            h.store
+                .resolve_history(&lock, HistorySource::revision("rev-999999")),
+            "REVISION_NOT_FOUND",
+        );
+        expect_err(
+            h.store.resolve_history_name(&lock, "unknown"),
+            "SOURCE_NOT_FOUND",
+        );
+        fs::write(
+            h.store.root().join("snapshots.json"),
+            br#"{"snap":{"name":"snap"}}"#,
+        )
+        .unwrap();
+        expect_err(
+            h.store.resolve_history_name(&lock, "snap"),
+            "SNAPSHOT_UNBOUND",
+        );
+
+        h.store
+            .write_intent(&RequestIntent {
+                request_id: "req-pending".into(),
+                expected: undone.expected(),
+                operation: json!({ "kind": "pending" }),
+                gaps: vec![],
+                started_at_unix_ms: 1,
+            })
+            .unwrap();
+        let err = expect_err(
+            h.store.resolve_history(&lock, HistorySource::branch("a")),
+            "REQUEST_PENDING",
+        );
+        assert_eq!(err.exit_code, EXIT_STATE);
+        assert!(h.store.discard_intent(&lock, "req-pending").unwrap());
+        drop(lock);
+
+        assert_eq!(
+            (
+                h.head().branch.as_str(),
+                h.head().head.as_deref(),
+                h.head().sequence
+            ),
+            ("main", Some("rev-000001"), 6)
+        );
+        assert_eq!(fs::read(h.store.head_path()).unwrap(), head_before);
+        assert_eq!(fs::read(&working).unwrap(), b"workspace-sentinel");
+        assert_eq!(
+            shell.revision.parent, None,
+            "original shell remains the root"
+        );
+
+        let collisions = Harness::new("suffix");
+        let first = collisions
+            .publish("req-one", b"one", json!({ "kind": "one" }))
+            .unwrap();
+        fs::create_dir_all(collisions.store.blends_dir()).unwrap();
+        fs::write(collisions.store.blend_file_path("rev-000002"), b"orphan").unwrap();
+        let second = collisions
+            .publish_with_expected(
+                "req-two",
+                first.head.expected(),
+                b"two",
+                json!({ "kind": "two" }),
+            )
+            .unwrap();
+        assert_eq!(second.revision.revision, "rev-000002-2");
+        let lock = collisions.lock();
+        let resolved = collisions
+            .store
+            .resolve_history(&lock, HistorySource::revision("rev-000002-2"))
+            .unwrap();
+        assert_eq!(resolved.tip, "rev-000002-2");
+        assert_eq!(ids(&resolved.records), vec!["rev-000001", "rev-000002-2"]);
+        assert_eq!(
+            collisions
+                .store
+                .resolve_history_name(&lock, "rev-000002-2")
+                .unwrap()
+                .tip,
+            "rev-000002-2"
+        );
+    }
+
+    #[test]
+    fn trusted_empty_start_rejects_external_insufficient_and_forged_evidence() {
+        let h = Harness::new("empty");
+        let lock = h.lock();
+        h.store
+            .mark_fresh_empty(&lock, &empty_fingerprint(&empty_inspection()))
+            .unwrap();
+        let start = h
+            .store
+            .baseline_start(
+                &lock,
+                &empty_inspection(),
+                &empty_fingerprint(&empty_inspection()),
+            )
+            .unwrap();
+        assert!(start.gaps.is_empty());
+        let StartEvidence::Empty {
+            source,
+            token,
+            inspection,
+        } = &start.evidence
+        else {
+            panic!("expected trusted empty start");
+        };
+        assert_eq!(source, "session.reset");
+        assert!(!token.is_empty());
+        assert_eq!(inspection, &empty_inspection());
+        let mut request = PublishRequest::new(
+            "req-base",
+            ExpectedHead::initial(),
+            h.stage("base.blend", b"base"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.gaps = start.gaps;
+        request.start = Some(start.evidence);
+        let published = h.store.publish(&lock, request).unwrap();
+        assert_eq!(published.revision.start.as_ref().unwrap().kind(), "empty");
+        assert!(published.revision.gaps.is_empty());
+        assert!(h.store.read_scene_claim().unwrap().is_none());
+        let resolved = h
+            .store
+            .resolve_history(&lock, HistorySource::revision("rev-000001"))
+            .unwrap();
+        assert!(resolved.empty_start);
+        assert_eq!(resolved.start.as_ref().unwrap().kind(), "empty");
+
+        let mut forged_record = h.store.revision("rev-000001").unwrap();
+        forged_record.gaps = vec![Gap::external("forged gap")];
+        expect_err(
+            forged_record.validate(&h.store.session, "rev-000001", Path::new("forged.json")),
+            "HISTORY_CORRUPT",
+        );
+        let mut forged_record = h.store.revision("rev-000001").unwrap();
+        forged_record.start = Some(StartEvidence::Empty {
+            source: "session.reset".into(),
+            token: "reset-forged".into(),
+            inspection: json!({ "parts": [{ "id": "seat" }] }),
+        });
+        expect_err(
+            forged_record.validate(&h.store.session, "rev-000001", Path::new("forged.json")),
+            "HISTORY_CORRUPT",
+        );
+        let mut forged_record = h.store.revision("rev-000001").unwrap();
+        forged_record.start = Some(StartEvidence::External {
+            detail: "external".into(),
+        });
+        forged_record.gaps.clear();
+        expect_err(
+            forged_record.validate(&h.store.session, "rev-000001", Path::new("forged.json")),
+            "HISTORY_CORRUPT",
+        );
+
+        let forged = Harness::new("forged");
+        let lock2 = forged.lock();
+        let mut request = PublishRequest::new(
+            "req-forged",
+            ExpectedHead::initial(),
+            forged.stage("forged.blend", b"forged"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.start = Some(StartEvidence::Empty {
+            source: "session.reset".into(),
+            token: "reset-forged".into(),
+            inspection: empty_inspection(),
+        });
+        expect_err(forged.store.publish(&lock2, request), "INVALID_START");
+
+        forged
+            .store
+            .mark_external_scene(&lock2, "Opened /assets/external.blend")
+            .unwrap();
+        let mut request = PublishRequest::new(
+            "req-ext-forged",
+            ExpectedHead::initial(),
+            forged.stage("forged2.blend", b"forged"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.start = Some(StartEvidence::Empty {
+            source: "session.reset".into(),
+            token: "reset-forged".into(),
+            inspection: empty_inspection(),
+        });
+        expect_err(forged.store.publish(&lock2, request), "INVALID_START");
+        let external = forged
+            .store
+            .baseline_start(
+                &lock2,
+                &empty_inspection(),
+                &empty_fingerprint(&empty_inspection()),
+            )
+            .unwrap();
+        assert_eq!(external.evidence.kind(), "external");
+        assert_eq!(external.gaps.len(), 1);
+        let mut request = PublishRequest::new(
+            "req-ext",
+            ExpectedHead::initial(),
+            forged.stage("external.blend", b"external"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.gaps = external.gaps;
+        request.start = Some(external.evidence);
+        let published = forged.store.publish(&lock2, request).unwrap();
+        assert_eq!(
+            published.revision.start.as_ref().unwrap().kind(),
+            "external"
+        );
+        assert_eq!(published.revision.gaps[0].kind, GapKind::External);
+        let resolved = forged
+            .store
+            .resolve_history(&lock2, HistorySource::revision("rev-000001"))
+            .unwrap();
+        assert!(!resolved.empty_start);
+        assert_eq!(resolved.start.as_ref().unwrap().kind(), "external");
+
+        let insufficient = Harness::new("insufficient");
+        let lock3 = insufficient.lock();
+        let start = insufficient
+            .store
+            .baseline_start(
+                &lock3,
+                &empty_inspection(),
+                &empty_fingerprint(&empty_inspection()),
+            )
+            .unwrap();
+        assert_eq!(start.evidence.kind(), "insufficient");
+        assert!(!start.gaps.is_empty());
+        insufficient
+            .store
+            .mark_fresh_empty(&lock3, &empty_fingerprint(&empty_inspection()))
+            .unwrap();
+        let mut nonempty = empty_inspection();
+        nonempty["parts"] = json!([{ "id": "seat", "name": "Seat", "type": "MESH" }]);
+        nonempty["triangles"] = json!(12);
+        let start = insufficient
+            .store
+            .baseline_start(&lock3, &nonempty, &empty_fingerprint(&nonempty))
+            .unwrap();
+        assert_eq!(start.evidence.kind(), "insufficient");
+
+        let mut changed_scene = empty_fingerprint(&empty_inspection());
+        changed_scene["scene"]["scene_props"]["bk_evil"] = json!(1);
+        let start = insufficient
+            .store
+            .baseline_start(&lock3, &empty_inspection(), &changed_scene)
+            .unwrap();
+        assert_eq!(start.evidence.kind(), "insufficient");
+
+        let mut opened_blend = empty_fingerprint(&empty_inspection());
+        opened_blend["session"]["filepath"] = json!("/tmp/other-empty.blend");
+        let start = insufficient
+            .store
+            .baseline_start(&lock3, &empty_inspection(), &opened_blend)
+            .unwrap();
+        assert_eq!(start.evidence.kind(), "insufficient");
+
+        let mut bad_fresh = empty_fingerprint(&empty_inspection());
+        bad_fresh["session"]["filepath"] = json!("/tmp/not-fresh.blend");
+        expect_err(
+            insufficient.store.mark_fresh_empty(&lock3, &bad_fresh),
+            "INVALID_START_FINGERPRINT",
+        );
+
+        let legacy = Harness::new("legacy");
+        legacy
+            .publish("req-legacy", b"legacy", json!({ "kind": "baseline" }))
+            .unwrap();
+        let lock = legacy.lock();
+        let resolved = legacy
+            .store
+            .resolve_history(&lock, HistorySource::revision("rev-000001"))
+            .unwrap();
+        assert!(!resolved.empty_start);
+        assert!(resolved.start.is_none());
+        let mut request = PublishRequest::new(
+            "req-later-start",
+            legacy.head().expected(),
+            legacy.stage("later.blend", b"later"),
+            json!({ "kind": "later" }),
+            empty_inspection(),
+        );
+        request.start = Some(StartEvidence::External {
+            detail: "external".into(),
+        });
+        expect_err(legacy.store.publish(&lock, request), "INVALID_START");
+    }
+
+    #[test]
+    fn pure_import_history_resolves_in_parent_order_with_its_start_evidence() {
+        let h = Harness::new("import");
+        let lock = h.lock();
+        h.store
+            .mark_fresh_empty(&lock, &empty_fingerprint(&empty_inspection()))
+            .unwrap();
+        let start = h
+            .store
+            .baseline_start(
+                &lock,
+                &empty_inspection(),
+                &empty_fingerprint(&empty_inspection()),
+            )
+            .unwrap();
+        let mut request = PublishRequest::new(
+            "req-base",
+            ExpectedHead::initial(),
+            h.stage("base.blend", b"base"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.gaps = start.gaps;
+        request.start = Some(start.evidence);
+        let base = h.store.publish(&lock, request).unwrap();
+        drop(lock);
+        let import_operation = json!({
+            "kind": "import",
+            "version": 1,
+            "params": {
+                "action": "import",
+                "path": "/assets/chair.glb",
+                "labels": { "Seat": "Cushion" },
+            },
+        });
+        let imported = h
+            .publish_with_expected(
+                "req-import",
+                base.head.expected(),
+                b"imported",
+                import_operation.clone(),
+            )
+            .unwrap();
+        assert!(imported.revision.gaps.is_empty());
+        let lock = h.lock();
+        let resolved = h
+            .store
+            .resolve_history(&lock, HistorySource::branch("main"))
+            .unwrap();
+        assert_eq!(resolved.tip, "rev-000002");
+        assert_eq!(ids(&resolved.records), vec!["rev-000001", "rev-000002"]);
+        assert!(resolved.empty_start);
+        assert_eq!(resolved.records[1].operation, import_operation);
+        assert!(resolved.records[1].start.is_none());
+        drop(lock);
+
+        let external = Harness::new("import-external");
+        let lock = external.lock();
+        external
+            .store
+            .mark_external_scene(&lock, "Opened /assets/chair.blend")
+            .unwrap();
+        let start = external
+            .store
+            .baseline_start(
+                &lock,
+                &empty_inspection(),
+                &empty_fingerprint(&empty_inspection()),
+            )
+            .unwrap();
+        let mut request = PublishRequest::new(
+            "req-base",
+            ExpectedHead::initial(),
+            external.stage("base.blend", b"base"),
+            json!({ "kind": "baseline" }),
+            empty_inspection(),
+        );
+        request.gaps = start.gaps;
+        request.start = Some(start.evidence);
+        let base = external.store.publish(&lock, request).unwrap();
+        drop(lock);
+        external
+            .publish_with_expected(
+                "req-import",
+                base.head.expected(),
+                b"imported",
+                import_operation.clone(),
+            )
+            .unwrap();
+        let lock = external.lock();
+        let resolved = external
+            .store
+            .resolve_history(&lock, HistorySource::branch("main"))
+            .unwrap();
+        assert_eq!(ids(&resolved.records), vec!["rev-000001", "rev-000002"]);
+        assert!(!resolved.empty_start);
+        assert_eq!(resolved.start.as_ref().unwrap().kind(), "external");
+        assert_eq!(resolved.records[1].operation, import_operation);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_keeps_pending_evidence_and_recovers_from_publish_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Harness::new("recover");
+        let first = h
+            .publish("req-base", b"base", json!({ "kind": "baseline" }))
+            .unwrap();
+        let lock = h.lock();
+        let intent = RequestIntent {
+            request_id: "req-edit".into(),
+            expected: first.head.expected(),
+            operation: json!({ "kind": "edit" }),
+            gaps: vec![],
+            started_at_unix_ms: 1,
+        };
+        h.store.write_intent(&intent).unwrap();
+        let intent_path = h.store.intent_path("req-edit");
+        let intent_bytes = fs::read(&intent_path).unwrap();
+
+        let missing = h.home.path().join("missing.blend");
+        let request = PublishRequest::new(
+            "req-edit",
+            first.head.expected(),
+            missing,
+            json!({ "kind": "sync" }),
+            json!({ "parts": [] }),
+        );
+        expect_err(h.store.reconcile(&lock, request), "NOT_FOUND");
+        assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+        assert_eq!(h.store.pending_requests().unwrap().len(), 1);
+        assert_eq!(h.head().sequence, 1);
+
+        let staged = h.stage("sync.blend", b"sync-blend");
+        let head_backup = fs::read(h.store.head_path()).unwrap();
+        fs::create_dir_all(h.store.blends_dir()).unwrap();
+        fs::create_dir_all(h.store.records_dir()).unwrap();
+        let mut permissions = fs::metadata(h.store.root()).unwrap().permissions();
+        permissions.set_mode(0o555);
+        fs::set_permissions(h.store.root(), permissions).unwrap();
+        let mut request = PublishRequest::new(
+            "req-edit",
+            first.head.expected(),
+            staged,
+            json!({ "kind": "sync" }),
+            json!({ "parts": [] }),
+        );
+        request.gaps = vec![Gap::native("Unrecorded session changes")];
+        let err = expect_err(h.store.reconcile(&lock, request.clone()), "IO_ERROR");
+        assert_eq!(err.exit_code, EXIT_ERROR);
+        let mut permissions = fs::metadata(h.store.root()).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(h.store.root(), permissions).unwrap();
+        assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+        assert!(h.store.record_path("rev-000002").exists());
+        assert!(h.store.blend_file_path("rev-000002").exists());
+        assert_eq!(fs::read(h.store.head_path()).unwrap(), head_backup);
+        assert_eq!(h.store.pending_requests().unwrap().len(), 1);
+        assert_eq!(h.head().sequence, 1);
+        let recovered = h.store.reconcile(&lock, request.clone()).unwrap();
+        assert!(!recovered.deduplicated);
+        assert_eq!(recovered.revision.revision, "rev-000002-2");
+        assert_eq!(recovered.revision.parent.as_deref(), Some("rev-000001"));
+        assert_eq!(recovered.revision.request_id, "req-edit");
+        assert_eq!(recovered.head.sequence, 2);
+        assert!(h.store.pending_requests().unwrap().is_empty());
+        assert!(!intent_path.exists());
+        expect_err(h.store.revision("rev-000002"), "REVISION_NOT_FOUND");
+        assert_eq!(
+            h.store.revision("rev-000002-2").unwrap().operation["kind"],
+            "sync"
+        );
+
+        h.store.write_intent(&intent).unwrap();
+        let mut retry = PublishRequest::new(
+            "req-edit",
+            recovered.head.expected(),
+            h.home.path().join("missing-again.blend"),
+            json!({ "kind": "sync" }),
+            json!({ "parts": [] }),
+        );
+        retry.gaps = vec![Gap::native("Unrecorded session changes")];
+        let dedup = h.store.reconcile(&lock, retry).unwrap();
+        assert!(dedup.deduplicated);
+        assert_eq!(dedup.revision.revision, "rev-000002-2");
+        assert_eq!(dedup.head.sequence, 2);
+        assert!(!intent_path.exists());
+        expect_err(h.store.reconcile(&lock, request), "NOT_PENDING");
     }
 }

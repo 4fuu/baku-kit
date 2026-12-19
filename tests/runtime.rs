@@ -1568,3 +1568,527 @@ fn release_gate_real_background_jobs_timeout_cancel_isolation_and_lock() {
     real_session(&home, "jobs", &["session", "close"]);
     real_session(&home, "other", &["session", "close"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn history_selection_and_empty_start_evidence_with_fake_baku() {
+    let temp = TempDir::new("history-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[]}'
+    ;;
+  *" script.run "*)
+    printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [("FAKE_SNAP", snaps.to_str().unwrap())];
+
+    fake_ok(
+        &home,
+        &["--json", "--session", "fresh", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let branched = fake_ok(
+        &home,
+        &["--json", "--session", "fresh", "branch", "alt"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(branched["data"]["branch"], "alt");
+    assert_eq!(branched["data"]["sequence"], 2);
+
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "fresh", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history["data"]["empty_start"], true);
+    assert_eq!(history["data"]["start"]["kind"], "empty");
+    assert_eq!(history["data"]["start"]["source"], "session.reset");
+    assert_eq!(
+        history["data"]["start"]["inspection"]["parts"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        history["data"]["ancestry"][0]["operation"]["kind"],
+        "baseline"
+    );
+    assert_eq!(history["data"]["ancestry"][0]["recorded"], true);
+
+    let selected = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "fresh",
+            "history",
+            "--branch",
+            "main",
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(selected["data"]["source"]["kind"], "branch");
+    assert_eq!(selected["data"]["source"]["name"], "main");
+    assert_eq!(selected["data"]["tip"], "rev-000001");
+    assert_eq!(selected["data"]["branch"], "main");
+    assert_eq!(selected["data"]["empty_start"], true);
+    assert_eq!(selected["data"]["ancestry"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["data"]["workspace"]["branch"], "alt");
+    assert_eq!(selected["data"]["workspace"]["sequence"], 2);
+
+    let selected_revision = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "fresh",
+            "history",
+            "--revision",
+            "rev-000001",
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(selected_revision["data"]["source"]["kind"], "revision");
+    assert_eq!(selected_revision["data"]["tip"], "rev-000001");
+    assert_eq!(selected_revision["data"]["branch"], Value::Null);
+    assert_eq!(selected_revision["data"]["workspace"]["branch"], "alt");
+
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "fresh",
+            "history",
+            "--branch",
+            "missing",
+        ],
+        None,
+        &fake,
+        &envs,
+        3,
+        "BRANCH_NOT_FOUND",
+    );
+
+    let external_blend = temp.path().join("external.blend");
+    fs::write(&external_blend, b"external").unwrap();
+    fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "external",
+            "session",
+            "open",
+            external_blend.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    fake_ok(
+        &home,
+        &["--json", "--session", "external", "branch", "alt"],
+        None,
+        &fake,
+        &envs,
+    );
+    let external = fake_ok(
+        &home,
+        &["--json", "--session", "external", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(external["data"]["empty_start"], false);
+    assert_eq!(external["data"]["start"]["kind"], "external");
+    assert_eq!(external["data"]["ancestry"][0]["recorded"], false);
+    assert_eq!(
+        external["data"]["ancestry"][0]["gaps"][0]["kind"],
+        "external"
+    );
+
+    fake_ok(
+        &home,
+        &["--json", "--session", "scripted", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let noop = write_file(temp.path(), "noop.js", "return 1;");
+    fake_ok(
+        &home,
+        &["--json", "--session", "scripted", "script", &noop],
+        None,
+        &fake,
+        &envs,
+    );
+    fake_ok(
+        &home,
+        &["--json", "--session", "scripted", "branch", "alt"],
+        None,
+        &fake,
+        &envs,
+    );
+    let scripted = fake_ok(
+        &home,
+        &["--json", "--session", "scripted", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(scripted["data"]["empty_start"], false);
+    assert_eq!(scripted["data"]["start"]["kind"], "insufficient");
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_scene_claim_rejects_native_edit_and_other_empty_blend() {
+    let temp = TempDir::new("claim-real");
+    let home = temp.path();
+    let _cleanup = Cleanup::new(
+        home,
+        &[
+            "claim-normal",
+            "claim-native",
+            "claim-opened",
+            "claim-source",
+        ],
+    );
+    let ba = pinned_ba();
+    let runtime = home.join("runtime");
+    let raw_ba = |session: &str, args: &[&str]| {
+        let output = Command::new(ba)
+            .arg("--runtime-dir")
+            .arg(&runtime)
+            .arg("--session")
+            .arg(session)
+            .args(args)
+            .env("BAKU_GPU", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "raw ba {session} {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    real_session(home, "claim-normal", &["session", "reset"]);
+    real_session(home, "claim-normal", &["branch", "fresh"]);
+    let normal = real_session(home, "claim-normal", &["history"]);
+    let normal = &normal["data"];
+    assert_eq!(normal["start"]["kind"], "empty");
+    assert_eq!(normal["empty_start"], true);
+    assert_eq!(normal["ancestry"][0]["recorded"], true);
+
+    real_session(home, "claim-native", &["session", "reset"]);
+    assert_eq!(
+        real_session(home, "claim-native", &["inspect"])["data"]["parts"],
+        serde_json::json!([])
+    );
+    raw_ba(
+        "claim-native",
+        &[
+            "script.run",
+            "--code",
+            r#"C.scene["bk_unrecorded"] = 1; return {};"#,
+        ],
+    );
+    real_session(home, "claim-native", &["branch", "from-native"]);
+    let native = real_session(home, "claim-native", &["history"]);
+    let native = &native["data"];
+    assert_eq!(native["start"]["kind"], "insufficient");
+    assert_eq!(native["empty_start"], false);
+    assert_eq!(native["ancestry"][0]["recorded"], false);
+    assert_eq!(native["ancestry"][0]["gaps"][0]["kind"], "external");
+
+    raw_ba(
+        "claim-source",
+        &["session.reset", "--width", "64", "--height", "64"],
+    );
+    let other_empty = temp.path().join("other-empty.blend");
+    raw_ba(
+        "claim-source",
+        &["session.save", "--path", other_empty.to_str().unwrap()],
+    );
+    real_session(home, "claim-opened", &["session", "reset"]);
+    raw_ba(
+        "claim-opened",
+        &["session.open", "--path", other_empty.to_str().unwrap()],
+    );
+    real_session(home, "claim-opened", &["branch", "from-opened"]);
+    let opened = real_session(home, "claim-opened", &["history"]);
+    let opened = &opened["data"];
+    assert_eq!(opened["start"]["kind"], "insufficient");
+    assert_eq!(opened["empty_start"], false);
+    assert_eq!(opened["ancestry"][0]["recorded"], false);
+    assert_eq!(opened["ancestry"][0]["gaps"][0]["kind"], "external");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_reconcile_keeps_pending_across_failed_capture_and_recovers_with_fake_baku() {
+    let temp = TempDir::new("reconcile-fake");
+    let home = temp.path().join("home");
+    let store = home.join("scenes").join("rec");
+    fs::create_dir_all(store.join("blends")).unwrap();
+    fs::create_dir_all(store.join("records")).unwrap();
+    fs::create_dir_all(store.join("intents")).unwrap();
+    fs::write(store.join("blends/rev-000001.blend"), b"seed!").unwrap();
+    let head = serde_json::json!({
+        "schema": "bk.history.head/1",
+        "session": "rec",
+        "branch": "main",
+        "head": "rev-000001",
+        "sequence": 1,
+        "branches": { "main": "rev-000001" },
+        "requests": { "req-base": "rev-000001" }
+    });
+    fs::write(
+        store.join("head.json"),
+        serde_json::to_vec_pretty(&head).unwrap(),
+    )
+    .unwrap();
+    let record = serde_json::json!({
+        "schema": "bk.history.revision/1",
+        "session": "rec",
+        "revision": "rev-000001",
+        "parent": null,
+        "branch": "main",
+        "sequence": 1,
+        "request_id": "req-base",
+        "base": { "branch": "main", "head": null, "sequence": 0 },
+        "blend": "blends/rev-000001.blend",
+        "blend_bytes": 5,
+        "operation": { "kind": "baseline" },
+        "inspection": {
+            "parts": [{ "id": "seat" }],
+            "bounds": { "min": [0, 0, 0], "max": [1, 1, 1] },
+            "dimensions": [1, 1, 1],
+            "triangles": 12,
+            "complete": true,
+            "scale": 1.0,
+            "duplicate_ids": []
+        },
+        "gaps": [],
+        "recorded_at_unix_ms": 1
+    });
+    fs::write(
+        store.join("records/rev-000001.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    let intent_path = store.join("intents/req-edit.json");
+    let intent = serde_json::json!({
+        "schema": "bk.history.intent/1",
+        "session": "rec",
+        "request_id": "req-edit",
+        "expected": { "branch": "main", "head": "rev-000001", "sequence": 1 },
+        "operation": { "kind": "edit", "version": 1, "params": {} },
+        "gaps": [],
+        "started_at_unix_ms": 1
+    });
+    fs::write(&intent_path, serde_json::to_vec_pretty(&intent).unwrap()).unwrap();
+    let intent_bytes = fs::read(&intent_path).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+case " $* " in
+  *" script.run "*)
+    printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+    ;;
+  *" snapshot.save "*)
+    case "${SNAP_MODE:-ok}" in
+      fail)
+        printf '%s\n' '{"ok":false,"error":{"code":"SNAPSHOT_FAILED","message":"injected snapshot failure","details":{"rolled_back":false},"retryable":false}}'
+        exit 1
+        ;;
+      uncertain)
+        printf '%s\n' '{"ok":false,"error":{"code":"CONNECTION_ERROR","message":"daemon closed the socket before responding","details":{"session":"rec","command":"snapshot.save","retried":false},"retryable":false}}'
+        exit 1
+        ;;
+      ok)
+        mkdir -p "$FAKE_SNAP"
+        f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+        printf 'snapshot-bytes' > "$f"
+        printf '{"path":"%s"}\n' "$f"
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let snap_envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("SNAP_MODE", "fail"),
+    ];
+    let failed = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "rec",
+            "sync",
+            "--reconcile",
+            "req-edit",
+        ],
+        None,
+        &fake,
+        &snap_envs,
+        1,
+        "SNAPSHOT_FAILED",
+    );
+    assert_eq!(failed["commit"]["state"], "none");
+    assert!(failed["error"]["fix_hint"]
+        .as_str()
+        .unwrap()
+        .contains("pending request 'req-edit' was kept"));
+    assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+    let pending_history = fake_ok(
+        &home,
+        &["--json", "--session", "rec", "history"],
+        None,
+        &fake,
+        &[],
+    );
+    assert_eq!(
+        pending_history["data"]["pending"][0]["request_id"],
+        "req-edit"
+    );
+
+    let uncertain = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "rec",
+            "sync",
+            "--reconcile",
+            "req-edit",
+        ],
+        None,
+        &fake,
+        &[
+            ("FAKE_SNAP", snaps.to_str().unwrap()),
+            ("SNAP_MODE", "uncertain"),
+        ],
+        7,
+        "CONNECTION_ERROR",
+    );
+    assert_eq!(uncertain["error"]["uncertain"], true);
+    assert_eq!(uncertain["commit"]["state"], "uncertain");
+    assert_eq!(fs::read(&intent_path).unwrap(), intent_bytes);
+
+    let unknown = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "rec",
+            "sync",
+            "--reconcile",
+            "not-pending",
+        ],
+        None,
+        &fake,
+        &[
+            ("FAKE_SNAP", snaps.to_str().unwrap()),
+            ("SNAP_MODE", "fail"),
+        ],
+        5,
+        "NOT_PENDING",
+    );
+    assert_eq!(
+        unknown["error"]["message"],
+        "Check `bk history` for the pending request ID"
+    );
+    assert_eq!(unknown["error"]["details"]["request_id"], "not-pending");
+
+    let recovered = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "rec",
+            "sync",
+            "--reconcile",
+            "req-edit",
+        ],
+        None,
+        &fake,
+        &[("FAKE_SNAP", snaps.to_str().unwrap()), ("SNAP_MODE", "ok")],
+    );
+    assert_eq!(recovered["data"]["head"], "rev-000002");
+    assert_eq!(recovered["data"]["sequence"], 2);
+    assert_eq!(
+        recovered["data"]["missing_ids"],
+        serde_json::json!(["seat"])
+    );
+    assert_eq!(recovered["data"]["duplicate_ids"], serde_json::json!([]));
+    assert!(!intent_path.exists());
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "rec", "history"],
+        None,
+        &fake,
+        &[],
+    );
+    assert_eq!(history["data"]["pending"], serde_json::json!([]));
+    assert_eq!(history["data"]["ancestry"].as_array().unwrap().len(), 2);
+    assert_eq!(history["data"]["ancestry"][1]["operation"]["kind"], "sync");
+    assert_eq!(history["data"]["ancestry"][1]["parent"], "rev-000001");
+    assert_eq!(history["data"]["ancestry"][1]["recorded"], false);
+
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "rec",
+            "sync",
+            "--reconcile",
+            "req-edit",
+        ],
+        None,
+        &fake,
+        &[
+            ("FAKE_SNAP", snaps.to_str().unwrap()),
+            ("SNAP_MODE", "fail"),
+        ],
+        5,
+        "NOT_PENDING",
+    );
+}
