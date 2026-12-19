@@ -1,7 +1,12 @@
 //! Dedicated codegen tests. Real Baku 0.7.5 execution tests live in codegen_baku.rs
 //! behind the same codegen module so this file stays fast and deterministic.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::result_large_err,
+    clippy::too_many_arguments
+)]
 
 use serde_json::{json, Value};
 use std::fs;

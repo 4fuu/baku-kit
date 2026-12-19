@@ -4,7 +4,12 @@
 //! with the real `ba` executable, and compare source vs generated scenes. When
 //! Baku 0.7.5 is not installed the tests print a skip notice and pass.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::result_large_err,
+    clippy::too_many_arguments
+)]
 
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

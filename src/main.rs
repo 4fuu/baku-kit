@@ -1,5 +1,11 @@
 #![allow(clippy::result_large_err)]
 
+#[allow(
+    dead_code,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::too_many_arguments
+)]
+mod codegen;
 mod compare;
 pub mod history;
 pub mod images;

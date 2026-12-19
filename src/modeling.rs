@@ -7,7 +7,7 @@ use crate::runtime::{
     adapter::BaAdapter,
     commands::{inspect_scene, script_result, sync_mutation, sync_read, with_session},
     io_error, parse_json_object,
-    protocol::{commit_state, BkError, CommandResult},
+    protocol::{commit_state, BkError, CommandResult, EXIT_NOT_FOUND, EXIT_UNCERTAIN},
     resolve_existing_path, resolve_output_path, Config, WriterLock,
 };
 use clap::Subcommand;
@@ -136,6 +136,31 @@ pub enum Model {
         #[arg(long)]
         reconcile: Option<String>,
     },
+    /// Generate a standalone Psychoscript from a committed branch or revision
+    #[command(
+        after_help = "Resolve the branch or revision under the writer lock without switching workspace or opening the scene. Writes no file when there is no script to generate. Examples:\n  bk codegen main --out chair.js\n  bk codegen rev-000003 --out vase.js --force"
+    )]
+    Codegen {
+        /// Branch name or committed revision ID to resolve
+        variant: String,
+        /// Script output path (refuses existing files unless --force)
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing output file deliberately
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run a trusted Psychoscript file against the live scene as one non-replayable revision
+    #[command(
+        after_help = "The script's directory is its root and --set values are passed as params for this run only. Running a script is trusted execution and is recorded as an unsupported, non-replayable revision. Examples:\n  bk run chair.js\n  bk run chair.js --set seat_width=50cm"
+    )]
+    Run {
+        /// Psychoscript file path
+        path: PathBuf,
+        /// Parameter override as name=value; repeat for several parameters
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+    },
     /// Create and switch to an editable branch from a revision (default: current)
     Branch {
         name: String,
@@ -151,7 +176,10 @@ pub enum Model {
 impl Model {
     pub fn is_read_only(&self) -> bool {
         match self {
-            Self::History { .. } | Self::Select { .. } | Self::Picking { .. } => true,
+            Self::History { .. }
+            | Self::Select { .. }
+            | Self::Picking { .. }
+            | Self::Codegen { .. } => true,
             Self::Parts { op, part, .. } => op == "library" && part == "list",
             _ => false,
         }
@@ -171,6 +199,8 @@ impl Model {
             Self::Label { .. } => "label",
             Self::History { .. } => "history",
             Self::Sync { .. } => "sync",
+            Self::Codegen { .. } => "codegen",
+            Self::Run { .. } => "run",
             Self::Branch { .. } => "branch",
             Self::Switch { .. } => "switch",
             Self::Undo { .. } => "undo",
@@ -1068,6 +1098,102 @@ impl Scene<'_> {
         Ok(out)
     }
 
+    fn run_script(&self, head: &Head, script_path: &Path, params: Value) -> Result<Value, BkError> {
+        let root = script_path
+            .parent()
+            .ok_or_else(|| BkError::usage("INVALID_PATH", "Script path has no parent directory"))?;
+        let operation = json!({
+            "kind": "script",
+            "version": 1,
+            "params": {
+                "path": script_path.display().to_string(),
+                "overrides": params.clone(),
+            },
+        });
+        let gaps = vec![Gap::native(
+            "Trusted Psychoscript execution is not a replayable modeling operation",
+        )];
+        let id = request_id();
+        let mut begin = BeginRequest::new(&id, head.expected(), operation.clone());
+        begin.gaps = gaps.clone();
+        self.store.begin_request(&self.lock, begin)?;
+        let reply = match sync_mutation(
+            self.adapter,
+            self.session,
+            "script.run",
+            json!({
+                "path": script_path.display().to_string(),
+                "root": root.display().to_string(),
+                "params": params,
+            }),
+            true,
+        ) {
+            Ok(value) => value,
+            Err(mut error) => {
+                if matches!(
+                    error.code.as_str(),
+                    "VALIDATION_ERROR"
+                        | "PARSE_ERROR"
+                        | "UNKNOWN_COMMAND"
+                        | "NOT_FOUND"
+                        | "SESSION_NOT_RUNNING"
+                ) {
+                    self.store.discard_intent(&self.lock, &id)?;
+                    if error.commit.is_none() {
+                        error.commit = Some(commit_state("none"));
+                    }
+                    return Err(error);
+                }
+                let rolled_back = error
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("rolled_back"))
+                    .and_then(Value::as_bool);
+                if rolled_back == Some(true) {
+                    self.store.discard_intent(&self.lock, &id)?;
+                    error.commit = Some(commit_state("rolled_back"));
+                    return Err(error);
+                }
+                if rolled_back == Some(false) {
+                    error.commit = Some(commit_state("partial"));
+                } else {
+                    error.uncertain = true;
+                    error.exit_code = EXIT_UNCERTAIN;
+                    error.commit = Some(commit_state("uncertain"));
+                }
+                error.fix_hint = Some(format!(
+                    "Do not repeat the script run. Check `bk history` and `bk inspect`; if pending, confirm the session is idle and run `bk sync --reconcile {id}`."
+                ));
+                return Err(error);
+            }
+        };
+        let uncertain = |err: BkError| {
+            BkError::uncertain(
+                "PUBLICATION_UNCERTAIN",
+                format!(
+                    "The script ran but publication could not be confirmed: {}",
+                    err.message
+                ),
+            )
+            .with_commit(commit_state("uncertain"))
+            .fix_hint(format!(
+                "Do not repeat the script run. Check `bk history` and `bk inspect`. If pending, run `bk sync --reconcile {id}` to keep the live scene."
+            ))
+        };
+        let result = script_result(reply).map_err(uncertain)?;
+        let (dimensions, next) = (|| {
+            let inspection = inspect_scene(self.adapter, self.session)?;
+            let dimensions = inspection["dimensions"].clone();
+            let next = self.capture(head, operation, inspection, gaps, None, &id)?;
+            Ok((dimensions, next))
+        })()
+        .map_err(uncertain)?;
+        let mut out = status(&next);
+        out["result"] = result;
+        out["dimensions"] = dimensions;
+        Ok(out)
+    }
+
     fn check_out(&self, head: &Head, command: Model) -> Result<Value, BkError> {
         let expected = head.expected();
         let next = match command {
@@ -1154,6 +1280,34 @@ impl Scene<'_> {
         }
         if let Model::Picking { action, options } = &command {
             return self.picking(action, options, head.sequence);
+        }
+        if let Model::Codegen {
+            variant,
+            out,
+            force,
+        } = &command
+        {
+            let resolved = self.store.resolve_history_name(&self.lock, variant)?;
+            let outcome = crate::codegen::generate_with_context(
+                &resolved.records,
+                resolved.empty_start,
+                resolved.branch.as_deref(),
+            );
+            let out_path = resolve_output_path(self.config, out)?;
+            let written = outcome.script.is_some();
+            if let Some(script) = outcome.script.as_deref() {
+                crate::codegen::write_script(&out_path, script, *force)?;
+            }
+            return Ok(json!({
+                "variant": variant,
+                "source": {"kind": resolved.source.kind(), "name": resolved.source.name()},
+                "branch": resolved.branch,
+                "tip": resolved.tip,
+                "empty_start": resolved.empty_start,
+                "out": if written { json!(out_path.display().to_string()) } else { Value::Null },
+                "written": written,
+                "report": outcome.report,
+            }));
         }
         if let Model::Parts { op, part, options } = &command {
             if op == "library" && part == "list" {
@@ -1435,13 +1589,27 @@ impl Scene<'_> {
                 let params = json!({"action":"label","labels":labels(&spec)?});
                 self.edit(&baseline(&head)?, kind, glb, params)
             }
+            Model::Run { path, set } => {
+                let script_path = resolve_existing_path(&path)?;
+                if !script_path.is_file() {
+                    return Err(BkError::new(
+                        "NOT_FOUND",
+                        format!("Script file not found: {}", path.display()),
+                        EXIT_NOT_FOUND,
+                    )
+                    .fix_hint("Check the script path and retry."));
+                }
+                let overrides = crate::codegen::parse_overrides(&set)?;
+                self.run_script(&baseline(&head)?, &script_path, Value::Object(overrides))
+            }
             Model::Switch { .. } | Model::Branch { .. } | Model::Undo { .. } => {
                 self.check_out(&baseline(&head)?, command)
             }
             Model::History { .. }
             | Model::Sync { .. }
             | Model::Select { .. }
-            | Model::Picking { .. } => {
+            | Model::Picking { .. }
+            | Model::Codegen { .. } => {
                 unreachable!()
             }
         }
