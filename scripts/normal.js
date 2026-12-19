@@ -22,7 +22,11 @@ const BK_GEOMETRY_REL_AREA_EPS = 1e-12;
 const BK_MAX_ISLAND_SAMPLES = 4;
 const BK_MAX_READBACK_SAMPLES = 24;
 const BK_RAY_EPS = 1e-7;
-const BK_NORMAL_TOLERANCE = 0.02;
+const BK_NORMAL_TOLERANCE = 0.0005;
+const BK_TRANSMIT_COLOR = [0.2, 0.4, 0.8];
+const BK_TRANSMIT_TOLERANCE = 0.0005;
+const BK_NEIGHBOR_RISK_EPS = 1e-9;
+const BK_RAY_TIE_EPS = 1e-12;
 const bkFloat32Scratch = new Float32Array(1);
 const bkFloat32BitScratch = new Uint32Array(bkFloat32Scratch.buffer);
 
@@ -495,6 +499,53 @@ function bkValidateNoShapeKeys(ob, partId, role) {
       " shape key(s); the normal sample bakes only static meshes without shape keys",
     "Remove shape keys or freeze a clean evaluated static mesh before normal baking",
     { role: role, part: partId, count: blocks.length, key_blocks: blocks, shape_keys_present: true, reason: "shape_keys_present" });
+}
+
+function bkValidateShading(ob, partId, role) {
+  const me = ob.data;
+  const reasons = [];
+  let smoothCount = 0;
+  let sharpEdgeCount = 0;
+  let customNormals = false;
+  let customNormalError = null;
+  for (let i = 0; i < me.polygons.length; i++) {
+    let smooth = false;
+    try { smooth = me.polygons[i].use_smooth === true; } catch (err) { smooth = false; }
+    if (smooth) smoothCount++;
+  }
+  for (let i = 0; i < me.edges.length; i++) {
+    let sharp = false;
+    try { sharp = me.edges[i].use_edge_sharp === true; } catch (err) { sharp = false; }
+    if (sharp) sharpEdgeCount++;
+  }
+  try {
+    customNormals = me.has_custom_normals === true;
+  } catch (err) {
+    customNormalError = String(err && err.message ? err.message : err);
+  }
+  if (smoothCount > 0) reasons.push("smooth_shading");
+  if (sharpEdgeCount > 0) reasons.push("sharp_edges");
+  if (customNormals) reasons.push("custom_normals");
+  if (customNormalError !== null) reasons.push("custom_normals_unreadable");
+  const report = {
+    role: role,
+    part: partId,
+    object: ob.name,
+    supported: reasons.length === 0,
+    flat_shaded_only: true,
+    smooth_face_count: smoothCount,
+    sharp_edge_count: sharpEdgeCount,
+    custom_normals: customNormalError !== null ? null : customNormals,
+    custom_normals_error: customNormalError,
+    reasons: reasons
+  };
+  if (reasons.length > 0) {
+    throw bkFail("UNSUPPORTED_SHADING",
+      role + " '" + partId + "' cannot be modeled accurately by the first normal sample: " + reasons.join(", "),
+      "Use flat-shaded static target and source meshes with no sharp edges, split normals or custom normals; the first version rejects smooth/split/custom shading",
+      report);
+  }
+  return report;
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,16 +1081,16 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, evaluatedWorldMa
     const x = localCoords[3 * vi], y = localCoords[3 * vi + 1], z = localCoords[3 * vi + 2];
     const m = evaluatedWorldMatrix;
     return [
-      m[0] * x + m[4] * y + m[8] * z + m[12],
-      m[1] * x + m[5] * y + m[9] * z + m[13],
-      m[2] * x + m[6] * y + m[10] * z + m[14]
+      m[0] * x + m[1] * y + m[2] * z + m[3],
+      m[4] * x + m[5] * y + m[6] * z + m[7],
+      m[8] * x + m[9] * y + m[10] * z + m[11]
     ];
   }
   function worldNormalFromLocal(nx, ny, nz) {
     const m = evaluatedWorldMatrix;
-    const x = m[0] * nx + m[4] * ny + m[8] * nz;
-    const y = m[1] * nx + m[5] * ny + m[9] * nz;
-    const z = m[2] * nx + m[6] * ny + m[10] * nz;
+    const x = m[0] * nx + m[1] * ny + m[2] * nz;
+    const y = m[4] * nx + m[5] * ny + m[6] * nz;
+    const z = m[8] * nx + m[9] * ny + m[10] * nz;
     const len = Math.sqrt(x * x + y * y + z * z) || 1;
     return [x / len, y / len, z / len];
   }
@@ -1852,16 +1903,16 @@ function bkVNorm(a) {
 }
 function bkVWorldPoint(m, x, y, z) {
   return [
-    m[0] * x + m[4] * y + m[8] * z + m[12],
-    m[1] * x + m[5] * y + m[9] * z + m[13],
-    m[2] * x + m[6] * y + m[10] * z + m[14]
+    m[0] * x + m[1] * y + m[2] * z + m[3],
+    m[4] * x + m[5] * y + m[6] * z + m[7],
+    m[8] * x + m[9] * y + m[10] * z + m[11]
   ];
 }
 function bkVWorldDir(m, x, y, z) {
   return bkVNorm([
-    m[0] * x + m[4] * y + m[8] * z,
-    m[1] * x + m[5] * y + m[9] * z,
-    m[2] * x + m[6] * y + m[10] * z
+    m[0] * x + m[1] * y + m[2] * z,
+    m[4] * x + m[5] * y + m[6] * z,
+    m[8] * x + m[9] * y + m[10] * z
   ]);
 }
 
@@ -2057,6 +2108,13 @@ function bkEncodeNormal(nt, greenChannel) {
   ];
 }
 
+function bkHitBetter(t, key, bestT, bestKey) {
+  if (bestT === null) return true;
+  if (t < bestT - BK_RAY_TIE_EPS) return true;
+  if (Math.abs(t - bestT) <= BK_RAY_TIE_EPS && key < bestKey) return true;
+  return false;
+}
+
 function bkProjectPixel(uvReport, tr, i, j, ctx) {
   const resolution = uvReport.resolution;
   const pu = (i + 0.5) / resolution, pv = (j + 0.5) / resolution;
@@ -2070,7 +2128,7 @@ function bkProjectPixel(uvReport, tr, i, j, ctx) {
     face: tr.poly, triangle: tr.ti
   };
   if (Math.abs(denom) <= 1e-20) {
-    return { category: "invalid_target_barycentric", base: base };
+    return { category: "invalid_target_barycentric", base: base, neighbor_risk: null };
   }
   const w0 = ((v1 - v2) * (pu - u2) + (u2 - u1) * (pv - v2)) / denom;
   const w1 = ((v2 - v0) * (pu - u2) + (u0 - u2) * (pv - v2)) / denom;
@@ -2083,61 +2141,71 @@ function bkProjectPixel(uvReport, tr, i, j, ctx) {
   const O = bkVAddScaled(P, N, ctx.cageExtrusion);
   const D = bkVScale(N, -1);
   const maxD = ctx.maxRayDistance;
-  let best = null;
+  let bestSource = null;
+  let bestSourceKey = 0;
   for (let st = 0; st < ctx.sourceTriangles.length; st++) {
     const tri = ctx.sourceTriangles[st];
     const hit = bkRayTriangle(O, D, tri);
     if (!hit || hit.t > maxD + 1e-9) continue;
-    if (!best || hit.t < best.t) best = { t: hit.t, u: hit.u, v: hit.v, tri: tri, kind: "source" };
+    if (bkHitBetter(hit.t, st, bestSource ? bestSource.t : null, bestSourceKey)) {
+      bestSource = { t: hit.t, u: hit.u, v: hit.v, tri: tri };
+      bestSourceKey = st;
+    }
   }
+  let bestNeighbor = null;
+  let bestNeighborKey = 0;
   for (let nt = 0; nt < ctx.neighborTriangles.length; nt++) {
     const item = ctx.neighborTriangles[nt];
     const hit = bkRayTriangle(O, D, item.tri);
     if (!hit || hit.t > maxD + 1e-9) continue;
-    if (!best || hit.t < best.t - 1e-12) {
-      best = { t: hit.t, u: hit.u, v: hit.v, tri: item.tri, kind: "neighbor", neighbor: item };
+    if (bkHitBetter(hit.t, nt, bestNeighbor ? bestNeighbor.t : null, bestNeighborKey)) {
+      bestNeighbor = { t: hit.t, u: hit.u, v: hit.v, tri: item.tri, item: item };
+      bestNeighborKey = nt;
     }
   }
-  if (!best) {
+  let neighborRisk = null;
+  if (bestNeighbor !== null && (bestSource === null || bestNeighbor.t < bestSource.t - BK_NEIGHBOR_RISK_EPS)) {
+    neighborRisk = {
+      risk: true,
+      neighbor_part: bestNeighbor.item.part,
+      neighbor_object: bestNeighbor.item.object,
+      neighbor_triangle: bestNeighbor.tri.triangle,
+      neighbor_hit_distance: bkClean(bestNeighbor.t),
+      source_hit_distance: bestSource ? bkClean(bestSource.t) : null
+    };
+  }
+  if (bestSource === null) {
     return {
       category: "empty_ray", base: base,
       origin: O, direction: D, max_ray_distance: maxD,
-      target_world_point: P, target_ray_normal: N
+      target_world_point: P, target_ray_normal: N,
+      neighbor_risk: neighborRisk
     };
   }
-  if (best.kind === "neighbor") {
-    return {
-      category: "neighbor_wrong_hit", base: base,
-      origin: O, direction: D, max_ray_distance: maxD,
-      hit_distance: best.t,
-      neighbor_part: best.neighbor.part,
-      neighbor_object: best.neighbor.object,
-      neighbor_triangle: best.neighbor.tri.triangle,
-      target_world_point: P, target_ray_normal: N
-    };
-  }
-  const src = best.tri;
+  const src = bestSource.tri;
   const facingDot = bVVDot(src.ng, D);
-  const hitPoint = bkVAdd(best.tri.p0, bkVAdd(bkVScale(bkVSub(best.tri.p1, best.tri.p0), best.u), bkVScale(bkVSub(best.tri.p2, best.tri.p0), best.v)));
-  const wS0 = 1 - best.u - best.v;
-  const shading = bkVNorm(bkVComb3(wS0, src.n0, best.u, src.n1, best.v, src.n2));
+  const hitPoint = bkVAdd(src.p0, bkVAdd(bkVScale(bkVSub(src.p1, src.p0), bestSource.u), bkVScale(bkVSub(src.p2, src.p0), bestSource.v)));
+  const wS0 = 1 - bestSource.u - bestSource.v;
+  const shading = bkVNorm(bkVComb3(wS0, src.n0, bestSource.u, src.n1, bestSource.v, src.n2));
   if (facingDot >= 0) {
     return {
       category: "source_backface_hit", base: base,
       origin: O, direction: D, max_ray_distance: maxD,
-      hit_distance: best.t,
+      hit_distance: bestSource.t,
       source_triangle: src.triangle,
       source_geometric_normal: src.ng,
       ray_direction: D,
       facing_dot: facingDot,
-      target_world_point: P, target_ray_normal: N
+      target_world_point: P, target_ray_normal: N,
+      neighbor_risk: neighborRisk
     };
   }
   const basis = bkComputeTangentBasis(tr);
   if (!basis) {
     return {
       category: "invalid_target_tangent_basis", base: base,
-      hit_distance: best.t
+      hit_distance: bestSource.t,
+      neighbor_risk: neighborRisk
     };
   }
   const ntWorld = [bVVDot(shading, basis.tangent), bVVDot(shading, basis.bitangent), bVVDot(shading, basis.normal)];
@@ -2146,7 +2214,7 @@ function bkProjectPixel(uvReport, tr, i, j, ctx) {
   return {
     category: "valid_source_hit", base: base,
     origin: O, direction: D, max_ray_distance: maxD,
-    hit_distance: best.t,
+    hit_distance: bestSource.t,
     hit_point: hitPoint,
     source_triangle: src.triangle,
     source_shading_normal_world: shading,
@@ -2156,27 +2224,64 @@ function bkProjectPixel(uvReport, tr, i, j, ctx) {
       handedness: basis.handedness
     },
     tangent_normal: ntNorm,
-    encoded: encoded
+    encoded: encoded,
+    neighbor_risk: neighborRisk
   };
 }
 
-function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p) {
+function bkIsTransmitHit(linear, pixelIndex) {
+  if (!linear) return false;
+  const o = pixelIndex * 4;
+  return Math.abs(linear[o] - BK_TRANSMIT_COLOR[0]) <= BK_TRANSMIT_TOLERANCE &&
+    Math.abs(linear[o + 1] - BK_TRANSMIT_COLOR[1]) <= BK_TRANSMIT_TOLERANCE &&
+    Math.abs(linear[o + 2] - BK_TRANSMIT_COLOR[2]) <= BK_TRANSMIT_TOLERANCE;
+}
+
+function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput) {
   const resolution = uvReport.resolution;
+  const pixelCount = resolution * resolution;
+  const strictExpected = uvReport.report.coverage.totals.strict_center_pixels;
+  const predData = {
+    strictPixels: new Int32Array(strictExpected),
+    strictCount: 0,
+    predValid: new Uint8Array(pixelCount),
+    predEncoded: new Float32Array(pixelCount * 3)
+  };
   const groups = uvReport.coveragePlan.groups;
   const groupRows = [];
   for (let gi = 0; gi < groups.length; gi++) {
     groupRows.push({
       island: groups[gi].island, slot: groups[gi].slot,
       total_rays: 0, valid_source_hits: 0, empty_rays: 0,
-      source_backface_hits: 0, neighbor_wrong_hits: 0
+      source_backface_hits: 0, invalid_predictions: 0,
+      neighbor_risk_rays: 0,
+      actual_hits: 0, actual_misses: 0, actual_mismatch_count: 0
     });
   }
   const totals = {
     total_rays: 0, valid_source_hits: 0, empty_rays: 0,
-    source_backface_hits: 0, neighbor_wrong_hits: 0
+    source_backface_hits: 0, invalid_predictions: 0
   };
   const examples = {
-    empty_rays: [], source_backface_hits: [], neighbor_wrong_hits: []
+    empty_rays: [], source_backface_hits: [], invalid_predictions: [],
+    neighbor_risks: [], actual_mismatches: []
+  };
+  const neighborRiskCounts = {
+    total_rays: 0, rays_with_risk: 0
+  };
+  const actualTotals = {
+    criterion: "linear RGB at strict center is within tolerance of the constant transmission color; alpha is not used",
+    constant_linear: [BK_TRANSMIT_COLOR[0], BK_TRANSMIT_COLOR[1], BK_TRANSMIT_COLOR[2]],
+    tolerance: BK_TRANSMIT_TOLERANCE,
+    strict_interior_expected: strictExpected,
+    strict_interior_actual_hits: 0,
+    strict_interior_actual_misses: 0,
+    strict_interior_actual_hits_matching_predicted_valid: 0,
+    mismatch_count: 0,
+    selected_objects: actualInput.selected_objects.slice(),
+    operator_error: actualInput.operator_error,
+    operator_cage_extrusion: actualInput.operator_cage_extrusion,
+    operator_max_ray_distance: p.max_ray_distance
   };
   const ctx = {
     cageExtrusion: p.cage_extrusion,
@@ -2197,13 +2302,34 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p) {
       const range = bkTriangleExactRowRange(tr, j, resolution, uvReport.scale);
       if (!range) continue;
       for (let i = range[0]; i <= range[1]; i++) {
+        const idx = j * resolution + i;
+        if (predData.strictCount < predData.strictPixels.length) predData.strictPixels[predData.strictCount++] = idx;
         const res = bkProjectPixel(uvReport, tr, i, j, ctx);
         const cat = res.category;
         totals.total_rays++;
         gRow.total_rays++;
+        if (res.neighbor_risk && res.neighbor_risk.risk) {
+          neighborRiskCounts.rays_with_risk++;
+          gRow.neighbor_risk_rays++;
+          if (examples.neighbor_risks.length < BK_MAX_PROJECTION_SAMPLES) {
+            examples.neighbor_risks.push({
+              base: res.base,
+              neighbor_part: res.neighbor_risk.neighbor_part,
+              neighbor_object: res.neighbor_risk.neighbor_object,
+              neighbor_triangle: res.neighbor_risk.neighbor_triangle,
+              neighbor_hit_distance: res.neighbor_risk.neighbor_hit_distance,
+              source_hit_distance: res.neighbor_risk.source_hit_distance
+            });
+          }
+        }
         if (cat === "valid_source_hit") {
           totals.valid_source_hits++;
           gRow.valid_source_hits++;
+          predData.predValid[idx] = 1;
+          const eo = idx * 3;
+          predData.predEncoded[eo] = res.encoded[0];
+          predData.predEncoded[eo + 1] = res.encoded[1];
+          predData.predEncoded[eo + 2] = res.encoded[2];
         } else if (cat === "empty_ray") {
           totals.empty_rays++;
           gRow.empty_rays++;
@@ -2212,48 +2338,105 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p) {
           totals.source_backface_hits++;
           gRow.source_backface_hits++;
           if (examples.source_backface_hits.length < BK_MAX_PROJECTION_SAMPLES) examples.source_backface_hits.push(res);
-        } else if (cat === "neighbor_wrong_hit") {
-          totals.neighbor_wrong_hits++;
-          gRow.neighbor_wrong_hits++;
-          if (examples.neighbor_wrong_hits.length < BK_MAX_PROJECTION_SAMPLES) examples.neighbor_wrong_hits.push(res);
         } else {
-          totals.empty_rays++;
-          gRow.empty_rays++;
-          if (examples.empty_rays.length < BK_MAX_PROJECTION_SAMPLES) examples.empty_rays.push(res);
+          totals.invalid_predictions++;
+          gRow.invalid_predictions++;
+          if (examples.invalid_predictions.length < BK_MAX_PROJECTION_SAMPLES) examples.invalid_predictions.push(res);
+        }
+        const predictedValid = cat === "valid_source_hit";
+        const actualHit = bkIsTransmitHit(actualInput.linear, idx);
+        if (actualHit) {
+          actualTotals.strict_interior_actual_hits++;
+          gRow.actual_hits++;
+        } else {
+          actualTotals.strict_interior_actual_misses++;
+          gRow.actual_misses++;
+        }
+        if (actualHit === predictedValid) {
+          if (actualHit) actualTotals.strict_interior_actual_hits_matching_predicted_valid++;
+        } else {
+          actualTotals.mismatch_count++;
+          gRow.actual_mismatch_count++;
+          if (examples.actual_mismatches.length < BK_MAX_PROJECTION_SAMPLES) {
+            const o = idx * 4;
+            examples.actual_mismatches.push({
+              base: res.base,
+              predicted_category: cat,
+              predicted_valid_source_hit: predictedValid,
+              actual_transmission_hit: actualHit,
+              actual_rgb: actualInput.linear ? [actualInput.linear[o], actualInput.linear[o + 1], actualInput.linear[o + 2]] : null
+            });
+          }
         }
       }
     }
   }
-  const passed = totals.total_rays > 0 &&
-    totals.empty_rays === 0 && totals.source_backface_hits === 0 &&
-    totals.neighbor_wrong_hits === 0 &&
+  neighborRiskCounts.total_rays = totals.total_rays;
+  const rayPassed = totals.total_rays > 0 &&
     totals.valid_source_hits === totals.total_rays &&
-    totals.total_rays === uvReport.report.coverage.totals.strict_center_pixels;
+    totals.empty_rays === 0 &&
+    totals.source_backface_hits === 0 &&
+    totals.invalid_predictions === 0 &&
+    totals.total_rays === strictExpected;
+  const actualPassed = actualTotals.operator_error === null &&
+    actualTotals.strict_interior_actual_hits === strictExpected &&
+    actualTotals.strict_interior_actual_misses === 0 &&
+    actualTotals.mismatch_count === 0 &&
+    actualTotals.strict_interior_actual_hits_matching_predicted_valid === totals.valid_source_hits;
   return {
-    binding: {
-      target_part: p.part,
-      source_part: p.source_part,
-      cage_extrusion: p.cage_extrusion,
-      max_ray_distance: p.max_ray_distance
+    report: {
+      binding: {
+        target_part: p.part,
+        source_part: p.source_part,
+        cage_extrusion_world: p.cage_extrusion,
+        max_ray_distance_world: p.max_ray_distance,
+        target_effective_world_uniform_scale: actualInput.target_world_scale,
+        operator_cage_extrusion: actualInput.operator_cage_extrusion,
+        operator_max_ray_distance: p.max_ray_distance,
+        cage_range_units: "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
+      },
+      ray_model: "origin = flat-shaded evaluated target surface point + target geometric face normal * world cage_extrusion; direction = -target geometric face normal; positive world max_ray_distance is measured from origin; source prediction considers only the bound source; every other evaluated scene MESH is evaluated separately as unselected neighbor risk; the target low mesh is excluded",
+      audit_scope: "every strict interior target pixel center of every target UV triangle (not a sample); target occupancy alpha and normal-bake alpha are never used as source-hit evidence",
+      ray_prediction: {
+        counts: totals,
+        passed: rayPassed,
+        groups: groupRows,
+        source_triangles: sourceWorld.triangles.length,
+        examples: {
+          empty_rays: examples.empty_rays,
+          source_backface_hits: examples.source_backface_hits,
+          invalid_predictions: examples.invalid_predictions
+        },
+        examples_capped_per_category: BK_MAX_PROJECTION_SAMPLES
+      },
+      unselected_neighbor_risk: {
+        risk_only: true,
+        neighbors_selected: false,
+        note: "other scene meshes are not selected in the Cycles transmission or normal bakes; this risk is reported independently and is not treated as an actual hit",
+        selected_objects: actualInput.selected_objects.slice(),
+        counts: neighborRiskCounts,
+        neighbor_objects: neighborWorld.objects,
+        neighbor_triangles: neighborWorld.triangles.length,
+        examples: examples.neighbor_risks,
+        examples_capped: BK_MAX_PROJECTION_SAMPLES
+      },
+      actual_hit_transmission: {
+        source_selected_set: actualInput.selected_objects.slice(),
+        neighbors_selected: false,
+        selected_set_matches_normal_bake: null,
+        ...actualTotals,
+        passed: actualPassed,
+        examples: examples.actual_mismatches,
+        examples_capped: BK_MAX_PROJECTION_SAMPLES
+      },
+      alpha_evidence: {
+        used_for_source_hits: false,
+        note: "unexpanded occupancy alpha measures target UV occupancy only; actual source hits come from the constant-color transmission pass and never from alpha"
+      }
     },
-    ray_model: "origin = evaluated target surface point + interpolated target shading normal * cage_extrusion; direction = -interpolated target shading normal; positive max_ray_distance is measured from origin; neighbor hits come from every other scene MESH evaluated object; the target low mesh itself is excluded from source/neighbor hits",
-    audit_scope: "every strict interior target pixel center of every target UV triangle (not a sample); target bake alpha is never used as source-hit evidence",
-    alpha_evidence: {
-      used_for_source_hits: false,
-      note: "unexpanded bake alpha records target occupancy only; a missing/backface/occluded source ray can still write full alpha and a neutral or source normal"
-    },
-    counts: totals,
-    passed: passed,
-    groups: groupRows,
-    source_triangles: sourceWorld.triangles.length,
-    neighbor_objects: neighborWorld.objects,
-    neighbor_triangles: neighborWorld.triangles.length,
-    examples: {
-      empty_rays: examples.empty_rays,
-      source_backface_hits: examples.source_backface_hits,
-      neighbor_wrong_hits: examples.neighbor_wrong_hits
-    },
-    examples_capped_at_per_category: BK_MAX_PROJECTION_SAMPLES
+    predData: predData,
+    rayPredictionPassed: rayPassed,
+    actualHitsPassed: actualPassed
   };
 }
 
@@ -2313,6 +2496,15 @@ function bkValidateNewOutput(outputPath, phase) {
   };
 }
 
+function bkSelectedNames() {
+  const names = [];
+  for (const ob of C.scene.objects) {
+    try { if (ob.select_get()) names.push(ob.name); } catch (err) {}
+  }
+  names.sort();
+  return names;
+}
+
 function bkCollectNeighborTriangles(target, source) {
   const objects = [];
   const triangles = [];
@@ -2342,87 +2534,60 @@ function bkCollectNeighborTriangles(target, source) {
   return { objects: objects, triangles: triangles };
 }
 
-function bkVerifyNormalSamples(uvReport, sourceWorld, neighborWorld, p, linearPixels) {
-  const ctx = {
-    cageExtrusion: p.cage_extrusion,
-    maxRayDistance: p.max_ray_distance,
-    greenChannel: p.green_channel,
-    sourceTriangles: sourceWorld.triangles,
-    neighborTriangles: neighborWorld.triangles
-  };
-  const resolution = uvReport.resolution;
-  const groups = uvReport.report.coverage.groups;
-  const outSamples = [];
+function bkVerifyAllStrictNormals(uvReport, predData, p, linearPixels) {
+  const strictExpected = uvReport.report.coverage.totals.strict_center_pixels;
   let checked = 0;
+  let matched = 0;
   let mismatches = 0;
   let maxErr = 0;
-  const mismatchExamples = [];
-  for (let gi = 0; gi < groups.length; gi++) {
-    const vs = groups[gi].verification_samples || [];
-    for (let si = 0; si < vs.length; si++) {
-      const sample = vs[si];
-      const tr = uvReport.tris[sample.triangle];
-      const res = bkProjectPixel(uvReport, tr, sample.pixel[0], sample.pixel[1], ctx);
-      if (res.category !== "valid_source_hit") {
-        mismatches++;
-        if (mismatchExamples.length < BK_MAX_MISSING_SAMPLES) {
-          mismatchExamples.push({
-            pixel: sample.pixel, island: sample.island, slot: sample.slot,
-            face: sample.face, triangle: sample.triangle,
-            reason: "projection_" + res.category
-          });
-        }
-        continue;
+  const examples = [];
+  for (let k = 0; k < predData.strictCount; k++) {
+    const idx = predData.strictPixels[k];
+    checked++;
+    if (!predData.predValid[idx]) {
+      mismatches++;
+      if (examples.length < BK_MAX_MISSING_SAMPLES) {
+        examples.push({ pixel: [idx % uvReport.resolution, Math.floor(idx / uvReport.resolution)], reason: "no_valid_prediction" });
       }
-      const idx = (sample.pixel[1] * resolution + sample.pixel[0]) * 4;
-      const baked = [linearPixels[idx], linearPixels[idx + 1], linearPixels[idx + 2]];
-      const expected = res.encoded;
-      const errR = Math.abs(baked[0] - expected[0]);
-      const errG = Math.abs(baked[1] - expected[1]);
-      const errB = Math.abs(baked[2] - expected[2]);
-      const sampleErr = Math.max(errR, errG, errB);
-      if (sampleErr > maxErr) maxErr = sampleErr;
-      const passed = sampleErr <= BK_NORMAL_TOLERANCE;
-      if (!passed) {
-        mismatches++;
-        if (mismatchExamples.length < BK_MAX_MISSING_SAMPLES) {
-          mismatchExamples.push({
-            pixel: sample.pixel, island: sample.island, slot: sample.slot,
-            face: sample.face, triangle: sample.triangle,
-            expected_encoded: expected, baked_rgb: baked, max_channel_error: sampleErr
-          });
-        }
+      continue;
+    }
+    const eo = idx * 3;
+    const expected = [predData.predEncoded[eo], predData.predEncoded[eo + 1], predData.predEncoded[eo + 2]];
+    const o = idx * 4;
+    const baked = [linearPixels[o], linearPixels[o + 1], linearPixels[o + 2]];
+    const err = Math.max(
+      Math.abs(baked[0] - expected[0]),
+      Math.abs(baked[1] - expected[1]),
+      Math.abs(baked[2] - expected[2])
+    );
+    if (err > maxErr) maxErr = err;
+    if (err <= BK_NORMAL_TOLERANCE) {
+      matched++;
+    } else {
+      mismatches++;
+      if (examples.length < BK_MAX_MISSING_SAMPLES) {
+        examples.push({
+          pixel: [idx % uvReport.resolution, Math.floor(idx / uvReport.resolution)],
+          expected_encoded: expected,
+          baked_rgb: baked,
+          max_channel_error: err
+        });
       }
-      checked++;
-      outSamples.push({
-        island: sample.island,
-        slot: sample.slot,
-        face: sample.face,
-        triangle: sample.triangle,
-        pixel: sample.pixel,
-        target_uv: sample.target_uv,
-        source_triangle: res.source_triangle,
-        hit_distance: bkClean(res.hit_distance),
-        world_normal: res.source_shading_normal_world,
-        tangent_basis: res.tangent_basis,
-        tangent_normal: res.tangent_normal,
-        expected_encoded: expected,
-        baked_rgb: baked,
-        max_channel_error: bkClean(sampleErr),
-        passed: passed
-      });
     }
   }
   return {
+    scope: "all strict interior target pixel centers, not per-group verification samples",
     tolerance: BK_NORMAL_TOLERANCE,
-    checked_samples: checked,
-    sample_count: outSamples.length,
+    strict_interior_expected: strictExpected,
+    strict_interior_checked: checked,
+    matched_count: matched,
     mismatch_count: mismatches,
     max_abs_channel_error: bkClean(maxErr),
-    passed: mismatches === 0 && outSamples.length > 0,
-    samples: outSamples,
-    mismatch_examples: mismatchExamples,
-    scope: "every per-island/slot verification sample; full projection audit separately checks every strict center; external PNG decode is still required"
+    passed: checked === strictExpected && checked > 0 && mismatches === 0 && maxErr <= BK_NORMAL_TOLERANCE,
+    examples: examples,
+    examples_capped: BK_MAX_MISSING_SAMPLES,
+    decoded_within_script: false,
+    external_png_decode_required: true
   };
 }
 
@@ -2449,10 +2614,23 @@ async function bkRunNormal(rawParams) {
   const sourceModifiers = bkValidateModifiers(source, p.source_part, "source");
   const targetShapeKeys = bkValidateNoShapeKeys(target, p.part, "target");
   const sourceShapeKeys = bkValidateNoShapeKeys(source, p.source_part, "source");
+  const targetShading = bkValidateShading(target, p.part, "target");
+  const sourceShading = bkValidateShading(source, p.source_part, "source");
   const targetTransform = bkValidateTransform(target, p.part, "target");
   const sourceTransform = bkValidateTransform(source, p.source_part, "source");
   const targetEvalInfo = bkGetEvaluatedStaticMesh(target, p.part, "target");
   const sourceEvalInfo = bkGetEvaluatedStaticMesh(source, p.source_part, "source");
+  const targetWorldScale = Math.sqrt(
+    targetEvalInfo.matrixWorld[0] * targetEvalInfo.matrixWorld[0] +
+    targetEvalInfo.matrixWorld[1] * targetEvalInfo.matrixWorld[1] +
+    targetEvalInfo.matrixWorld[2] * targetEvalInfo.matrixWorld[2]
+  );
+  if (!(targetWorldScale > 1e-12) || !bkIsFiniteNumber(targetWorldScale)) {
+    throw bkFail("UNSUPPORTED_TRANSFORM", "target effective world uniform scale is invalid",
+      "Use a uniform positive target world transform",
+      { target_world_scale: targetWorldScale, transform: targetTransform });
+  }
+  const operatorCageExtrusion = p.cage_extrusion / targetWorldScale;
   const targetEvalMe = targetEvalInfo.evalMe;
   if (bkFindUvLayer(targetEvalMe, p.target_uv) < 0) {
     throw bkFail("UV_LAYER_NOT_FOUND",
@@ -2513,6 +2691,7 @@ async function bkRunNormal(rawParams) {
         target_uv: p.target_uv,
         modifiers: { target: targetModifiers, source: sourceModifiers },
         shape_keys: { target: targetShapeKeys, source: sourceShapeKeys },
+        shading: { target: targetShading, source: sourceShading },
         static_evaluation: { target: targetEvalInfo.report, source: sourceEvalInfo.report }
       });
   }
@@ -2553,6 +2732,9 @@ async function bkRunNormal(rawParams) {
     const maskImg = D.images.new("BK_NormalOccupancyMask", p.resolution, p.resolution, { alpha: true, float_buffer: true });
     maskImg.colorspace_settings.name = "Non-Color";
     created.images.push(maskImg);
+    const transmitImg = D.images.new("BK_NormalTransmit", p.resolution, p.resolution, { alpha: true, float_buffer: true });
+    transmitImg.colorspace_settings.name = "Non-Color";
+    created.images.push(transmitImg);
     const bakeImg = D.images.new("BK_NormalLinear", p.resolution, p.resolution, { alpha: true, float_buffer: true });
     bakeImg.colorspace_settings.name = "Non-Color";
     created.images.push(bakeImg);
@@ -2593,6 +2775,38 @@ async function bkRunNormal(rawParams) {
     tempObj.matrix_world = targetEvalInfo.evalOb.matrix_world;
     C.scene.collection.objects.link(tempObj);
     created.objects.push(tempObj);
+
+    const tempSourceMesh = sourceEvalInfo.baseMe.copy();
+    created.meshes.push(tempSourceMesh);
+    const sourceMat = D.materials.new("BK_NormalSourceEmission");
+    sourceMat.use_nodes = true;
+    created.materials.push(sourceMat);
+    const snt = sourceMat.node_tree;
+    let sOut = null;
+    for (const node of snt.nodes) {
+      if (node.bl_idname === "ShaderNodeOutputMaterial") { sOut = node; break; }
+    }
+    if (!sOut) sOut = snt.nodes.new("ShaderNodeOutputMaterial");
+    const sEmit = snt.nodes.new("ShaderNodeEmission");
+    sEmit.inputs.get("Strength").default_value = 1.0;
+    sEmit.inputs.get("Color").default_value = [BK_TRANSMIT_COLOR[0], BK_TRANSMIT_COLOR[1], BK_TRANSMIT_COLOR[2], 1.0];
+    const sSurface = sOut.inputs.get("Surface");
+    for (const link of Array.from(sSurface.links)) snt.links.remove(link);
+    snt.links.new(sEmit.outputs.get("Emission"), sSurface);
+    let srcMaxSlot = 0;
+    for (let pi = 0; pi < tempSourceMesh.polygons.length; pi++) {
+      const mi = tempSourceMesh.polygons[pi].material_index;
+      if (mi > srcMaxSlot) srcMaxSlot = mi;
+    }
+    if (tempSourceMesh.materials.length === 0) tempSourceMesh.materials.append(sourceMat);
+    for (let i = 0; i < tempSourceMesh.materials.length; i++) tempSourceMesh.materials[i] = sourceMat;
+    while (tempSourceMesh.materials.length <= srcMaxSlot) tempSourceMesh.materials.append(sourceMat);
+    for (let i = 0; i <= srcMaxSlot; i++) tempSourceMesh.materials[i] = sourceMat;
+    const tempSourceObj = D.objects.new("BK_NormalSourceTemp", tempSourceMesh);
+    tempSourceObj.matrix_world = sourceEvalInfo.evalOb.matrix_world;
+    C.scene.collection.objects.link(tempSourceObj);
+    created.objects.push(tempSourceObj);
+
     for (const ob of C.scene.objects) {
       try { ob.select_set(ob === tempObj); } catch (err) {}
     }
@@ -2652,10 +2866,65 @@ async function bkRunNormal(rawParams) {
       use_clear: true,
       target: "IMAGE_TEXTURES",
       use_selected_to_active: true,
-      cage_extrusion: p.cage_extrusion,
+      cage_extrusion: operatorCageExtrusion,
       max_ray_distance: p.max_ray_distance
     };
-    const projection = bkAuditProjection(uvReport, sourceWorld, neighborWorld, p);
+
+    // Actual source-hit transmission with a non-neutral constant emission
+    // color, using the same selected source set and world cage/range as the
+    // normal bake. Alpha is never used as hit evidence.
+    tex.image = transmitImg;
+    for (const node of nt.nodes) {
+      try { node.select = false; } catch (err) {}
+    }
+    try { tex.select = true; } catch (err) {}
+    nt.nodes.active = tex;
+    for (const ob of C.scene.objects) {
+      try { ob.select_set(ob === tempObj || ob === tempSourceObj); } catch (err) {}
+    }
+    C.view_layer.objects.active = tempObj;
+    const transmitSelectedObjects = bkSelectedNames();
+    transmitImg.pixels.foreach_set(new Float32Array(pixelCount * 4));
+    let transmitError = null;
+    let transmitOperatorResult = null;
+    try {
+      transmitOperatorResult = bpy.ops.object.bake({
+        type: "EMIT",
+        margin: 0,
+        use_clear: true,
+        target: "IMAGE_TEXTURES",
+        use_selected_to_active: true,
+        cage_extrusion: operatorCageExtrusion,
+        max_ray_distance: p.max_ray_distance
+      });
+    } catch (err) {
+      transmitError = String(err && err.message ? err.message : err);
+    }
+    if (transmitError === null) {
+      const transmitResultList = Array.from(transmitOperatorResult || []);
+      if (transmitResultList.indexOf("FINISHED") === -1) {
+        throw bkFail("BAKE_FAILED",
+          "Cycles CPU EMIT actual-hit transmission bake did not return FINISHED (got " + bkFormatValue(transmitResultList) + ")",
+          "Check the temporary source emission material, selection and cage/range",
+          { phase: "actual_hit_transmission", operator_result: transmitResultList, cage_extrusion: operatorCageExtrusion, max_ray_distance: p.max_ray_distance });
+      }
+    } else if (transmitError.toLowerCase().indexOf("wrote 0 texels") === -1) {
+      throw bkFail("BAKE_FAILED",
+        "Cycles CPU EMIT actual-hit transmission bake threw: " + transmitError,
+        "Check the temporary source emission material, selection and cage/range",
+        { phase: "actual_hit_transmission", error: transmitError, cage_extrusion: operatorCageExtrusion, max_ray_distance: p.max_ray_distance });
+    }
+    let transmitLinear = new Float32Array(transmitImg.pixels);
+    if (transmitError !== null) transmitLinear = new Float32Array(pixelCount * 4);
+    const actualInput = {
+      linear: transmitLinear,
+      operator_error: transmitError,
+      selected_objects: transmitSelectedObjects,
+      target_world_scale: targetWorldScale,
+      operator_cage_extrusion: operatorCageExtrusion
+    };
+    const audit = bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput);
+    const projection = audit.report;
     projection.alpha_occupancy = {
       source: "unexpanded margin=0 CPU EMIT occupancy bake alpha > 0.5 (normal bake alpha is not used)",
       expected_pixels: uvReport.report.coverage.totals.expected_pixels,
@@ -2666,31 +2935,60 @@ async function bkRunNormal(rawParams) {
         uvReport.report.coverage.totals.missing_hit_pixels === 0,
       used_for_source_hits: false
     };
-    if (!projection.passed) {
-      const c = projection.counts;
+    const bindingUnits = {
+      cage_extrusion_world: p.cage_extrusion,
+      max_ray_distance_world: p.max_ray_distance,
+      target_effective_world_uniform_scale: targetWorldScale,
+      operator_cage_extrusion: operatorCageExtrusion,
+      operator_max_ray_distance: p.max_ray_distance,
+      cage_range_units: "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
+    };
+    if (!audit.rayPredictionPassed) {
+      const c = projection.ray_prediction.counts;
       let code = "PROJECTION_INVALID";
       let message = "independent source projection audit failed";
-      if (c.empty_rays > 0 && c.source_backface_hits === 0 && c.neighbor_wrong_hits === 0) {
+      if (c.empty_rays > 0 && c.source_backface_hits === 0) {
         code = "PROJECTION_EMPTY_RAYS";
-        message = c.empty_rays + " projection ray(s) did not hit the bound source within cage/range";
-      } else if (c.source_backface_hits > 0 && c.empty_rays === 0 && c.neighbor_wrong_hits === 0) {
+        message = c.empty_rays + " predicted ray(s) did not hit the bound source within world cage/range";
+      } else if (c.source_backface_hits > 0 && c.empty_rays === 0) {
         code = "PROJECTION_BACKFACE_HITS";
-        message = c.source_backface_hits + " projection ray(s) first hit a backface of the bound source";
-      } else if (c.neighbor_wrong_hits > 0 && c.empty_rays === 0 && c.source_backface_hits === 0) {
-        code = "PROJECTION_NEIGHBOR_HITS";
-        message = c.neighbor_wrong_hits + " projection ray(s) first hit a wrong neighbor object";
+        message = c.source_backface_hits + " predicted ray(s) first hit a backface of the bound source";
       }
       throw bkFail(code, message,
-        "Inspect error.details.projection counts/examples; target occupancy alpha is not accepted as source-hit evidence",
+        "Inspect error.details.projection ray_prediction and actual_hit_transmission; target occupancy alpha is not source-hit evidence",
         {
           projection: projection,
+          binding_units: bindingUnits,
           source_geometry: sourceWorldReport,
           coverage_totals: uvReport.report.coverage.totals,
           bake_alpha_occupancy: projection.alpha_occupancy,
+          transmission_operator_result: transmitOperatorResult,
+          transmission_error: transmitError,
           baku_flags: bakeBaseParams,
           target_uv: uvReport.report,
           modifiers: { target: targetModifiers, source: sourceModifiers },
           shape_keys: { target: targetShapeKeys, source: sourceShapeKeys },
+          shading: { target: targetShading, source: sourceShading },
+          static_evaluation: { target: targetEvalInfo.report, source: sourceEvalInfo.report }
+        });
+    }
+    if (!audit.actualHitsPassed) {
+      throw bkFail("ACTUAL_HIT_MISMATCH",
+        "actual constant-color transmission hits disagree with predicted valid source hits at all strict interior centers",
+        "Inspect details.projection.actual_hit_transmission; alpha is not used as source-hit evidence",
+        {
+          projection: projection,
+          binding_units: bindingUnits,
+          source_geometry: sourceWorldReport,
+          coverage_totals: uvReport.report.coverage.totals,
+          bake_alpha_occupancy: projection.alpha_occupancy,
+          transmission_operator_result: transmitOperatorResult,
+          transmission_error: transmitError,
+          baku_flags: bakeBaseParams,
+          target_uv: uvReport.report,
+          modifiers: { target: targetModifiers, source: sourceModifiers },
+          shape_keys: { target: targetShapeKeys, source: sourceShapeKeys },
+          shading: { target: targetShading, source: sourceShading },
           static_evaluation: { target: targetEvalInfo.report, source: sourceEvalInfo.report }
         });
     }
@@ -2701,9 +2999,14 @@ async function bkRunNormal(rawParams) {
     try { tex.select = true; } catch (err) {}
     nt.nodes.active = tex;
     for (const ob of C.scene.objects) {
-      try { ob.select_set(ob === tempObj || ob === source); } catch (err) {}
+      try { ob.select_set(ob === tempObj || ob === tempSourceObj); } catch (err) {}
     }
     C.view_layer.objects.active = tempObj;
+    const normalSelectedObjects = bkSelectedNames();
+    projection.actual_hit_transmission.normal_selected_set = normalSelectedObjects;
+    projection.actual_hit_transmission.selected_set_matches_normal_bake =
+      transmitSelectedObjects.length === normalSelectedObjects.length &&
+      transmitSelectedObjects.every((name, index) => name === normalSelectedObjects[index]);
     const hitParams = Object.assign({}, bakeBaseParams, { margin: 0 });
     let hitOperatorResult = null;
     try {
@@ -2742,14 +3045,16 @@ async function bkRunNormal(rawParams) {
       }
     }
     const linear = new Float32Array(bakeImg.pixels);
-    const normalVerify = bkVerifyNormalSamples(uvReport, sourceWorld, neighborWorld, p, linear);
+    const normalVerify = bkVerifyAllStrictNormals(uvReport, audit.predData, p, linear);
     if (!normalVerify.passed) {
       throw bkFail("NORMAL_NUMERIC_MISMATCH",
-        "baked tangent-space normal values disagree with independent source-hit tangent normals at verification samples",
-        "Inspect details.normal_verification; check tangent basis, green-channel convention and projection strength",
+        "baked tangent-space normal values disagree with independent source-hit tangent normals at strict interior centers",
+        "Inspect details.actual_normal_check; check tangent basis, green-channel convention, cage scale and projection",
         {
+          actual_normal_check: normalVerify,
           normal_verification: normalVerify,
           projection: projection,
+          binding_units: bindingUnits,
           baku_flags: bakeBaseParams,
           target_uv: uvReport.report
         });
@@ -2775,7 +3080,8 @@ async function bkRunNormal(rawParams) {
     created.images.push(outImg);
     const allOk =
       coverageResult.ok &&
-      projection.passed &&
+      audit.rayPredictionPassed &&
+      audit.actualHitsPassed &&
       normalVerify.passed &&
       uvReport.report.checks.nondegenerate_geometry &&
       uvReport.report.checks.complete &&
@@ -2785,13 +3091,17 @@ async function bkRunNormal(rawParams) {
       uvReport.report.checks.margin_ok &&
       uvReport.report.checks.no_empty_islands &&
       targetModifiers.length === 0 && sourceModifiers.length === 0 &&
-      targetShapeKeys.count === 0 && sourceShapeKeys.count === 0;
+      targetShapeKeys.count === 0 && sourceShapeKeys.count === 0 &&
+      targetShading.supported && sourceShading.supported &&
+      projection.actual_hit_transmission.selected_set_matches_normal_bake;
     const result = {
       report: {
         static_evaluation: { target: targetEvalInfo.report, source: sourceEvalInfo.report },
         transform: { target: targetTransform, source: sourceTransform },
         modifiers: { target: { count: targetModifiers.length, items: targetModifiers }, source: { count: sourceModifiers.length, items: sourceModifiers } },
         shape_keys: { target: targetShapeKeys, source: sourceShapeKeys },
+        shading: { target: targetShading, source: sourceShading },
+        binding_units: bindingUnits,
         target_uv: uvReport.report,
         source_geometry: sourceWorldReport,
         projection: projection,
@@ -2809,12 +3119,12 @@ async function bkRunNormal(rawParams) {
           },
           tangent_basis: {
             space: "TANGENT",
-            target_normal: "geometric normal of each evaluated target UV triangle, normalized",
+            target_normal: "flat-shaded geometric normal of each evaluated target UV triangle, normalized",
             tangent_source: "linear target UV derivative dP/du projected into the triangle plane",
             bitangent_source: "signed cross(N,T) whose sign matches dot(cross(N,T), dP/dv), reported per sample as handedness",
-            ray_axis: "interpolated evaluated target corner shading normal at the strict pixel center",
-            source_normal: "interpolated evaluated bound-source corner shading normal at the ray hit (flat faces use the geometric face normal)",
-            note: "first sample targets flat or smoothly shaded static target/source geometry; tangent frame is computed per target loop triangle"
+            ray_axis: "flat-shaded target geometric face normal at the strict pixel center",
+            source_normal: "flat-shaded bound-source geometric face normal at the ray hit",
+            note: "first version supports flat-shaded static target/source only; smooth shading, sharp edges and split/custom normals are rejected before baking"
           },
           encoding: {
             color_space: "Non-Color",
@@ -2828,7 +3138,7 @@ async function bkRunNormal(rawParams) {
             blue: "0.5 + 0.5 * dot(N_world, N_target_geometric)",
             vector_decode: "dot components = 2*byte/255 - 1 (with green sign undone for neg_y), then normalize; bytes are round(255*encoded)"
           },
-          verification: normalVerify,
+          actual_normal_check: normalVerify,
           external_decode_required: true,
           decoded_within_script: false
         },
@@ -2852,14 +3162,17 @@ async function bkRunNormal(rawParams) {
           final_png: {
             decoded_within_script: false,
             external_decode_required: true,
-            note: "normal_verification compares the pre-save float bake with independent ray-derived tangent normals at per-group samples; decode the saved 8-bit Non-Color PNG independently and verify normalized directions"
+            note: "actual_normal_check compares the pre-save float bake against independent ray-derived tangent normals at every strict interior center; decode the saved 8-bit Non-Color PNG independently and verify normalized directions"
           },
           projection: {
             alpha_not_used_as_source_hit_evidence: true,
             full_strict_center_ray_audit: true,
-            neighbor_scope: "all other evaluated scene MESH objects",
-            counts: projection.counts,
-            passed: projection.passed
+            ray_prediction_passed: audit.rayPredictionPassed,
+            actual_hit_transmission_passed: audit.actualHitsPassed,
+            selected_set_matches_normal_bake: projection.actual_hit_transmission.selected_set_matches_normal_bake,
+            neighbor_risk_rays: projection.unselected_neighbor_risk.counts.rays_with_risk,
+            neighbor_risk_is_reported_separately: true,
+            neighbor_scope: "all other evaluated scene MESH objects; not selected in Cycles bakes"
           },
           scene_restore: {
             checked_within_script: false,
@@ -2876,6 +3189,7 @@ async function bkRunNormal(rawParams) {
           complete: true,
           modifiers_ok: targetModifiers.length === 0 && sourceModifiers.length === 0,
           shape_keys_ok: targetShapeKeys.count === 0 && sourceShapeKeys.count === 0,
+          shading_ok: targetShading.supported && sourceShading.supported,
           static_evaluation_ok: true,
           transform_ok: true,
           target_uv_complete: uvReport.report.checks.complete,
@@ -2887,8 +3201,12 @@ async function bkRunNormal(rawParams) {
           no_empty_islands: uvReport.report.checks.no_empty_islands,
           coverage_complete: coverageResult.ok,
           coverage_expected_actual_match: uvReport.report.coverage.checks.expected_equals_actual,
-          projection_passed: projection.passed,
-          projection_valid_source_hits: projection.counts.valid_source_hits,
+          ray_prediction_passed: audit.rayPredictionPassed,
+          actual_hit_transmission_passed: audit.actualHitsPassed,
+          actual_hits_selected_set_matches_normal_bake: projection.actual_hit_transmission.selected_set_matches_normal_bake,
+          neighbor_risk_rays: projection.unselected_neighbor_risk.counts.rays_with_risk,
+          projection_passed: audit.rayPredictionPassed && audit.actualHitsPassed,
+          projection_valid_source_hits: projection.ray_prediction.counts.valid_source_hits,
           normal_numeric_passed: normalVerify.passed,
           all_ok: allOk
         }
@@ -2928,15 +3246,37 @@ async function bkRunNormal(rawParams) {
       static_evaluation: { target: targetEvalInfo.report, source: sourceEvalInfo.report },
       modifiers: { target: targetModifiers, source: sourceModifiers },
       shape_keys: { target: targetShapeKeys, source: sourceShapeKeys },
+      shading: { target: targetShading, source: sourceShading },
       transform: { target: targetTransform, source: sourceTransform },
+      binding_units: bindingUnits,
       source_geometry: sourceWorldReport,
       neighbors: neighborWorld.objects,
       projection: {
         binding: projection.binding,
         ray_model: projection.ray_model,
         audit_scope: projection.audit_scope,
-        counts: projection.counts,
-        passed: projection.passed,
+        ray_prediction: {
+          counts: projection.ray_prediction.counts,
+          passed: audit.rayPredictionPassed
+        },
+        unselected_neighbor_risk: {
+          risk_only: true,
+          neighbors_selected: false,
+          counts: projection.unselected_neighbor_risk.counts
+        },
+        actual_hit_transmission: {
+          passed: audit.actualHitsPassed,
+          strict_interior_expected: projection.actual_hit_transmission.strict_interior_expected,
+          strict_interior_actual_hits: projection.actual_hit_transmission.strict_interior_actual_hits,
+          strict_interior_actual_misses: projection.actual_hit_transmission.strict_interior_actual_misses,
+          mismatch_count: projection.actual_hit_transmission.mismatch_count,
+          constant_linear: projection.actual_hit_transmission.constant_linear,
+          tolerance: projection.actual_hit_transmission.tolerance,
+          source_selected_set: projection.actual_hit_transmission.source_selected_set,
+          normal_selected_set: projection.actual_hit_transmission.normal_selected_set,
+          selected_set_matches_normal_bake: projection.actual_hit_transmission.selected_set_matches_normal_bake,
+          operator_error: projection.actual_hit_transmission.operator_error
+        },
         alpha_occupancy: projection.alpha_occupancy
       },
       normal: {
@@ -2945,8 +3285,10 @@ async function bkRunNormal(rawParams) {
         baku_flags: {
           normal_space: "TANGENT", normal_r: "POS_X", normal_g: normalG, normal_b: "POS_Z"
         },
-        verification_passed: normalVerify.passed,
-        checked_samples: normalVerify.checked_samples,
+        actual_normal_check_passed: normalVerify.passed,
+        strict_interior_checked: normalVerify.strict_interior_checked,
+        strict_interior_expected: normalVerify.strict_interior_expected,
+        mismatch_count: normalVerify.mismatch_count,
         max_abs_channel_error: normalVerify.max_abs_channel_error,
         tolerance: normalVerify.tolerance
       },
@@ -2960,12 +3302,19 @@ async function bkRunNormal(rawParams) {
         hit_mask_margin_px: 0,
         occupancy_bake_type: "EMIT",
         occupancy_operator_result: occupancyResultList,
+        transmission_bake_type: "EMIT_SELECTED_TO_ACTIVE",
+        transmission_operator_result: transmitOperatorResult,
+        transmission_error: transmitError,
         hit_mask_operator_result: hitResultList,
         operator_result: finalResultList,
         target_image: bakeImg.name,
         occupancy_image: maskImg.name,
-        cage_extrusion: p.cage_extrusion,
-        max_ray_distance: p.max_ray_distance,
+        transmission_image: transmitImg.name,
+        cage_extrusion_world: p.cage_extrusion,
+        max_ray_distance_world: p.max_ray_distance,
+        target_effective_world_uniform_scale: targetWorldScale,
+        operator_cage_extrusion: operatorCageExtrusion,
+        operator_max_ray_distance: p.max_ray_distance,
         dilation_excluded_from_coverage: true,
         alpha_not_used_for_source_hits: true,
         scene_restore_external_check_required: true

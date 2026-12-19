@@ -35,13 +35,14 @@ RT="$WORK/rt"
 SOURCE="$WORK/source"
 DELIVERY="$WORK/delivery"
 MOVED="$WORK/moved"
-mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$MOVED"
+mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_world" "$DELIVERY/out_world_fail" "$MOVED"
 export BAKU_GPU=0
 
 S_BUILD="bkn-build-$$"
 S_MAIN="bkn-main-$$"
+S_WORLD="bkn-world-$$"
 S_REOPEN="bkn-reopen-$$"
-SESSIONS="$S_BUILD $S_MAIN $S_REOPEN"
+SESSIONS="$S_BUILD $S_MAIN $S_WORLD $S_REOPEN"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -201,6 +202,58 @@ modHigh.modifiers.new("Subdivision", "SUBSURF");
     [[-1, -0.5 + 70, 0.5], [1, -0.5 + 70, 0.5], [1, 0.5 + 70, 0.5], [-1, 0.5 + 70, 0.5]],
     [[0, 1, 2, 3]], quadUVs(), failMat, 0);
 }
+function smoothAll(ob) {
+  for (let i = 0; i < ob.data.polygons.length; i++) ob.data.polygons[i].use_smooth = true;
+  return ob;
+}
+function sharpAllEdges(ob) {
+  for (let i = 0; i < ob.data.edges.length; i++) ob.data.edges[i].use_edge_sharp = true;
+  return ob;
+}
+// Shading rejection fixtures: two-face and six-face smooth targets,
+// smooth+sharp source, custom-normal target and source, plus flat control.
+{
+  const v2 = [[-1, 0, 0], [0, 0, 0], [0, 1, 0], [-1, 1, 0], [1, 0, 0], [1, 1, 0]];
+  const uv2 = [[0.1, 0.2], [0.4, 0.2], [0.4, 0.8], [0.1, 0.8], [0.6, 0.2], [0.6, 0.8], [0.9, 0.2], [0.9, 0.8]];
+  const two = makeObject("ShadeTwoLow", "fixture/shade-two-low", v2, [[0, 1, 2, 3], [1, 4, 5, 2]], uv2, failMat, 80);
+  smoothAll(two);
+  makeObject("ShadeTwoHigh", "fixture/shade-two-high", quadVerts(0, 0.5), [[0, 1, 2, 3]], quadUVs(), failMat, 80);
+}
+{
+  const verts = [], faces = [], uvs = [];
+  const xs = [-1.5, -0.5, 0.5, 1.5], ys = [0, 0.5, 1];
+  for (let iy = 0; iy < ys.length; iy++) for (let ix = 0; ix < xs.length; ix++) {
+    verts.push([xs[ix], ys[iy], 0]);
+  }
+  for (let iy = 0; iy < 2; iy++) for (let ix = 0; ix < 3; ix++) {
+    const a = iy * 4 + ix, b = iy * 4 + ix + 1, c = (iy + 1) * 4 + ix + 1, d = (iy + 1) * 4 + ix;
+    faces.push([a, b, c, d]);
+    const ux = 0.05 + ix * 0.3, vy = 0.1 + iy * 0.4;
+    uvs.push([ux, vy], [ux + 0.25, vy], [ux + 0.25, vy + 0.35], [ux, vy + 0.35]);
+  }
+  const six = makeObject("ShadeSixLow", "fixture/shade-six-low", verts, faces, uvs, failMat, 90);
+  smoothAll(six);
+  makeObject("ShadeSixHigh", "fixture/shade-six-high", quadVerts(0, 0.5), [[0, 1, 2, 3]], quadUVs(), failMat, 90);
+}
+{
+  makeObject("ShadeSharpLow", "fixture/shade-sharp-low", quadVerts(0, 0), [[0, 1, 2, 3]], quadUVs(), failMat, 100);
+  const hv = [[-1, -0.5, 0.5], [0, -0.5, 0.5], [0, 0.5, 0.5], [-1, 0.5, 0.5],
+              [0, -0.5, 0.5], [1, -0.5, 0.5], [1, 0.5, 0.5], [0, 0.5, 0.5]];
+  const huvs = [[0, 0], [0.5, 0], [0.5, 1], [0, 1], [0.5, 0], [1, 0], [1, 1], [0.5, 1]];
+  const sharpSrc = makeObject("ShadeSharpHigh", "fixture/shade-sharp-high", hv, [[0, 1, 2, 3], [4, 5, 6, 7]], huvs, failMat, 100);
+  smoothAll(sharpSrc);
+  sharpAllEdges(sharpSrc);
+}
+{
+  const ct = makeObject("CustomTargetLow", "fixture/custom-target-low", quadVerts(0, 0), [[0, 1, 2, 3]], quadUVs(), failMat, 110);
+  ct.data.normals_split_custom_set([[0, 0, 1], [0, 0, 1], [0.6, 0, 0.8], [0.6, 0, 0.8]]);
+  ct.data.update();
+  makeObject("CustomTargetHigh", "fixture/custom-target-high", quadVerts(0, 0.5), [[0, 1, 2, 3]], quadUVs(), failMat, 110);
+  makeObject("CustomSourceLow", "fixture/custom-source-low", quadVerts(0, 0), [[0, 1, 2, 3]], quadUVs(), failMat, 120);
+  const cs = makeObject("CustomSourceHigh", "fixture/custom-source-high", quadVerts(0, 0.5), [[0, 1, 2, 3]], quadUVs(), failMat, 120);
+  cs.data.normals_split_custom_set([[0, 0, 1], [0, 0, 1], [0.6, 0, 0.8], [0.6, 0, 0.8]]);
+  cs.data.update();
+}
 
 C.scene.unit_settings.system = "METRIC";
 C.scene.unit_settings.scale_length = 1.0;
@@ -221,6 +274,71 @@ cp "$SOURCE/normal_source.blend" "$DELIVERY/normal_delivery.blend"
 chmod u+w "$DELIVERY/normal_delivery.blend" "$SOURCE/normal_source.blend"
 sha256sum "$SOURCE/normal_source.blend" > "$WORK/source.sha256"
 sha256sum "$DELIVERY/normal_delivery.blend" > "$WORK/delivery.sha256"
+
+# World-length cage/range and uniform world scale fixture (artifact v16 shape).
+cat > "$WORK/build_world.js" <<'JS'
+function makeMat(name) { const mat = D.materials.new(name); mat.use_nodes = true; return mat; }
+function makeLow(name, id, parentEmpty, stationX, scale, lx0, lx1, ly1) {
+  const me = D.meshes.new(name + "Mesh");
+  me.from_pydata([[lx0, 0, 0], [lx1, 0, 0], [lx1, ly1, 0], [lx0, ly1, 0]], [], [[0, 1, 2, 3]]);
+  me.update();
+  const uv = me.uv_layers.new({ name: "BakeUV" });
+  const coords = [[0.125, 0.125], [0.875, 0.125], [0.875, 0.75], [0.125, 0.75]];
+  for (let i = 0; i < 4; i++) { uv.data[i].uv.x = coords[i][0]; uv.data[i].uv.y = coords[i][1]; }
+  me.materials.append(makeMat(name + "Mat"));
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  ob.location = [stationX, 0, 0];
+  ob.scale = [scale, scale, scale];
+  if (parentEmpty) { ob.location = [0, 0, 0]; ob.parent = parentEmpty; }
+  return ob;
+}
+function makeHigh(name, id, stationX) {
+  const profile = [[-2, 0.2], [0, 0.2], [0.25, 0.4], [0.5, 0.2], [2, 0.2]];
+  const verts = [], faces = [];
+  for (let i = 0; i < profile.length; i++) {
+    const rx = profile[i][0], z = profile[i][1];
+    verts.push([stationX + rx, -1, z], [stationX + rx, 2, z]);
+  }
+  for (let s = 0; s < profile.length - 1; s++) {
+    const a = s * 2, b = a + 1, c = (s + 1) * 2 + 1, d = (s + 1) * 2;
+    faces.push([a, d, c, b]);
+  }
+  const me = D.meshes.new(name + "Mesh");
+  me.from_pydata(verts, [], faces);
+  me.update();
+  me.materials.append(makeMat(name + "Mat"));
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  return ob;
+}
+makeLow("WorldLowScale1", "world/scale1", null, -10, 1, -1, 1, 1);
+makeHigh("WorldHighScale1", "world/high-scale1", -10);
+makeLow("WorldLowObj2", "world/object2", null, 0, 2, -0.5, 0.5, 0.5);
+makeHigh("WorldHighObj2", "world/high-object2", 0);
+const parent = D.objects.new("WorldParent2", null);
+C.scene.collection.objects.link(parent);
+parent.location = [10, 0, 0];
+parent.scale = [2, 2, 2];
+makeLow("WorldLowParent2", "world/parent2", parent, 0, 1, -0.5, 0.5, 0.5);
+makeHigh("WorldHighParent2", "world/high-parent2", 10);
+C.view_layer.update();
+for (const ob of C.scene.objects) ob.select_set(false);
+const s1 = D.objects.get("WorldLowScale1");
+s1.select_set(true);
+C.view_layer.objects.active = s1;
+bpy.ops.wm.save_as_mainfile({ filepath: params.root + "/world_source.blend" });
+return { ok: true, objects: Array.from(C.scene.objects, (o) => o.name) };
+JS
+reset_empty "$S_BUILD"
+run_script "$S_BUILD" "$WORK/build_world.js" "{\"root\":\"$SOURCE\"}" "$WORK/build_world.json"
+close_session "$S_BUILD"
+cp "$SOURCE/world_source.blend" "$DELIVERY/world_delivery.blend"
+chmod u+w "$DELIVERY/world_delivery.blend" "$SOURCE/world_source.blend"
+sha256sum "$SOURCE/world_source.blend" >> "$WORK/source.sha256"
+sha256sum "$DELIVERY/world_delivery.blend" >> "$WORK/delivery.sha256"
 
 cat > "$WORK/probe.js" <<'JS'
 function nums(arr) { return Array.from(arr || [], (v) => typeof v === "number" ? Math.round(v * 1e6) / 1e6 : v); }
@@ -315,26 +433,53 @@ for g in cov["groups"]:
     assert "not all strict interior" in vs["candidate_pool"]["description"]
     assert "candidate_range" not in vs
 
+assert res["report"]["shading"]["target"]["supported"] is True and res["report"]["shading"]["source"]["supported"] is True
+assert res["report"]["binding_units"] == {
+    "cage_extrusion_world": 1.2, "max_ray_distance_world": 1.2,
+    "target_effective_world_uniform_scale": 1.0,
+    "operator_cage_extrusion": 1.2, "operator_max_ray_distance": 1.2,
+    "cage_range_units": "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
+}
 proj = res["report"]["projection"]
-assert proj["passed"] is True
-assert proj["binding"] == {"target_part": "fixture/normal-low", "source_part": "fixture/normal-high", "cage_extrusion": 1.2, "max_ray_distance": 1.2}
-c = proj["counts"]
-assert c == {"total_rays": 8568, "valid_source_hits": 8568, "empty_rays": 0, "source_backface_hits": 0, "neighbor_wrong_hits": 0}, c
+rp = proj["ray_prediction"]
+assert rp["passed"] is True and rp["counts"] == {
+    "total_rays": 8568, "valid_source_hits": 8568, "empty_rays": 0,
+    "source_backface_hits": 0, "invalid_predictions": 0
+}, rp["counts"]
+assert len(rp["groups"]) == 3 and all(g["valid_source_hits"] == 2856 and g["total_rays"] == 2856 and g["neighbor_risk_rays"] == 0 for g in rp["groups"])
+nrisk = proj["unselected_neighbor_risk"]
+assert nrisk["risk_only"] is True and nrisk["neighbors_selected"] is False
+assert nrisk["counts"] == {"total_rays": 8568, "rays_with_risk": 0}, nrisk["counts"]
+assert any(o["id"] == "fixture/neigh-block" for o in nrisk["neighbor_objects"])
+act = proj["actual_hit_transmission"]
+assert act["passed"] is True and act["operator_error"] is None
+assert act["constant_linear"] == [0.2, 0.4, 0.8] and act["tolerance"] == 0.0005
+assert act["strict_interior_expected"] == act["strict_interior_actual_hits"] == 8568, act
+assert act["strict_interior_actual_misses"] == 0 and act["mismatch_count"] == 0, act
+assert act["selected_set_matches_normal_bake"] is True
+assert act["source_selected_set"] == act["normal_selected_set"] == ["BK_NormalSourceTemp", "BK_NormalTargetTemp"], act
+assert act["operator_cage_extrusion"] == 1.2 and act["operator_max_ray_distance"] == 1.2
+assert proj["binding"]["target_effective_world_uniform_scale"] == 1.0
+assert proj["binding"]["operator_cage_extrusion"] == 1.2 and proj["binding"]["operator_max_ray_distance"] == 1.2
 assert proj["alpha_evidence"]["used_for_source_hits"] is False
 ao = proj["alpha_occupancy"]
 assert ao["used_for_source_hits"] is False and ao["all_expected_cells_have_alpha"] is True
 assert ao["expected_pixels"] == ao["actual_hit_pixels"] == 9048 and ao["source"].find("EMIT") != -1
-assert len(proj["groups"]) == 3 and all(g["valid_source_hits"] == 2856 and g["total_rays"] == 2856 for g in proj["groups"])
-assert any(o["id"] == "fixture/neigh-block" for o in proj["neighbor_objects"])
+assert res["report"]["checks"]["ray_prediction_passed"] is True
+assert res["report"]["checks"]["actual_hit_transmission_passed"] is True
+assert res["report"]["checks"]["actual_hits_selected_set_matches_normal_bake"] is True
+assert res["report"]["checks"]["neighbor_risk_rays"] == 0
 
 normal = res["report"]["normal"]
 assert normal["normal_space"] == "TANGENT" and normal["green_channel"] == "pos_y"
 assert "pos_y" in normal["green_axis_convention"] and "OpenGL" in normal["green_axis_convention"]
 assert normal["baku_flags"] == {"normal_space": "TANGENT", "normal_r": "POS_X", "normal_g": "POS_Y", "normal_b": "POS_Z"}
 assert normal["encoding"]["color_space"] == "Non-Color" and normal["encoding"]["transfer"].find("none") != -1
-nv = normal["verification"]
-assert nv["passed"] is True and nv["checked_samples"] == 12 and nv["mismatch_count"] == 0
-assert nv["max_abs_channel_error"] < 0.001, nv["max_abs_channel_error"]
+assert "flat-shaded static target/source only" in normal["tangent_basis"]["note"]
+nv = normal["actual_normal_check"]
+assert nv["passed"] is True and nv["strict_interior_expected"] == nv["strict_interior_checked"] == 8568
+assert nv["mismatch_count"] == 0 and nv["max_abs_channel_error"] < 0.0001, nv
+assert nv["tolerance"] == 0.0005 and "all strict interior" in nv["scope"]
 assert normal["decoded_within_script"] is False
 assert res["report"]["output"]["encoding"] == "noncolor" and res["report"]["output"]["color_space"] == "Non-Color"
 assert res["report"]["output"]["bit_depth"] == 8 and res["report"]["output"]["channels"] == "RGBA"
@@ -387,7 +532,8 @@ assert all(raw[4 * i + 3] == 255 for i in range(R * R)), "normal PNG alpha must 
 assert raw[(0) * 4:(0) * 4 + 4] == bytes([128, 128, 255, 255]), "far background should be neutral Non-Color normal"
 
 def png_pixel(raw_bytes, x, y):
-    i = (y * R + x) * 4
+    # Baku reports pixel y bottom-up; ImageMagick raw rows are top-down.
+    i = ((R - 1 - y) * R + x) * 4
     return list(raw_bytes[i:i + 4])
 
 seen_center = 0
@@ -441,24 +587,23 @@ raw_neg = decode(moved_neg)
 assert len(raw_neg) == R * R * 4
 for y in range(R):
     for x in range(R):
-        i = (y * R + x) * 4
-        assert raw_neg[i + 3] == 255
+        assert png_pixel(raw_neg, x, y)[3] == 255
         if any(u0 < (x + 0.5) / R < u1 and v0 < (y + 0.5) / R < v1 for u0, v0, u1, v1 in island_rects.values()):
-            pos = list(raw[i:i + 3])
-            neg = list(raw_neg[i:i + 3])
+            pos = png_pixel(raw, x, y)[:3]
+            neg = png_pixel(raw_neg, x, y)[:3]
             assert abs(neg[0] - pos[0]) <= 1 and abs(neg[2] - pos[2]) <= 1, (x, y, pos, neg)
             assert abs(neg[1] - (255 - pos[1])) <= 1, (x, y, pos, neg)
 print("ok: normal directions independently decoded from moved PNGs; mirror/rotated/slanted ridge and pos/neg Y green verified")
 PY
 
 # ---------------------------------------------------------------------------
-# 2. Projection failure controls: empty, range, backface, neighbor, alpha full
+# 2. Projection failure controls and independent neighbor-risk reporting
 # ---------------------------------------------------------------------------
-log "2. Projection failure controls: empty/range/backface/neighbor with full target occupancy"
+log "2. Projection failure controls and neighbor-risk reporting"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/miss-low\",\"source_part\":\"fixture/miss-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/miss.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/miss.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":64,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/range.png\",\"cage_extrusion\":1.2,\"max_ray_distance\":0.2}" "$WORK/range.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/back-low\",\"source_part\":\"fixture/back-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/back.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/back.json"
-run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/neigh-low\",\"source_part\":\"fixture/neigh-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/neigh.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/neigh.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/neigh-low\",\"source_part\":\"fixture/neigh-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out/neighbor_risk.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/neigh.json"
 
 # ---------------------------------------------------------------------------
 # 3. Shared static/UV failure controls and option checks
@@ -466,6 +611,11 @@ run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/neigh-low\",\"source
 log "3. Static shape-key/modifier and shared UV/option failure controls"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/shape-target-low\",\"source_part\":\"fixture/shape-target-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shape_target.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shape_target.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/shape-source-low\",\"source_part\":\"fixture/shape-source-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shape_source.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shape_source.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/shade-two-low\",\"source_part\":\"fixture/shade-two-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shade_two.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shade_two.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/shade-six-low\",\"source_part\":\"fixture/shade-six-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shade_six.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shade_six.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/shade-sharp-low\",\"source_part\":\"fixture/shade-sharp-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shade_sharp.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shade_sharp.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/custom-target-low\",\"source_part\":\"fixture/custom-target-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shade_custom_target.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shade_custom_target.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/custom-source-low\",\"source_part\":\"fixture/custom-source-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shade_custom_source.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/shade_custom_source.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/mod-low\",\"source_part\":\"fixture/mod-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/mod.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/mod.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/overlap-low\",\"source_part\":\"fixture/overlap-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/overlap.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/overlap.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/bad_cage.png\",\"cage_extrusion\":0,\"max_ray_distance\":1.2}" "$WORK/bad_cage.json"
@@ -487,31 +637,56 @@ def expect_error(name, code):
     return r
 
 miss = expect_error("miss", "PROJECTION_EMPTY_RAYS")
-c = miss["error"]["details"]["projection"]["counts"]
-assert c["empty_rays"] > 0 and c["valid_source_hits"] > 0 and c["source_backface_hits"] == 0 and c["neighbor_wrong_hits"] == 0, c
-ao = miss["error"]["details"]["projection"]["alpha_occupancy"]
+mp = miss["error"]["details"]["projection"]
+c = mp["ray_prediction"]["counts"]
+assert c["empty_rays"] > 0 and c["valid_source_hits"] > 0 and c["source_backface_hits"] == 0 and c["invalid_predictions"] == 0, c
+ma = mp["actual_hit_transmission"]
+assert ma["operator_error"] is None and ma["strict_interior_actual_hits"] == c["valid_source_hits"], ma
+assert ma["strict_interior_actual_misses"] == c["empty_rays"] and ma["mismatch_count"] == 0, ma
+assert ma["selected_set_matches_normal_bake"] is None, "failure occurs before normal selection snapshot; selected sets compared only on success"
+ao = mp["alpha_occupancy"]
 assert ao["all_expected_cells_have_alpha"] is True and ao["used_for_source_hits"] is False
 assert ao["expected_pixels"] == ao["actual_hit_pixels"] == ao["raw_alpha_hit_pixels"] == 1024, ao
-assert miss["error"]["details"]["projection"]["alpha_evidence"]["used_for_source_hits"] is False
-assert miss["error"]["details"]["projection"]["examples"]["empty_rays"]
+assert mp["alpha_evidence"]["used_for_source_hits"] is False
+assert mp["ray_prediction"]["examples"]["empty_rays"]
 
 ran = expect_error("range", "PROJECTION_EMPTY_RAYS")
-c = ran["error"]["details"]["projection"]["counts"]
+rp = ran["error"]["details"]["projection"]
+c = rp["ray_prediction"]["counts"]
 assert c["empty_rays"] == c["total_rays"] and c["valid_source_hits"] == 0, c
-assert ran["error"]["details"]["projection"]["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
+ra = rp["actual_hit_transmission"]
+assert ra["strict_interior_actual_hits"] == 0 and ra["strict_interior_actual_misses"] == c["total_rays"], ra
+assert "wrote 0 texels" in (ra["operator_error"] or ""), ra
+assert rp["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
 back = expect_error("back", "PROJECTION_BACKFACE_HITS")
-c = back["error"]["details"]["projection"]["counts"]
-assert c["source_backface_hits"] == c["total_rays"] and c["empty_rays"] == 0 and c["neighbor_wrong_hits"] == 0, c
-assert back["error"]["details"]["projection"]["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
-ex = back["error"]["details"]["projection"]["examples"]["source_backface_hits"][0]
+bp = back["error"]["details"]["projection"]
+c = bp["ray_prediction"]["counts"]
+assert c["source_backface_hits"] == c["total_rays"] and c["empty_rays"] == 0 and c["valid_source_hits"] == 0, c
+assert bp["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
+ex = bp["ray_prediction"]["examples"]["source_backface_hits"][0]
 assert ex["category"] == "source_backface_hit" and ex["facing_dot"] >= 0, ex
-neigh = expect_error("neigh", "PROJECTION_NEIGHBOR_HITS")
-c = neigh["error"]["details"]["projection"]["counts"]
-assert c["neighbor_wrong_hits"] == c["total_rays"] and c["empty_rays"] == 0 and c["source_backface_hits"] == 0, c
-assert neigh["error"]["details"]["projection"]["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
-assert any(o["id"] == "fixture/neigh-block" for o in neigh["error"]["details"]["projection"]["neighbor_objects"])
-ex = neigh["error"]["details"]["projection"]["examples"]["neighbor_wrong_hits"][0]
-assert ex["category"] == "neighbor_wrong_hit" and ex["neighbor_part"] == "fixture/neigh-block", ex
+ba = bp["actual_hit_transmission"]
+assert ba["strict_interior_actual_hits"] == c["total_rays"] and ba["mismatch_count"] == c["total_rays"], ba
+assert ba["examples"][0]["actual_rgb"] == [0.2, 0.4, 0.8] or all(abs(ba["examples"][0]["actual_rgb"][k] - [0.2,0.4,0.8][k]) < 1e-4 for k in range(3))
+
+neigh = load("neigh")
+assert neigh["ok"] is True and neigh["changed"] is False and neigh["report"]["checks"]["all_ok"] is True, neigh.get("error")
+np = neigh["report"]["projection"]
+assert np["ray_prediction"]["passed"] is True
+nc = np["ray_prediction"]["counts"]
+assert nc["total_rays"] == nc["valid_source_hits"] == 992 and nc["empty_rays"] == 0 and nc["source_backface_hits"] == 0, nc
+nr = np["unselected_neighbor_risk"]
+assert nr["risk_only"] is True and nr["neighbors_selected"] is False
+assert nr["counts"] == {"total_rays": 992, "rays_with_risk": 992}, nr["counts"]
+assert any(o["id"] == "fixture/neigh-block" for o in nr["neighbor_objects"])
+assert nr["examples"][0]["neighbor_part"] == "fixture/neigh-block", nr["examples"][0]
+na = np["actual_hit_transmission"]
+assert na["passed"] is True and na["strict_interior_actual_hits"] == 992 and na["mismatch_count"] == 0, na
+assert na["selected_set_matches_normal_bake"] is True
+assert na["source_selected_set"] == ["BK_NormalSourceTemp", "BK_NormalTargetTemp"], na
+assert np["alpha_occupancy"]["used_for_source_hits"] is False
+assert neigh["report"]["normal"]["actual_normal_check"]["passed"] is True
+assert neigh["report"]["normal"]["actual_normal_check"]["strict_interior_checked"] == 992
 
 st = expect_error("shape_target", "UNSUPPORTED_SHAPE_KEYS")
 assert st["error"]["details"]["role"] == "target" and st["error"]["details"]["count"] == 2, st["error"]["details"]
@@ -519,6 +694,22 @@ assert st["error"]["details"]["reason"] == "shape_keys_present"
 ss = expect_error("shape_source", "UNSUPPORTED_SHAPE_KEYS")
 assert ss["error"]["details"]["role"] == "source" and ss["error"]["details"]["count"] == 2, ss["error"]["details"]
 assert ss["error"]["details"]["reason"] == "shape_keys_present"
+two = expect_error("shade_two", "UNSUPPORTED_SHADING")
+assert two["error"]["details"]["role"] == "target" and two["error"]["details"]["smooth_face_count"] == 2, two["error"]["details"]
+assert "smooth_shading" in two["error"]["details"]["reasons"]
+six = expect_error("shade_six", "UNSUPPORTED_SHADING")
+assert six["error"]["details"]["role"] == "target" and six["error"]["details"]["smooth_face_count"] == 6, six["error"]["details"]
+assert "smooth_shading" in six["error"]["details"]["reasons"]
+sharp = expect_error("shade_sharp", "UNSUPPORTED_SHADING")
+assert sharp["error"]["details"]["role"] == "source" and sharp["error"]["details"]["smooth_face_count"] == 2, sharp["error"]["details"]
+assert sharp["error"]["details"]["sharp_edge_count"] > 0, sharp["error"]["details"]
+assert "smooth_shading" in sharp["error"]["details"]["reasons"] and "sharp_edges" in sharp["error"]["details"]["reasons"]
+cst = expect_error("shade_custom_target", "UNSUPPORTED_SHADING")
+assert cst["error"]["details"]["role"] == "target" and cst["error"]["details"]["custom_normals"] is True, cst["error"]["details"]
+assert "custom_normals" in cst["error"]["details"]["reasons"]
+css = expect_error("shade_custom_source", "UNSUPPORTED_SHADING")
+assert css["error"]["details"]["role"] == "source" and css["error"]["details"]["custom_normals"] is True, css["error"]["details"]
+assert "custom_normals" in css["error"]["details"]["reasons"]
 mod = expect_error("mod", "UNSUPPORTED_MODIFIER")
 assert mod["error"]["details"]["role"] == "source" and mod["error"]["details"]["count"] == 1, mod["error"]["details"]
 ov = expect_error("overlap", "UV_OVERLAP")
@@ -528,18 +719,163 @@ expect_error("bad_range", "INVALID_OPTION")
 oe = expect_error("output_exists", "OUTPUT_EXISTS")
 assert oe["error"]["details"]["phase"] == "preflight"
 assert open(os.path.join(delivery, "out_fail", "sentinel.png"), "rb").read() == b"SENTINEL-NORMAL-PNG"
-for name in ["miss", "range", "back", "neigh", "shape_target", "shape_source", "mod", "overlap", "bad_cage", "bad_range"]:
+for name in ["miss", "range", "back", "shape_target", "shape_source", "shade_two", "shade_six", "shade_sharp", "shade_custom_target", "shade_custom_source", "mod", "overlap", "bad_cage", "bad_range"]:
     assert not os.path.exists(os.path.join(delivery, "out_fail", name + ".png")), name
-print("ok: projection categories / static / UV failures isolated; alpha is never source-hit evidence")
+print("ok: projection categories / neighbor risk / shading / static / UV failures isolated; alpha is never source-hit evidence")
 PY
 
+mv "$DELIVERY/out/neighbor_risk.png" "$MOVED/neighbor_risk.png"
 run_script "$S_MAIN" "$WORK/probe.js" "{}" "$WORK/probe_after_failures.json"
 close_session "$S_MAIN"
 
 # ---------------------------------------------------------------------------
-# 4. Reopen delivery copy, residue and source/delivery hash checks
+# 4. World-length cage/range, uniform world scales and short-range controls
 # ---------------------------------------------------------------------------
-log "4. Reopen delivery copy, restore check and source/delivery hashes"
+log "4. World-length cage/range and 1x/object2x/parent2x scale matrix"
+open_existing "$S_WORLD" "$DELIVERY/world_delivery.blend"
+run_script "$S_WORLD" "$WORK/probe.js" "{}" "$WORK/probe_world_before.json"
+for spec in "scale1:world/scale1:world/high-scale1:2.5" "object2:world/object2:world/high-object2:2.5" "parent2:world/parent2:world/high-parent2:2.5" "object2_range245:world/object2:world/high-object2:2.45" "object2_range150:world/object2:world/high-object2:1.5"; do
+  IFS=: read -r label part src range <<< "$spec"
+  run_normal "$S_WORLD" "{\"op\":\"normal\",\"part\":\"$part\",\"source_part\":\"$src\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_world/$label.png\",\"cage_extrusion\":1.4,\"max_ray_distance\":$range}" "$WORK/world_$label.json"
+done
+for spec in "short_scale1:world/scale1:world/high-scale1" "short_object2:world/object2:world/high-object2" "short_parent2:world/parent2:world/high-parent2"; do
+  IFS=: read -r label part src <<< "$spec"
+  run_normal "$S_WORLD" "{\"op\":\"normal\",\"part\":\"$part\",\"source_part\":\"$src\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_world_fail/$label.png\",\"cage_extrusion\":1.4,\"max_ray_distance\":1.1}" "$WORK/world_$label.json"
+done
+run_script "$S_WORLD" "$WORK/probe.js" "{}" "$WORK/probe_world_after.json"
+close_session "$S_WORLD"
+
+python3 - "$WORK" "$DELIVERY" "$MOVED" "$CONVERT" <<'PY'
+import collections, hashlib, json, math, os, subprocess, sys
+w, delivery, moved, convert = sys.argv[1:5]
+def load(name): return json.load(open(os.path.join(w, name + ".json.result")))
+def decode(path): return subprocess.run([convert, path, "-depth", "8", "rgba:-"], check=True, capture_output=True).stdout
+def norm(v):
+    l = math.sqrt(sum(x * x for x in v)); return tuple(x / l for x in v)
+def dot(a, b): return sum(x * y for x, y in zip(a, b))
+
+R = 128
+n_left = norm((-0.8, 0.0, 1.0))
+n_right = norm((0.8, 0.0, 1.0))
+exp_colors = {}
+for n in (n_left, n_right):
+    enc = (0.5 + 0.5 * n[0], 0.5, 0.5 + 0.5 * n[2])
+    exp_colors[n] = tuple(max(0, min(255, round(255 * c))) for c in enc)
+exp_left = exp_colors[n_left]; exp_right = exp_colors[n_right]; exp_flat = (128, 128, 255)
+assert exp_left == (48, 128, 227) and exp_right == (207, 128, 227), (exp_left, exp_right)
+
+for label, part, scale in [("scale1", "world/scale1", 1.0), ("object2", "world/object2", 2.0), ("parent2", "world/parent2", 2.0)]:
+    r = load("world_" + label)
+    assert r["ok"] is True and r["changed"] is False and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
+    bu = r["report"]["binding_units"]
+    assert bu["cage_extrusion_world"] == 1.4 and bu["max_ray_distance_world"] == 2.5
+    assert bu["target_effective_world_uniform_scale"] == scale
+    assert abs(bu["operator_cage_extrusion"] - 1.4 / scale) < 1e-12
+    assert bu["operator_max_ray_distance"] == 2.5
+    assert r["report"]["projection"]["binding"]["target_effective_world_uniform_scale"] == scale
+    rp = r["report"]["projection"]["ray_prediction"]
+    assert rp["passed"] is True and rp["counts"] == {"total_rays": 7680, "valid_source_hits": 7680, "empty_rays": 0, "source_backface_hits": 0, "invalid_predictions": 0}, rp["counts"]
+    nr = r["report"]["projection"]["unselected_neighbor_risk"]
+    assert nr["counts"] == {"total_rays": 7680, "rays_with_risk": 0}, nr["counts"]
+    act = r["report"]["projection"]["actual_hit_transmission"]
+    assert act["passed"] is True and act["strict_interior_actual_hits"] == 7680 and act["strict_interior_actual_misses"] == 0 and act["mismatch_count"] == 0, act
+    assert act["operator_cage_extrusion"] == bu["operator_cage_extrusion"] and act["operator_max_ray_distance"] == 2.5
+    assert act["selected_set_matches_normal_bake"] is True
+    assert act["source_selected_set"] == ["BK_NormalSourceTemp", "BK_NormalTargetTemp"], act
+    nv = r["report"]["normal"]["actual_normal_check"]
+    assert nv["passed"] is True and nv["strict_interior_checked"] == 7680 and nv["mismatch_count"] == 0, nv
+    assert nv["max_abs_channel_error"] < 0.0001, nv
+
+raws = {}
+for label in ["scale1", "object2", "parent2"]:
+    path = os.path.join(delivery, "out_world", label + ".png")
+    raws[label] = decode(path)
+    assert hashlib.sha256(raws[label]).hexdigest() == hashlib.sha256(raws["scale1"]).hexdigest(), label
+assert raws["scale1"] == raws["object2"] == raws["parent2"]
+
+def inspect_world(raw, label):
+    assert len(raw) == R * R * 4
+    counts = collections.Counter()
+    max_angle = 0.0
+    for y in range(R):
+        v = (y + 0.5) / R
+        rawrow = R - 1 - y
+        for x in range(R):
+            u = (x + 0.5) / R
+            if not (0.125 < u < 0.875 and 0.125 < v < 0.75):
+                continue
+            o = (rawrow * R + x) * 4
+            rgb = tuple(raw[o:o + 3])
+            assert raw[o + 3] == 255
+            rel = (u - 0.125) / 0.75 * 2.0 - 1.0
+            if 0.0 < rel < 0.25:
+                exp = exp_left; nt = norm((-0.8, 0.0, 1.0))
+            elif 0.25 < rel < 0.5:
+                exp = exp_right; nt = norm((0.8, 0.0, 1.0))
+            else:
+                exp = exp_flat; nt = (0.0, 0.0, 1.0)
+            for c in range(3):
+                assert abs(rgb[c] - exp[c]) <= 1, (label, x, y, rgb, exp, rel)
+            dec = [2.0 * rgb[c] / 255.0 - 1.0 for c in range(3)]
+            dl = math.sqrt(sum(q * q for q in dec))
+            assert dl > 0.5
+            dec = tuple(q / dl for q in dec)
+            ang = math.degrees(math.acos(max(-1.0, min(1.0, dot(dec, nt)))))
+            max_angle = max(max_angle, ang)
+            counts[rgb] += 1
+    assert counts[(48, 128, 227)] >= 900 and counts[(207, 128, 227)] >= 900, counts
+    # Counts at ±1 byte may split a few pixels; verify total UV rect and exact dominant sets.
+    assert sum(counts.values()) == 7680, counts
+    assert counts[(48, 128, 227)] == 960 and counts[(207, 128, 227)] == 960 and counts[(128, 128, 255)] == 5760, counts
+    assert max_angle < 1.0, (label, max_angle)
+for label in ["scale1", "object2", "parent2"]:
+    inspect_world(raws[label], label)
+
+# 2.45 and 1.5 world ranges on the 2x object must hit all slopes/full ridge (old bug lost pixels or failed).
+for label, rng in [("object2_range245", 2.45), ("object2_range150", 1.5)]:
+    r = load("world_" + label)
+    assert r["ok"] is True and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
+    assert r["report"]["binding_units"]["max_ray_distance_world"] == rng
+    assert r["report"]["binding_units"]["operator_max_ray_distance"] == rng
+    assert abs(r["report"]["binding_units"]["operator_cage_extrusion"] - 0.7) < 1e-12
+    assert r["report"]["projection"]["actual_hit_transmission"]["strict_interior_actual_hits"] == 7680
+    raw = decode(os.path.join(delivery, "out_world", label + ".png"))
+    assert raw == raws["scale1"], label
+    assert hashlib.sha256(raw).hexdigest() == hashlib.sha256(raws["scale1"]).hexdigest(), label
+
+short_counts = []
+for label, scale in [("short_scale1", 1.0), ("short_object2", 2.0), ("short_parent2", 2.0)]:
+    r = load("world_" + label)
+    assert r["ok"] is False and r["changed"] is False and r["error"]["code"] == "PROJECTION_EMPTY_RAYS", (label, r.get("error"))
+    d = r["error"]["details"]
+    assert abs(d["binding_units"]["operator_cage_extrusion"] - 1.4 / scale) < 1e-12
+    assert d["binding_units"]["max_ray_distance_world"] == 1.1 and d["binding_units"]["operator_max_ray_distance"] == 1.1
+    rp = d["projection"]["ray_prediction"]
+    c = rp["counts"]
+    assert c["empty_rays"] > 0 and c["valid_source_hits"] > 0 and c["source_backface_hits"] == 0 and c["invalid_predictions"] == 0, (label, c)
+    act = d["projection"]["actual_hit_transmission"]
+    assert act["strict_interior_actual_hits"] == c["valid_source_hits"], (label, act)
+    assert act["strict_interior_actual_misses"] == c["empty_rays"] and act["mismatch_count"] == 0, (label, act)
+    assert act["operator_error"] is None
+    assert d["projection"]["alpha_occupancy"]["all_expected_cells_have_alpha"] is True
+    short_counts.append((c["total_rays"], c["valid_source_hits"], c["empty_rays"], c["source_backface_hits"], c["invalid_predictions"], act["strict_interior_actual_hits"]))
+    assert not os.path.exists(os.path.join(delivery, "out_world_fail", label + ".png"))
+assert short_counts[0] == short_counts[1] == short_counts[2], short_counts
+
+before = json.load(open(os.path.join(w, "probe_world_before.json.result")))
+after = json.load(open(os.path.join(w, "probe_world_after.json.result")))
+assert before == after, "world-scale scripts changed or left residue in the live scene"
+for fn in ["scale1.png", "object2.png", "parent2.png", "object2_range245.png", "object2_range150.png"]:
+    os.replace(os.path.join(delivery, "out_world", fn), os.path.join(moved, "world_" + fn))
+assert os.listdir(os.path.join(delivery, "out_world")) == []
+assert os.listdir(os.path.join(delivery, "out_world_fail")) == []
+print("ok: world cage/range scale matrix (1x/object2x/parent2x) identical 960/960/5760 slopes; short-range controls match")
+PY
+
+# ---------------------------------------------------------------------------
+# 5. Reopen delivery copy, residue and source/delivery hash checks
+# ---------------------------------------------------------------------------
+log "5. Reopen delivery copy, restore check and source/delivery hashes"
 open_existing "$S_REOPEN" "$DELIVERY/normal_delivery.blend"
 run_script "$S_REOPEN" "$WORK/probe.js" "{}" "$WORK/probe_reopen.json"
 close_session "$S_REOPEN"
