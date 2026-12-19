@@ -1684,12 +1684,16 @@ fn shared_settings(
     Value::Object(settings)
 }
 
+/// Compare the physical camera and lighting settings returned by preview.js.
+/// `unit_scale_length` is intentionally excluded: it describes the scene's
+/// internal unit representation, while every camera/framing value above is
+/// already normalized to metres.
 fn ensure_identical_preview_settings(
     left: &Value,
     right: &Value,
     view: &str,
 ) -> Result<(), BkError> {
-    const FIELDS: [&str; 23] = [
+    const FIELDS: [&str; 22] = [
         "view",
         "target",
         "mode",
@@ -1712,7 +1716,6 @@ fn ensure_identical_preview_settings(
         "cycles_device",
         "wireframe",
         "focus",
-        "unit_scale_length",
     ];
     for field in FIELDS {
         let left_value = left.get(field).cloned().unwrap_or(Value::Null);
@@ -2565,6 +2568,66 @@ mod tests {
             resolve_focus_value("7", &[&string_only]).unwrap(),
             json!("7")
         );
+    }
+
+    #[test]
+    fn preview_equality_ignores_internal_unit_scale_but_detects_physical_mismatch() {
+        let left = json!({
+            "view": "front",
+            "target": [0.0, 0.2, 0.4],
+            "mode": "orthographic",
+            "camera_type": "ORTHO",
+            "location": [0.0, -10.0, 0.4],
+            "rotation_euler": [std::f64::consts::FRAC_PI_2, 0.0, 0.0],
+            "ortho_scale": 1.2,
+            "lens_mm": null,
+            "distance": 10.0,
+            "sensor_width_mm": 36.0,
+            "clip_start": 0.01,
+            "clip_end": 2000.0,
+            "resolution": 128,
+            "resolution_x": 128,
+            "resolution_y": 128,
+            "frame_m": 1.2,
+            "pixels_per_meter": 106.6666667,
+            "samples": 1,
+            "engine": "CYCLES",
+            "cycles_device": "CPU",
+            "wireframe": false,
+            "focus": null,
+            "unit_scale_length": 1.0,
+            "world": {"color": [0.13, 0.145, 0.17], "strength": 1.0},
+            "studio_lights": [{
+                "name": "BK_Preview_Key", "type": "SUN", "energy": 1.5, "angle": 0.05,
+                "direction": [0.0, 0.0, 1.0]
+            }],
+        });
+        let mut right = left.clone();
+        right["unit_scale_length"] = json!(0.009999999776482582);
+        ensure_identical_preview_settings(&left, &right, "front").unwrap();
+
+        right["ortho_scale"] = json!(1.2001);
+        let error = ensure_identical_preview_settings(&left, &right, "front").unwrap_err();
+        assert_eq!(error.code, "PREVIEW_MISMATCH");
+        assert_eq!(error.details.unwrap()["field"], "ortho_scale");
+
+        let mut right = left.clone();
+        right["location"] = json!([0.0, -9.0, 0.4]);
+        let error = ensure_identical_preview_settings(&left, &right, "front").unwrap_err();
+        assert_eq!(error.code, "PREVIEW_MISMATCH");
+        assert_eq!(error.details.unwrap()["field"], "location");
+
+        let mut right = left.clone();
+        right["world"]["strength"] = json!(2.0);
+        let error = ensure_identical_preview_settings(&left, &right, "front").unwrap_err();
+        assert_eq!(error.code, "PREVIEW_MISMATCH");
+        assert_eq!(error.details.unwrap()["field"], "world");
+
+        let mut right = left.clone();
+        right["studio_lights"][0]["energy"] = json!(2.0);
+        let error = ensure_identical_preview_settings(&left, &right, "front").unwrap_err();
+        assert_eq!(error.code, "PREVIEW_MISMATCH");
+        assert_eq!(error.details.unwrap()["field"], "studio_lights");
     }
 
     #[test]
@@ -3609,5 +3672,125 @@ mod tests {
         );
         assert_eq!(fs::read(&small).unwrap(), before_small);
         assert_eq!(fs::read(&large).unwrap(), before_large);
+    }
+
+    #[test]
+    fn real_baku_cross_unit_chair_uses_same_physical_camera_and_projection() {
+        let ba = test_ba();
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let meters = dir.path().join("chair-meters.blend");
+        let centimeters = dir.path().join("chair-centimeters.blend");
+        build_chair(&ba, &meters, 0.5);
+        build_chair_with(
+            &ba,
+            &centimeters,
+            json!({ "seat_width": 0.5 }),
+            Some(
+                "C.scene.unit_settings.system = 'METRIC';\
+                 C.scene.unit_settings.scale_length = 0.01;\
+                 D.objects.get('BK_Chair_Root').scale = [100, 100, 100];\
+                 return true;",
+            ),
+        );
+        let before_meters = fs::read(&meters).unwrap();
+        let before_centimeters = fs::read(&centimeters).unwrap();
+
+        let session = "cross-unit";
+        let result = compare_variants(
+            &config,
+            session,
+            "meters",
+            &meters,
+            "centimeters",
+            &centimeters,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                resolution: Some(192),
+                samples: Some(1),
+                ortho_scale: Some(1.2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result["inputs"],
+            json!({ "left": { "name": "meters" }, "right": { "name": "centimeters" } })
+        );
+        let left_settings = &result["views"]["front"]["settings"]["left"];
+        let right_settings = &result["views"]["front"]["settings"]["right"];
+        approx(
+            &left_settings["unit_scale_length"],
+            1.0,
+            1e-6,
+            "metres unit scale",
+        );
+        approx(
+            &right_settings["unit_scale_length"],
+            0.01,
+            1e-6,
+            "centimetres unit scale",
+        );
+        for key in [
+            "target",
+            "ortho_scale",
+            "location",
+            "rotation_euler",
+            "frame_m",
+            "pixels_per_meter",
+            "clip_start",
+            "clip_end",
+            "world",
+            "studio_lights",
+        ] {
+            assert_eq!(
+                left_settings[key], right_settings[key],
+                "cross-unit physical preview field {key} differs"
+            );
+        }
+        approx(
+            &left_settings["pixels_per_meter"],
+            160.0,
+            1e-4,
+            "pixels per metre",
+        );
+        approx(
+            &result["measurements"]["left"]["dimensions"][0],
+            0.5,
+            1e-4,
+            "metres chair width",
+        );
+        approx(
+            &result["measurements"]["right"]["dimensions"][0],
+            0.5,
+            1e-4,
+            "centimetres chair width in metres",
+        );
+
+        let out_dir = PathBuf::from(result["output_dir"].as_str().unwrap());
+        let left_box = foreground_bbox(&out_dir.join("left.png"));
+        let right_box = foreground_bbox(&out_dir.join("right.png"));
+        let left_width = left_box.2 - left_box.0 + 1;
+        let right_width = right_box.2 - right_box.0 + 1;
+        let expected_width = 0.5 / 1.2 * 192.0;
+        assert!(
+            (left_width as f64 - expected_width).abs() <= 2.0,
+            "metres projected width {left_width}, expected {expected_width}"
+        );
+        assert!(
+            (right_width as f64 - expected_width).abs() <= 2.0,
+            "centimetres projected width {right_width}, expected {expected_width}"
+        );
+        assert_eq!(
+            left_width, right_width,
+            "same chair must project to the same pixel width across units"
+        );
+        assert_eq!(
+            left_box.3 - left_box.1,
+            right_box.3 - right_box.1,
+            "same chair must project to the same pixel height across units"
+        );
+        assert_eq!(fs::read(&meters).unwrap(), before_meters);
+        assert_eq!(fs::read(&centimeters).unwrap(), before_centimeters);
     }
 }
