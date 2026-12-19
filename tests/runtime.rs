@@ -826,6 +826,228 @@ fn assert_lit_png_contrast(path: &Path) {
 }
 
 #[test]
+fn chair_branches_preserve_the_baseline_and_exclude_undone_edits() {
+    let temp = TempDir::new("history");
+    let home = temp.path();
+    let _cleanup = Cleanup::new(home, &["a", "b"]);
+    let run = |args: &[&str]| real_session(home, "a", args)["data"].clone();
+    let inspect = || run(&["inspect"]);
+    let part = |report: &Value, suffix: &str| {
+        report["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == format!("baku-kit/chair/v1/object/{suffix}"))
+            .unwrap()
+            .clone()
+    };
+    run(&["session", "reset"]);
+    let base = run(&["branch", "narrow"]);
+    assert_eq!(base["sequence"], 2);
+    let baseline = home.join("scenes/a/blends/rev-000001.blend");
+    let contents = fs::read(&baseline).unwrap();
+    real_session_err(
+        home,
+        "a",
+        &["session", "save", baseline.to_str().unwrap()],
+        2,
+        "RESERVED_PATH",
+    );
+    let chair = run(&["chair", "--seat-width", "0.4"]);
+    assert_eq!(chair["branch"], "narrow");
+    let original = inspect();
+    run(&["backrest", "26"]);
+    let reclined = inspect();
+    for id in ["leg.fl", "leg.fr", "leg.rl", "leg.rr"] {
+        assert_eq!(part(&original, id), part(&reclined, id));
+    }
+    assert_ne!(
+        part(&original, "backrest.shell"),
+        part(&reclined, "backrest.shell")
+    );
+    run(&["undo"]);
+    assert_eq!(original, inspect());
+    real_session_err(
+        home,
+        "a",
+        &[
+            "backrest",
+            "15",
+            "--expect-sequence",
+            &chair["sequence"].to_string(),
+        ],
+        5,
+        "STALE_HEAD",
+    );
+    let log = run(&["history"]);
+    assert_eq!(log["ancestry"].as_array().unwrap().len(), 2);
+    assert_ne!(real_session_run(home, "a", &["chair"], None, &[]).code, 0);
+    assert_eq!(run(&["history"]), log);
+    run(&["branch", "wide", "--from", base["head"].as_str().unwrap()]);
+    run(&["chair", "--seat-width", "0.5"]);
+    let wide = inspect();
+    for (scene, width) in [(&original, 0.4), (&wide, 0.5)] {
+        assert!(
+            (part(scene, "seat.cushion")["dimensions"][0]
+                .as_f64()
+                .unwrap()
+                - width)
+                .abs()
+                < 1e-5
+        );
+    }
+    run(&["switch", "narrow"]);
+    assert_eq!(original, inspect());
+    assert_eq!(fs::read(baseline).unwrap(), contents);
+    assert!(run(&["session", "info"])["filepath"]
+        .as_str()
+        .unwrap()
+        .ends_with("working.blend"));
+    let path = home.join("seat.glb");
+    let file = path.to_str().unwrap();
+    run(&["export", file]);
+    real_session(home, "b", &["session", "reset"]);
+    real_session(
+        home,
+        "b",
+        &[
+            "import",
+            file,
+            "--labels",
+            r#"{"baku-kit/chair/v1/object/seat.cushion":"Cushion"}"#,
+        ],
+    );
+    let imported = real_session(home, "b", &["inspect"]);
+    let seat = part(&imported["data"], "seat.cushion");
+    assert_eq!(seat["label"], "Cushion");
+    assert!((seat["dimensions"][0].as_f64().unwrap() - 0.4).abs() < 1e-5);
+    ok(real_session_run(
+        home,
+        "a",
+        &["script", "-"],
+        Some(r#"D.objects.get("BK_Chair_Leg_FL").location[0] += 0.1; return true;"#),
+        &[],
+    ));
+    real_session_err(home, "a", &["switch", "wide"], 5, "UNTRACKED_CHANGES");
+    run(&["sync"]);
+    let edited = inspect();
+    assert_ne!(part(&original, "leg.fl"), part(&edited, "leg.fl"));
+    run(&["backrest", "23"]);
+    assert_eq!(part(&edited, "leg.fl"), part(&inspect(), "leg.fl"));
+    let history = run(&["history"]);
+    assert_eq!(history["ancestry"][2]["recorded"], false);
+    assert_eq!(
+        history["ancestry"][3]["changed"].as_array().unwrap().len(),
+        3
+    );
+    let hand_edited = inspect();
+    let rebuilt = run(&["chair", "--rebuild-as", "metal", "--material", "metal"]);
+    assert_eq!(rebuilt["branch"], "metal");
+    assert_eq!(rebuilt["result"]["params"]["backrest_angle"], 23);
+    assert_eq!(rebuilt["result"]["params"]["seat_width"], 0.4);
+    assert_ne!(part(&inspect(), "leg.fl"), part(&edited, "leg.fl"));
+    run(&["switch", "narrow"]);
+    assert_eq!(inspect(), hand_edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_mesh_edit_requires_reconciliation_without_replay() {
+    let temp = TempDir::new("recovery");
+    let home = temp.path();
+    let _cleanup = Cleanup::new(home, &["edit"]);
+    let run = |args: &[&str]| real_session(home, "edit", args)["data"].clone();
+    run(&["session", "reset"]);
+    run(&["chair"]);
+    let target = "baku-kit/chair/v1/object/seat.cushion";
+    let before = run(&["history"]);
+    let selected = run(&["select", target]);
+    assert_eq!(selected["sequence"], before["sequence"]);
+    real_session_err(
+        home,
+        "edit",
+        &["edit", "transform", target, r#"{"scale":0}"#],
+        2,
+        "INVALID_OPTION",
+    );
+    assert_eq!(run(&["history"]), before);
+    let wrapper = fake_ba(
+        home,
+        r#"for arg do
+        if [ "$arg" = snapshot.save ]; then exit 1; fi
+    done
+    exec "$REAL_BA" "$@""#,
+    );
+    let edit = ["edit", "transform", target, r#"{"translate":[0,0,0.1]}"#];
+    error(
+        real_session_run(
+            home,
+            "edit",
+            &edit,
+            None,
+            &[
+                ("BK_BA", &wrapper),
+                ("REAL_BA", pinned_ba().to_str().unwrap()),
+            ],
+        ),
+        7,
+        "PUBLICATION_UNCERTAIN",
+    );
+    let interrupted = run(&["history"]);
+    assert_eq!(interrupted["head"], before["head"]);
+    real_session_err(home, "edit", &edit, 5, "REQUEST_PENDING");
+    let request = interrupted["pending"][0]["request_id"].as_str().unwrap();
+    run(&["sync", "--reconcile", request]);
+    let current = run(&["select", target]);
+    let top = |r: &Value| r["summary"]["bounds"]["max"][2].as_f64().unwrap();
+    assert!((top(&current) - top(&selected) - 0.1).abs() < 1e-5);
+    assert_eq!(run(&["history"])["pending"], serde_json::json!([]));
+    run(&["undo"]);
+    assert_eq!(top(&run(&["select", target])), top(&selected));
+}
+
+#[test]
+fn export_isolates_unit_conversion_and_preserves_the_last_good_asset() {
+    let temp = TempDir::new("export");
+    let home = temp.path();
+    let _cleanup = Cleanup::new(home, &["live"]);
+    let run = |args: &[&str]| real_session(home, "live", args);
+    run(&["session", "reset"]);
+    let script = |code| {
+        ok(real_session_run(
+            home,
+            "live",
+            &["script", "-"],
+            Some(code),
+            &[],
+        ))
+    };
+    script(
+        r#"C.scene.unit_settings.system="METRIC"; C.scene.unit_settings.scale_length=0.01;
+        bpy.ops.mesh.primitive_cube_add({size:20}); C.active_object.delta_scale=[2,1,1];
+        C.active_object["bk_id"]="seat"; C.active_object["private_note"]="internal-only"; return true;"#,
+    );
+    let before = run(&["inspect"]);
+    let path = home.join("chair seat.glb");
+    let args = ["export", path.to_str().unwrap()];
+    let exported = run(&args);
+    assert_eq!(exported["data"]["parts"][0]["id"], "seat");
+    assert_eq!(before, run(&["inspect"]));
+    assert_eq!(
+        script(r#"return [D.filepath,D.objects.get("Cube")["private_note"]];"#)["data"]["result"],
+        serde_json::json!(["", "internal-only"])
+    );
+    let asset = fs::read(&path).unwrap();
+    assert!(asset.starts_with(b"glTF"));
+    assert!(!String::from_utf8_lossy(&asset).contains("internal-only"));
+    script(
+        r#"C.scene.collection.objects.link(D.objects.new("Bad",D.curves.new("Bad","CURVE"))); return true;"#,
+    );
+    assert_ne!(real_session_run(home, "live", &args, None, &[]).code, 0);
+    assert_eq!(fs::read(path).unwrap(), asset);
+}
+
+#[test]
 fn release_gate_real_cpu_workflow_reconnect_snapshots_render_and_symlink_save() {
     let temp = TempDir::new("real-flow");
     let home = temp.path().join("home");
