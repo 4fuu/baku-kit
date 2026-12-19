@@ -1588,7 +1588,7 @@ case " $* " in
     printf '{"path":"%s"}\n' "$f"
     ;;
   *" session.info "*)
-    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[]}'
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
     ;;
   *" script.run "*)
     printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
@@ -1778,13 +1778,14 @@ fn reset_scene_claim_rejects_native_edit_and_other_empty_blend() {
         &[
             "claim-normal",
             "claim-native",
+            "claim-render",
             "claim-opened",
             "claim-source",
         ],
     );
     let ba = pinned_ba();
     let runtime = home.join("runtime");
-    let raw_ba = |session: &str, args: &[&str]| {
+    let raw_ba = |session: &str, args: &[&str]| -> Value {
         let output = Command::new(ba)
             .arg("--runtime-dir")
             .arg(&runtime)
@@ -1799,9 +1800,18 @@ fn reset_scene_claim_rejects_native_edit_and_other_empty_blend() {
             "raw ba {session} {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "raw ba {session} {args:?} returned non-JSON ({err}): {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        })
     };
 
     real_session(home, "claim-normal", &["session", "reset"]);
+    let reset_info = raw_ba("claim-normal", &["session.info"]);
+    assert_eq!(reset_info["snapshots"], serde_json::json!([]));
+    assert_eq!(reset_info["current_snapshot"], Value::Null);
     real_session(home, "claim-normal", &["branch", "fresh"]);
     let normal = real_session(home, "claim-normal", &["history"]);
     let normal = &normal["data"];
@@ -1829,6 +1839,31 @@ fn reset_scene_claim_rejects_native_edit_and_other_empty_blend() {
     assert_eq!(native["empty_start"], false);
     assert_eq!(native["ancestry"][0]["recorded"], false);
     assert_eq!(native["ancestry"][0]["gaps"][0]["kind"], "external");
+
+    real_session(home, "claim-render", &["session", "reset"]);
+    raw_ba("claim-render", &["snapshot.save", "--name", "base"]);
+    raw_ba(
+        "claim-render",
+        &[
+            "script.run",
+            "--code",
+            r#"C.scene.render.resolution_x = 777; return {};"#,
+        ],
+    );
+    let diff = raw_ba("claim-render", &["snapshot.diff", "--name", "base"]);
+    assert!(
+        diff["summary"]["changed"].as_u64().unwrap_or(0) >= 1,
+        "native render setting change was not visible to Baku diff: {diff}"
+    );
+    real_session(home, "claim-render", &["chair"]);
+    let render = real_session(home, "claim-render", &["history"]);
+    assert_eq!(render["data"]["start"]["kind"], "insufficient");
+    assert_eq!(render["data"]["empty_start"], false);
+    assert_eq!(
+        render["data"]["ancestry"][0]["operation"]["kind"],
+        "baseline"
+    );
+    assert_eq!(render["data"]["ancestry"][0]["recorded"], false);
 
     raw_ba(
         "claim-source",

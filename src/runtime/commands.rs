@@ -732,11 +732,16 @@ pub(crate) fn start_fingerprint(
     session: &str,
     inspection: &Value,
 ) -> Result<Value, BkError> {
-    let info = sync_read(adapter, session, "session.info", json!({}))?;
+    let info = sync_read(adapter, session, "session.info", json!({"digest": true}))?;
     let filepath = info
         .get("filepath")
         .and_then(Value::as_str)
         .ok_or_else(|| BkError::state("INVALID_SESSION_INFO", "Missing session filepath"))?;
+    let digest = info
+        .get("digest")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| BkError::state("INVALID_SESSION_INFO", "Missing scene digest"))?;
     let scene = script_result(sync_read(
         adapter,
         session,
@@ -751,7 +756,7 @@ pub(crate) fn start_fingerprint(
     }
     Ok(json!({
         "inspection": inspection,
-        "session": {"filepath": filepath},
+        "session": {"filepath": filepath, "digest": digest},
         "scene": scene,
     }))
 }

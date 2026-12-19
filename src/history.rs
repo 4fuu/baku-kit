@@ -1784,7 +1784,10 @@ fn valid_fresh_fingerprint(fingerprint: &Value) -> bool {
         && object
             .get("session")
             .and_then(Value::as_object)
-            .is_some_and(|session| session.get("filepath").and_then(Value::as_str) == Some(""))
+            .is_some_and(|session| {
+                session.get("filepath").and_then(Value::as_str) == Some("")
+                    && session.get("digest").is_some_and(Value::is_object)
+            })
         && object.get("scene").is_some_and(Value::is_object)
 }
 
@@ -3112,7 +3115,10 @@ mod tests {
     fn empty_fingerprint(inspection: &Value) -> Value {
         json!({
             "inspection": inspection,
-            "session": {"dirty": false, "filepath": ""},
+            "session": {
+                "filepath": "",
+                "digest": {"cameras": {}, "scene": "empty-reset-digest"}
+            },
             "scene": {"scene_name": "Scene", "scene_props": {}, "objects": []},
         })
     }
@@ -3465,6 +3471,24 @@ mod tests {
             .baseline_start(&lock3, &empty_inspection(), &opened_blend)
             .unwrap();
         assert_eq!(start.evidence.kind(), "insufficient");
+
+        let mut changed_digest = empty_fingerprint(&empty_inspection());
+        changed_digest["session"]["digest"]["scene"] = json!("changed-render-settings");
+        let start = insufficient
+            .store
+            .baseline_start(&lock3, &empty_inspection(), &changed_digest)
+            .unwrap();
+        assert_eq!(start.evidence.kind(), "insufficient");
+
+        let mut missing_digest = empty_fingerprint(&empty_inspection());
+        missing_digest["session"]
+            .as_object_mut()
+            .unwrap()
+            .remove("digest");
+        expect_err(
+            insufficient.store.mark_fresh_empty(&lock3, &missing_digest),
+            "INVALID_START_FINGERPRINT",
+        );
 
         let mut bad_fresh = empty_fingerprint(&empty_inspection());
         bad_fresh["session"]["filepath"] = json!("/tmp/not-fresh.blend");
