@@ -271,7 +271,7 @@ fn sync_call(
     Ok(body)
 }
 
-fn sync_mutation(
+pub(crate) fn sync_mutation(
     adapter: &BaAdapter,
     session: &str,
     command: &str,
@@ -289,7 +289,7 @@ fn sync_mutation(
     )
 }
 
-fn sync_read(
+pub(crate) fn sync_read(
     adapter: &BaAdapter,
     session: &str,
     command: &str,
@@ -306,7 +306,7 @@ fn sync_read(
     )
 }
 
-fn with_session<F>(config: &Config, command: &str, f: F) -> CommandResult
+pub(crate) fn with_session<F>(config: &Config, command: &str, f: F) -> CommandResult
 where
     F: FnOnce(&BaAdapter, &str, Meta) -> Result<CommandResult, BkError>,
 {
@@ -437,7 +437,7 @@ pub fn session_open(config: &Config, raw_path: String) -> CommandResult {
 
 pub fn session_save(config: &Config, raw_path: String) -> CommandResult {
     with_session(config, "session.save", move |adapter, session, meta| {
-        let path = resolve_output_path(Path::new(&raw_path))?;
+        let path = resolve_output_path(config, Path::new(&raw_path))?;
         let _lock = acquire_writer_lock(config, session, None)?;
         let call = sync_mutation(
             adapter,
@@ -621,21 +621,24 @@ fn preview_post_error(body: &Value, requested: bool, failed: &str, error: &Value
     }
 }
 
+pub(crate) fn script_result(mut reply: Value) -> Result<Value, BkError> {
+    if let Some(path) = reply["result_file"].as_str() {
+        let file = fs::File::open(path)
+            .map_err(|err| io_error(format!("Could not read script result {path}: {err}")))?;
+        serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|err| io_error(format!("Invalid script result {path}: {err}")))
+    } else {
+        Ok(reply["result"].take())
+    }
+}
+
 pub fn inspect_scene(adapter: &BaAdapter, session: &str) -> Result<Value, BkError> {
-    let mut reply = sync_read(
+    let mut scene = script_result(sync_read(
         adapter,
         session,
         "script.run",
         json!({"code": include_str!("../../scripts/inspect.js")}),
-    )?;
-    let mut scene = if let Some(path) = reply["result_file"].as_str() {
-        let file = fs::File::open(path)
-            .map_err(|err| io_error(format!("Could not read inspection {path}: {err}")))?;
-        serde_json::from_reader(std::io::BufReader::new(file))
-            .map_err(|err| io_error(format!("Invalid inspection {path}: {err}")))?
-    } else {
-        reply["result"].take()
-    };
+    )?)?;
     let invalid = || BkError::state("INVALID_INSPECTION", "Missing scene geometry report");
     scene["complete"].as_bool().ok_or_else(invalid)?;
     let parts = scene
@@ -893,7 +896,7 @@ pub fn render(config: &Config, command: RenderCmd) -> CommandResult {
         let mut params = Map::new();
         let mut requested_path = None;
         if let Some(raw) = command.path.as_deref() {
-            let path = resolve_output_path(Path::new(raw))?;
+            let path = resolve_output_path(config, Path::new(raw))?;
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|err| {
@@ -992,7 +995,7 @@ pub fn render(config: &Config, command: RenderCmd) -> CommandResult {
             data.insert("terminal".into(), true.into());
             data.insert("timed_out".into(), false.into());
             if let Some(path) = data.get("path").and_then(Value::as_str).map(str::to_string) {
-                let absolute = resolve_output_path(Path::new(&path))?;
+                let absolute = resolve_output_path(config, Path::new(&path))?;
                 data.insert("path".into(), absolute.display().to_string().into());
             }
             let path = data
