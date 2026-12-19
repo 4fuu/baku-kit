@@ -1343,3 +1343,11 @@ output {
     flex: 1 0 100%;
   }
 }
+@media (min-width: 801px) and (max-width: 880px) and (max-height: 640px) and (orientation: landscape) {
+  .topbar {
+    --panel: clamp(232px, 34vw, 320px);
+  }
+  .scene-block .eyebrow {
+    display: none;
+  }
+}
