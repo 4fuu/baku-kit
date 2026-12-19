@@ -45,7 +45,7 @@ mod history {
 #[path = "../src/codegen.rs"]
 mod codegen;
 
-use codegen::{generate_with_context, parse_overrides, write_script};
+use codegen::{generate_with_context, parse_overrides, parse_run_overrides, write_script};
 use history::RevisionRecord;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -220,6 +220,13 @@ fn smoke_vase_generates_complete_script() {
     assert!(script.contains("function bkBuildVase_0001(plan)"));
     assert!(script.contains("bkImplGeometry.preflight([spec_0001])"));
     assert!(script.contains("return await bkMain();"));
+    assert!(script.contains("Direct native Psychoscript execution bypasses Baku Kit history"));
+    assert!(script.contains("`bk run` records the run in the current live session"));
+    assert!(script.contains("`recorded:false`, native gap"));
+    assert!(script.contains("fresh session for reconstruction"));
+    assert!(!script.contains("does not create Baku Kit history records"));
+    assert!(script.contains("// bk-codegen-unit-contract: "));
+    assert!(script.contains("\"vase_segments\":\"unitless\""));
     assert_eq!(
         top_level_return_lines(&script),
         vec!["return await bkMain();"]
@@ -1047,4 +1054,332 @@ fn write_script_protects_existing_files_and_creates_nested_directories() {
         .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
         .collect();
     assert!(leftovers.is_empty());
+}
+
+#[test]
+fn label_name_lookup_is_omitted_after_import_but_exact_ids_remain() {
+    let records = vec![
+        baseline(1, "rev-000001"),
+        record(2, "rev-000002", "main", vase_operation()),
+        record(3, "rev-000003", "main", import_operation("alien.glb")),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            label_operation(json!({"BK_Geometry_vase": "Only alien"})),
+        ),
+        record(
+            5,
+            "rev-000005",
+            "main",
+            geometry_operation(geometry_part("cup")),
+        ),
+        record(
+            6,
+            "rev-000006",
+            "main",
+            label_operation(json!({
+                "baku-kit/geometry/v1/object/vase": "Exact Vase 1",
+                "BK_Geometry_cup": "Name Cup"
+            })),
+        ),
+        record(
+            7,
+            "rev-000007",
+            "main",
+            label_operation(json!({
+                "baku-kit/geometry/v1/object/vase": "Exact Vase 2",
+                "baku-kit/geometry/v1/object/cup": "Exact Cup"
+            })),
+        ),
+    ];
+    let outcome = generate_with_context(&records, true, None);
+    assert_eq!(outcome.report.status, "partial");
+    assert!(!outcome.report.complete);
+    let omitted = |revision: &str| {
+        outcome
+            .report
+            .omitted
+            .iter()
+            .find(|entry| entry.revision == revision)
+            .unwrap_or_else(|| panic!("missing omitted {revision}: {:?}", outcome.report))
+    };
+    assert_eq!(omitted("rev-000003").reason_code, "external_import");
+    let name_only = omitted("rev-000004");
+    assert_eq!(name_only.reason_code, "untrusted_label_name");
+    assert_eq!(name_only.blocked_by, vec!["rev-000003".to_string()]);
+    assert_eq!(name_only.parts, vec!["BK_Geometry_vase".to_string()]);
+    let mixed = omitted("rev-000006");
+    assert_eq!(mixed.reason_code, "untrusted_label_name");
+    assert_eq!(mixed.blocked_by, vec!["rev-000003".to_string()]);
+    assert_eq!(mixed.parts, vec!["BK_Geometry_cup".to_string()]);
+    let emitted: Vec<&str> = outcome
+        .report
+        .emitted
+        .iter()
+        .map(|entry| entry.revision.as_str())
+        .collect();
+    assert_eq!(emitted, vec!["rev-000002", "rev-000005", "rev-000007"]);
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("Only alien"));
+    assert!(!script.contains("Exact Vase 1"));
+    assert!(!script.contains("Name Cup"));
+    assert!(script.contains("Exact Vase 2"));
+    assert!(script.contains("Exact Cup"));
+}
+
+#[test]
+fn label_name_lookup_blocks_after_untrusted_start_or_unknown_write() {
+    let exact_vase = "baku-kit/geometry/v1/object/vase";
+    let untrusted_start = vec![
+        baseline(1, "rev-000001"),
+        record(2, "rev-000002", "main", vase_operation()),
+        record(
+            3,
+            "rev-000003",
+            "main",
+            label_operation(json!({"BK_Geometry_vase": "By name old"})),
+        ),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            label_operation(json!({exact_vase: "By exact old"})),
+        ),
+    ];
+    let outcome = generate_with_context(&untrusted_start, false, None);
+    assert_eq!(outcome.report.status, "partial");
+    let by_name = outcome
+        .report
+        .omitted
+        .iter()
+        .find(|entry| entry.revision == "rev-000003")
+        .unwrap();
+    assert_eq!(by_name.reason_code, "untrusted_label_name");
+    assert!(by_name.blocked_by.contains(&"history start".to_string()));
+    assert!(by_name.blocked_by.contains(&"rev-000001".to_string()));
+    assert_eq!(by_name.parts, vec!["BK_Geometry_vase".to_string()]);
+    assert!(outcome
+        .report
+        .emitted
+        .iter()
+        .any(|entry| entry.revision == "rev-000004"));
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("By name old"));
+    assert!(script.contains("By exact old"));
+
+    let unknown_write = vec![
+        baseline(1, "rev-000001"),
+        record(2, "rev-000002", "main", vase_operation()),
+        sync_record(3, "rev-000003"),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            geometry_operation(geometry_part("cup")),
+        ),
+        record(
+            5,
+            "rev-000005",
+            "main",
+            label_operation(json!({"BK_Geometry_cup": "Name after sync"})),
+        ),
+        record(
+            6,
+            "rev-000006",
+            "main",
+            label_operation(json!({
+                "baku-kit/geometry/v1/object/cup": "Exact after sync"
+            })),
+        ),
+    ];
+    let outcome = generate_with_context(&unknown_write, true, None);
+    assert_eq!(outcome.report.status, "partial");
+    let by_name = outcome
+        .report
+        .omitted
+        .iter()
+        .find(|entry| entry.revision == "rev-000005")
+        .unwrap();
+    assert_eq!(by_name.reason_code, "untrusted_label_name");
+    assert_eq!(by_name.blocked_by, vec!["rev-000003".to_string()]);
+    assert_eq!(by_name.parts, vec!["BK_Geometry_cup".to_string()]);
+    assert!(outcome
+        .report
+        .emitted
+        .iter()
+        .any(|entry| entry.revision == "rev-000006"));
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("Name after sync"));
+    assert!(script.contains("Exact after sync"));
+}
+
+#[test]
+fn non_root_native_gap_precedes_whitelist_and_taints_dependent_parts() {
+    let mut gap_a = record(
+        2,
+        "rev-000002",
+        "main",
+        geometry_operation(geometry_part("a")),
+    );
+    gap_a.gaps = vec![json!({"kind": "native", "detail": "unknown write"})];
+    let records = vec![
+        baseline(1, "rev-000001"),
+        gap_a,
+        record(
+            3,
+            "rev-000003",
+            "main",
+            geometry_operation(geometry_part("b")),
+        ),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            edit_operation(json!({
+                "action": "boolean",
+                "target": "baku-kit/geometry/v1/object/b",
+                "operand": "baku-kit/geometry/v1/object/a",
+                "operation": "difference"
+            })),
+        ),
+        record(
+            5,
+            "rev-000005",
+            "main",
+            edit_operation(json!({
+                "action": "transform",
+                "target": "baku-kit/geometry/v1/object/b",
+                "translate": [0, 0, 0.1]
+            })),
+        ),
+        record(
+            6,
+            "rev-000006",
+            "main",
+            geometry_operation(geometry_part("c")),
+        ),
+    ];
+    let outcome = generate_with_context(&records, true, None);
+    assert_eq!(outcome.report.status, "partial");
+    assert!(!outcome.report.complete);
+    let omitted = |revision: &str| {
+        outcome
+            .report
+            .omitted
+            .iter()
+            .find(|entry| entry.revision == revision)
+            .unwrap_or_else(|| panic!("missing omitted {revision}: {:?}", outcome.report))
+    };
+    let gap = omitted("rev-000002");
+    assert_eq!(gap.reason_code, "unexpected_native_gap");
+    assert!(
+        gap.reason.contains("native: unknown write"),
+        "{}",
+        gap.reason
+    );
+    assert_eq!(gap.parts, vec!["baku-kit/geometry/v1/object/a".to_string()]);
+    let boolean = omitted("rev-000004");
+    assert_eq!(boolean.reason_code, "dependency_blocked");
+    assert_eq!(boolean.blocked_by, vec!["rev-000002".to_string()]);
+    let move_b = omitted("rev-000005");
+    assert_eq!(move_b.reason_code, "dependency_blocked");
+    assert_eq!(move_b.blocked_by, vec!["rev-000004".to_string()]);
+    let emitted: Vec<&str> = outcome
+        .report
+        .emitted
+        .iter()
+        .map(|entry| entry.revision.as_str())
+        .collect();
+    assert_eq!(emitted, vec!["rev-000003", "rev-000006"]);
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("bkBuildA"));
+    assert!(script.contains("bkBuildB_0001"));
+    assert!(script.contains("bkBuildC_0002"));
+}
+
+#[test]
+fn parse_run_overrides_enforces_generated_contract_and_preserves_handwritten_scripts() {
+    let temp = TempDir::new();
+    let records = vec![
+        baseline(1, "rev-000001"),
+        record(2, "rev-000002", "main", chair_operation(0.46)),
+        record(
+            3,
+            "rev-000003",
+            "main",
+            geometry_operation(geometry_part("box")),
+        ),
+    ];
+    let outcome = generate_with_context(&records, true, None);
+    assert_eq!(outcome.report.status, "complete");
+    let script = outcome.script.unwrap();
+    assert!(script.contains("// bk-codegen-unit-contract: "));
+    assert!(script.contains("\"seat_width\":\"length\""));
+    assert!(script.contains("\"backrest_angle\":\"angle\""));
+    assert!(script.contains("\"box_radius\":\"length\""));
+    assert!(script.contains("\"box_segments\":\"unitless\""));
+    let generated = temp.path().join("generated.js");
+    write_script(&generated, &script, false).unwrap();
+
+    let valid = parse_run_overrides(
+        &generated,
+        &[
+            "seat_width=50cm".to_string(),
+            "box_radius=400mm".to_string(),
+            "backrest_angle=24deg".to_string(),
+            "box_segments=8".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        Value::Object(valid),
+        json!({
+            "seat_width": 0.5,
+            "box_radius": 0.4,
+            "backrest_angle": 24,
+            "box_segments": 8
+        })
+    );
+
+    for bad in [
+        "box_segments=8deg",
+        "box_segments=8m",
+        "box_segments=8cm",
+        "seat_width=50deg",
+        "box_radius=50deg",
+        "backrest_angle=24m",
+        "backrest_angle=24cm",
+        "backrest_angle=24mm",
+    ] {
+        let error = parse_run_overrides(&generated, &[bad.to_string()]).unwrap_err();
+        assert_eq!(error.code, "INVALID_OVERRIDE", "{bad}: {error:?}");
+        assert!(
+            error.message.contains("expects"),
+            "{bad}: {}",
+            error.message
+        );
+    }
+
+    let handwritten = temp.path().join("handwritten.js");
+    write_script(&handwritten, "return { ok: true };\n", false).unwrap();
+    let plain = parse_run_overrides(&handwritten, &["box_segments=8deg".to_string()]).unwrap();
+    assert_eq!(Value::Object(plain), json!({"box_segments": 8}));
+
+    for (index, damaged) in [
+        "return {};\n// bk-codegen-unit-contract: {\"box_segments\":\"unitless\"\n",
+        "// bk-codegen-unit-contract: []\nreturn {};\n",
+        "// bk-codegen-unit-contract: {\"box_segments\":\"bogus\"}\nreturn {};\n",
+        "// bk-codegen-unit-contract: {\"box_segments\":\"unitless\"}\n// bk-codegen-unit-contract: {}\nreturn {};\n",
+        "// bk-codegen-unit-contract {\"box_segments\":\"unitless\"}\nreturn {};\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = temp.path().join(format!("damaged-{index}.js"));
+        write_script(&path, damaged, false).unwrap();
+        let error = parse_run_overrides(&path, &[]).unwrap_err();
+        assert_eq!(error.code, "INVALID_SCRIPT", "{damaged}: {error:?}");
+        assert!(error.message.contains("unit contract"), "{}", error.message);
+    }
 }

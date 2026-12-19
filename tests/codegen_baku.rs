@@ -50,7 +50,7 @@ mod history {
 #[path = "../src/codegen.rs"]
 mod codegen;
 
-use codegen::{generate_with_context, parse_overrides, write_script};
+use codegen::{generate_with_context, parse_overrides, parse_run_overrides, write_script};
 use history::RevisionRecord;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -61,8 +61,7 @@ impl TempDir {
     fn new() -> Self {
         loop {
             let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("bk-codegen-baku-{}-{id}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("bkc-{}-{id}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1365,4 +1364,261 @@ fn real_baku_preflight_rejects_invalid_overrides_without_writes() {
         .iter()
         .all(|part| part["name"] == "BK_Geometry_sentinel"
             || part["name"] == "BK_Geometry_sentinel_Root"));
+}
+
+#[test]
+fn real_baku_imported_name_label_is_omitted_and_exact_id_label_applies() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let runtime = temp.path().join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let import = json!({
+        "kind": "import",
+        "version": 1,
+        "params": {"action": "import", "path": "alien.glb"}
+    });
+
+    let name_only_records = vec![
+        baseline(1, "rev-000001"),
+        geometry_record(2, "rev-000002", vase_params()),
+        record(3, "rev-000003", "main", import.clone()),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            label_operation(json!({"BK_Geometry_vase": "Only alien"})),
+        ),
+    ];
+    let outcome = generate_with_context(&name_only_records, true, None);
+    assert_eq!(outcome.report.status, "partial");
+    assert!(!outcome.report.complete);
+    let name_label = outcome
+        .report
+        .omitted
+        .iter()
+        .find(|entry| entry.revision == "rev-000004")
+        .unwrap();
+    assert_eq!(name_label.reason_code, "untrusted_label_name");
+    assert_eq!(name_label.blocked_by, vec!["rev-000003".to_string()]);
+    assert_eq!(name_label.parts, vec!["BK_Geometry_vase".to_string()]);
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("Only alien"));
+    let name_path = write_generated(temp.path(), "name-label.js", &script);
+    let name_session = BaSession::new(&ba, &runtime, "gen-import-name-label");
+    let result = name_session
+        .run_generated(&name_path, None)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result["ok"], true);
+    let inspect = name_session.inspect();
+    let vase = inspect["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["name"] == "BK_Geometry_vase")
+        .unwrap();
+    assert_eq!(vase["label"], "Sample Vessel");
+    assert!(inspect["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|part| part["name"] != "Alien"));
+
+    let exact_records = vec![
+        baseline(1, "rev-000001"),
+        geometry_record(2, "rev-000002", vase_params()),
+        record(3, "rev-000003", "main", import),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            label_operation(json!({"BK_Geometry_vase": "Only alien"})),
+        ),
+        record(
+            5,
+            "rev-000005",
+            "main",
+            label_operation(json!({"baku-kit/geometry/v1/object/vase": "Exact Vase"})),
+        ),
+    ];
+    let outcome = generate_with_context(&exact_records, true, None);
+    let script = outcome.script.unwrap();
+    assert!(!script.contains("Only alien"));
+    assert!(script.contains("Exact Vase"));
+    let exact_path = write_generated(temp.path(), "exact-label.js", &script);
+    let exact_session = BaSession::new(&ba, &runtime, "gen-import-exact-label");
+    let result = exact_session
+        .run_generated(&exact_path, None)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result["ok"], true);
+    let inspect = exact_session.inspect();
+    let vase = inspect["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["name"] == "BK_Geometry_vase")
+        .unwrap();
+    assert_eq!(vase["label"], "Exact Vase");
+}
+
+#[test]
+fn real_baku_override_units_reject_mismatches_and_handwritten_scripts_work() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let runtime = temp.path().join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let body = json!({
+        "op": "rounded_box",
+        "part": "body",
+        "label": "Body",
+        "size": [0.4, 0.3, 0.2],
+        "radius": 0.03,
+        "segments": 8
+    });
+    let records = vec![
+        baseline(1, "rev-000001"),
+        record(2, "rev-000002", "main", chair_operation()),
+        geometry_record(3, "rev-000003", body),
+    ];
+    let outcome = generate_with_context(&records, true, None);
+    assert_eq!(outcome.report.status, "complete");
+    let script = outcome.script.unwrap();
+    let path = write_generated(temp.path(), "unit-contract.js", &script);
+
+    for bad in [
+        "body_segments=8deg",
+        "body_segments=8m",
+        "seat_width=50deg",
+        "backrest_angle=24cm",
+    ] {
+        let error = parse_run_overrides(&path, &[bad.to_string()]).unwrap_err();
+        assert_eq!(error.code, "INVALID_OVERRIDE", "{bad}: {error:?}");
+    }
+    let overrides = parse_run_overrides(
+        &path,
+        &[
+            "seat_width=50cm".to_string(),
+            "body_radius=25mm".to_string(),
+            "backrest_angle=24deg".to_string(),
+            "body_segments=12".to_string(),
+        ],
+    )
+    .unwrap();
+    let generated = BaSession::new(&ba, &runtime, "gen-unit-contract");
+    let result = generated
+        .run_generated(&path, Some(&Value::Object(overrides).to_string()))
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result["ok"], true);
+    let inspect = generated.inspect();
+    let cushion = inspect["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["id"] == "baku-kit/chair/v1/object/seat.cushion")
+        .expect("cushion");
+    let width = cushion["bounds"]["max"][0].as_f64().unwrap()
+        - cushion["bounds"]["min"][0].as_f64().unwrap();
+    assert!((width - 0.50).abs() < 1e-3, "cushion width {width}");
+
+    let handwritten = temp.path().join("handwritten.js");
+    fs::write(
+        &handwritten,
+        "return { ok: true, segments: params.segments, angle: params.angle };\n",
+    )
+    .unwrap();
+    let handwritten_params = parse_run_overrides(
+        &handwritten,
+        &["segments=8deg".to_string(), "angle=24m".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        Value::Object(handwritten_params.clone()),
+        json!({"segments": 8, "angle": 24})
+    );
+    let session = BaSession::new(&ba, &runtime, "gen-handwritten-units");
+    let result = session
+        .run_generated(
+            &handwritten,
+            Some(&Value::Object(handwritten_params).to_string()),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["segments"], 8);
+    assert_eq!(result["angle"], 24);
+}
+
+#[test]
+fn real_baku_non_root_native_gap_replays_only_independent_parts() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let runtime = temp.path().join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let part = |name: &str| {
+        json!({
+            "op": "rounded_box",
+            "part": name,
+            "label": name,
+            "size": [0.1, 0.1, 0.1],
+            "radius": 0.01,
+            "segments": 2
+        })
+    };
+    let mut gap_a = geometry_record(2, "rev-000002", part("a"));
+    gap_a.gaps = vec![json!({"kind": "native", "detail": "unknown write"})];
+    let records = vec![
+        baseline(1, "rev-000001"),
+        gap_a,
+        geometry_record(3, "rev-000003", part("b")),
+        record(
+            4,
+            "rev-000004",
+            "main",
+            edit_operation(json!({
+                "action": "boolean",
+                "target": "baku-kit/geometry/v1/object/b",
+                "operand": "baku-kit/geometry/v1/object/a",
+                "operation": "difference"
+            })),
+        ),
+        record(
+            5,
+            "rev-000005",
+            "main",
+            edit_operation(json!({
+                "action": "transform",
+                "target": "baku-kit/geometry/v1/object/b",
+                "translate": [0, 0, 0.1]
+            })),
+        ),
+        geometry_record(6, "rev-000006", part("c")),
+    ];
+    let outcome = generate_with_context(&records, true, None);
+    assert_eq!(outcome.report.status, "partial");
+    assert!(!outcome.report.complete);
+    assert_eq!(outcome.report.emitted.len(), 2);
+    let script = outcome.script.unwrap();
+    let path = write_generated(temp.path(), "native-gap.js", &script);
+    let generated = BaSession::new(&ba, &runtime, "gen-native-gap");
+    let result = generated
+        .run_generated(&path, None)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["steps"], 2);
+    let names: BTreeSet<String> = generated.inspect()["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(names.contains("BK_Geometry_b"));
+    assert!(names.contains("BK_Geometry_c"));
+    assert!(!names.contains("BK_Geometry_a"));
 }

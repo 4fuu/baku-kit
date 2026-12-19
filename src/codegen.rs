@@ -329,7 +329,7 @@ pub fn parse_overrides(specs: &[String]) -> Result<Map<String, Value>, BkError> 
                 "Pass each --set parameter once.",
             ));
         }
-        let value = parse_override_value(raw_value).map_err(|message| {
+        let (value, _) = parse_override_value(raw_value).map_err(|message| {
             override_error(
                 format!("Invalid --set value for '{key}': {message}"),
                 "Use a number (optionally m/cm/mm/deg), true/false, JSON array/object, or plain text.",
@@ -340,29 +340,154 @@ pub fn parse_overrides(specs: &[String]) -> Result<Map<String, Value>, BkError> 
     Ok(out)
 }
 
+/// Parse `--set name=value` overrides for a script file before execution.
+///
+/// Standalone handwritten scripts have no unit contract header and receive the
+/// same numeric JSON object as [`parse_overrides`]. Generated scripts carry a
+/// `bk-codegen-unit-contract` header: length overrides accept only `m`/`cm`/`mm`,
+/// angle overrides accept only `deg`, and counts/other parameters reject any
+/// unit suffix. Bare numbers remain valid for scalar parameters. A damaged
+/// contract header is an error rather than a silent fallback to handwritten
+/// behavior.
+#[allow(dead_code)] // Called by the modeling owner's `bk run` wiring.
+pub fn parse_run_overrides(
+    script_path: &Path,
+    specs: &[String],
+) -> Result<Map<String, Value>, BkError> {
+    let values = parse_overrides(specs)?;
+    let units = parse_override_units(specs);
+    let source = fs::read_to_string(script_path).map_err(|err| {
+        BkError::new(
+            "IO_ERROR",
+            format!("Could not read script {}: {err}", script_path.display()),
+            1,
+        )
+    })?;
+    let Some(contract) = parse_unit_contract(&source)? else {
+        return Ok(values);
+    };
+    for (key, unit) in &units {
+        let Some(dimension) = contract.get(key) else {
+            continue;
+        };
+        let valid = match dimension.as_str() {
+            "length" => matches!(unit.as_str(), "m" | "cm" | "mm"),
+            "angle" => unit == "deg",
+            "unitless" => false,
+            _ => {
+                return Err(corrupt_unit_contract(format!(
+                    "unknown unit dimension '{dimension}' for parameter '{key}'"
+                )))
+            }
+        };
+        if !valid {
+            let expected = match dimension.as_str() {
+                "length" => "a length unit (m, cm, mm)",
+                "angle" => "an angle unit (deg)",
+                _ => "a unitless number",
+            };
+            return Err(override_error(
+                format!("Override '{key}' expects {expected}, got unit '{unit}'"),
+                "Use a matching unit suffix or a bare number.",
+            ));
+        }
+    }
+    Ok(values)
+}
+
+fn parse_override_units(specs: &[String]) -> BTreeMap<String, String> {
+    let mut units = BTreeMap::new();
+    for spec in specs {
+        let Some((raw_key, raw_value)) = spec.split_once('=') else {
+            continue;
+        };
+        let text = raw_value.trim();
+        if text.is_empty()
+            || matches!(text, "true" | "false" | "null")
+            || text.starts_with('"')
+            || text.starts_with('[')
+            || text.starts_with('{')
+        {
+            continue;
+        }
+        if let Ok(Some((_, Some(unit)))) = parse_number_with_unit(text) {
+            units.insert(raw_key.trim().to_string(), unit);
+        }
+    }
+    units
+}
+
+const UNIT_CONTRACT_TOKEN: &str = "bk-codegen-unit-contract";
+const UNIT_CONTRACT_PREFIX: &str = "// bk-codegen-unit-contract:";
+
+fn parse_unit_contract(source: &str) -> Result<Option<BTreeMap<String, String>>, BkError> {
+    let mut contract = None;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let Some(comment) = trimmed.strip_prefix("//") else {
+            continue;
+        };
+        let comment = comment.trim_start();
+        if !comment.starts_with(UNIT_CONTRACT_TOKEN) {
+            continue;
+        }
+        if contract.is_some() {
+            return Err(corrupt_unit_contract(
+                "duplicate unit contract headers".to_string(),
+            ));
+        }
+        let raw = trimmed.strip_prefix(UNIT_CONTRACT_PREFIX).ok_or_else(|| {
+            corrupt_unit_contract(format!("malformed unit contract header: {trimmed}"))
+        })?;
+        let parsed: BTreeMap<String, String> = serde_json::from_str(raw.trim())
+            .map_err(|err| corrupt_unit_contract(format!("invalid unit contract JSON: {err}")))?;
+        for (key, dimension) in &parsed {
+            if key.is_empty() || !matches!(dimension.as_str(), "length" | "angle" | "unitless") {
+                return Err(corrupt_unit_contract(format!(
+                    "invalid unit contract entry '{key}: {dimension}'"
+                )));
+            }
+        }
+        contract = Some(parsed);
+    }
+    Ok(contract)
+}
+
+fn corrupt_unit_contract(detail: String) -> BkError {
+    BkError::usage(
+        "INVALID_SCRIPT",
+        format!("Generated script unit contract is damaged: {detail}"),
+    )
+    .fix_hint(
+        "Regenerate the script with `bk codegen`; a damaged contract header is not treated as handwritten.",
+    )
+}
+
 fn override_error(message: impl Into<String>, hint: impl Into<String>) -> BkError {
     BkError::usage("INVALID_OVERRIDE", message).fix_hint(hint)
 }
 
-fn parse_override_value(raw: &str) -> Result<Value, String> {
+fn parse_override_value(raw: &str) -> Result<(Value, Option<String>), String> {
     let text = raw.trim();
     if text.is_empty() {
-        return Ok(Value::String(String::new()));
+        return Ok((Value::String(String::new()), None));
     }
     if matches!(text, "true" | "false" | "null")
         || text.starts_with('"')
         || text.starts_with('[')
         || text.starts_with('{')
     {
-        return serde_json::from_str::<Value>(text).map_err(|err| err.to_string());
+        return serde_json::from_str::<Value>(text)
+            .map(|value| (value, None))
+            .map_err(|err| err.to_string());
     }
-    if let Some(value) = parse_number_with_unit(text)? {
-        return Ok(value);
+    if let Some(parsed) = parse_number_with_unit(text)? {
+        return Ok(parsed);
     }
-    Ok(Value::String(text.to_string()))
+    Ok((Value::String(text.to_string()), None))
 }
 
-fn parse_number_with_unit(text: &str) -> Result<Option<Value>, String> {
+fn parse_number_with_unit(text: &str) -> Result<Option<(Value, Option<String>)>, String> {
     let bytes = text.as_bytes();
     let mut index = 0;
     if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
@@ -399,19 +524,20 @@ fn parse_number_with_unit(text: &str) -> Result<Option<Value>, String> {
     }
     let number_text = &text[..index];
     let suffix = text[index..].trim();
-    let plain = suffix.is_empty();
-    let factor = match suffix.to_ascii_lowercase().as_str() {
-        "" => 1.0,
-        "m" => 1.0,
-        "cm" => 0.01,
-        "mm" => 0.001,
-        "deg" => 1.0,
+    let normalized = suffix.to_ascii_lowercase();
+    let (factor, unit) = match normalized.as_str() {
+        "" => (1.0, None),
+        "m" => (1.0, Some("m")),
+        "cm" => (0.01, Some("cm")),
+        "mm" => (0.001, Some("mm")),
+        "deg" => (1.0, Some("deg")),
         _ => {
             return Err(format!(
                 "unsupported unit suffix '{suffix}' (use m, cm, mm or deg)"
             ))
         }
     };
+    let plain = unit.is_none();
     let parsed: f64 = number_text
         .parse()
         .map_err(|_| format!("'{number_text}' is not a finite number"))?;
@@ -422,6 +548,7 @@ fn parse_number_with_unit(text: &str) -> Result<Option<Value>, String> {
     if !value.is_finite() {
         return Err("number overflow".to_string());
     }
+    let unit = unit.map(str::to_string);
     let value = if value == 0.0 { 0.0 } else { value };
     if plain
         && !number_text.contains('.')
@@ -429,15 +556,18 @@ fn parse_number_with_unit(text: &str) -> Result<Option<Value>, String> {
         && !number_text.contains('E')
     {
         if let Ok(int) = number_text.parse::<i64>() {
-            return Ok(Some(Value::Number(int.into())));
+            return Ok(Some((Value::Number(int.into()), unit)));
         }
     }
     if value.fract() == 0.0 && value.abs() <= i64::MAX as f64 {
-        return Ok(Some(json!(if value == 0.0 { 0 } else { value as i64 })));
+        return Ok(Some((
+            json!(if value == 0.0 { 0 } else { value as i64 }),
+            unit,
+        )));
     }
     serde_json::Number::from_f64(value)
         .map(Value::Number)
-        .map(Some)
+        .map(|value| Some((value, unit)))
         .ok_or_else(|| "number is not representable".to_string())
 }
 
@@ -1706,10 +1836,15 @@ struct Planner {
     planned_meshes: BTreeSet<String>,
     planned_materials: BTreeSet<String>,
     taint_sources: BTreeMap<String, BTreeSet<String>>,
+    untrusted_name_sources: BTreeSet<String>,
 }
 
 impl Planner {
     fn new(empty_start: bool) -> Self {
+        let mut untrusted_name_sources = BTreeSet::new();
+        if !empty_start {
+            untrusted_name_sources.insert("history start".to_string());
+        }
         Self {
             empty_start,
             start_revision: None,
@@ -1728,6 +1863,7 @@ impl Planner {
             planned_meshes: BTreeSet::new(),
             planned_materials: BTreeSet::new(),
             taint_sources: BTreeMap::new(),
+            untrusted_name_sources,
         }
     }
 
@@ -1743,6 +1879,40 @@ impl Planner {
                 .to_string();
             let params = operation.get("params").cloned().unwrap_or(Value::Null);
             let action = operation_action(&kind, &params);
+            if index == 0 && !self.empty_start && kind == "baseline" {
+                self.untrusted_name_sources.insert(revision.clone());
+            }
+            if index > 0 && is_whitelisted_kind(&kind) {
+                let gaps = record_gap_entries(record);
+                if !gaps.is_empty() {
+                    let has_native = gaps.iter().any(|(gap_kind, _)| gap_kind == "native");
+                    let details: Vec<String> = gaps
+                        .iter()
+                        .map(|(gap_kind, detail)| match detail {
+                            Some(detail) => format!("{gap_kind}: {detail}"),
+                            None => gap_kind.clone(),
+                        })
+                        .collect();
+                    let reason_code = if has_native {
+                        "unexpected_native_gap"
+                    } else {
+                        "unexpected_history_gap"
+                    };
+                    self.omit_unknown(
+                        &revision,
+                        sequence,
+                        &kind,
+                        action,
+                        reason_code,
+                        format!(
+                            "Revision carries non-root history gap(s) [{}]; gaps take precedence over the operation whitelist, so the revision is omitted as an unknown write and dependent parts are blocked.",
+                            details.join(", ")
+                        ),
+                        inferred_parts(&kind, &params),
+                    );
+                    continue;
+                }
+            }
             if kind == "baseline" && index == 0 {
                 self.start_revision = Some(revision.clone());
                 if !self.empty_start {
@@ -1978,6 +2148,7 @@ impl Planner {
         self.warnings.push(format!(
             "Revision {revision} is an external import; its contents and imported part IDs are not synthesized."
         ));
+        self.untrusted_name_sources.insert(revision.to_string());
         self.add_omitted(
             revision,
             sequence,
@@ -2003,6 +2174,7 @@ impl Planner {
                 Vec::new(),
                 conflicts,
             );
+            self.untrusted_name_sources.insert(revision.to_string());
             self.taint_all_existing(revision);
             return;
         }
@@ -2094,6 +2266,7 @@ impl Planner {
                 Vec::new(),
                 conflicts,
             );
+            self.untrusted_name_sources.insert(revision.to_string());
             self.taint_all_existing(revision);
             return;
         }
@@ -2263,11 +2436,18 @@ impl Planner {
     fn emit_label(&mut self, revision: &str, sequence: u64, kind: &str, label: ParsedLabel) {
         let mut resolved = BTreeMap::new();
         let mut unresolved = Vec::new();
+        let mut untrusted = Vec::new();
         for (key, value) in label.labels {
             let target = if self.known_parts.contains_key(&key) {
                 Some(key.clone())
+            } else if let Some(candidate) = self.known_names.get(&key).cloned() {
+                if !self.untrusted_name_sources.is_empty() {
+                    untrusted.push((key, candidate));
+                    continue;
+                }
+                Some(candidate)
             } else {
-                self.known_names.get(&key).cloned()
+                None
             };
             match target {
                 Some(id) => {
@@ -2291,6 +2471,29 @@ impl Planner {
                 }
                 None => unresolved.push(key),
             }
+        }
+        if !untrusted.is_empty() {
+            let keys: Vec<String> = untrusted.iter().map(|(key, _)| key.clone()).collect();
+            let mapping: Vec<String> = untrusted
+                .iter()
+                .map(|(key, id)| format!("{key} -> {id}"))
+                .collect();
+            let sources: Vec<String> = self.untrusted_name_sources.iter().cloned().collect();
+            self.add_omitted(
+                revision,
+                sequence,
+                kind,
+                Some("label".to_string()),
+                "untrusted_label_name",
+                format!(
+                    "Label targets [{}] rely on object-name lookup after untrusted name source(s) [{}]; codegen cannot prove name resolution from emitted steps, so the whole label revision is omitted. Exact known bk_id targets remain allowed.",
+                    mapping.join(", "),
+                    sources.join(", ")
+                ),
+                sources,
+                keys,
+            );
+            return;
         }
         if !unresolved.is_empty() {
             self.add_omitted(
@@ -2375,6 +2578,7 @@ impl Planner {
             Vec::new(),
             parts,
         );
+        self.untrusted_name_sources.insert(revision.to_string());
         self.taint_all_existing(revision);
     }
 
@@ -2628,6 +2832,39 @@ impl Planner {
             op,
         });
     }
+}
+
+fn is_whitelisted_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "baseline" | "import" | "chair" | "backrest" | "edit" | "label" | "geometry"
+    )
+}
+
+fn record_gap_entries(record: &RevisionRecord) -> Vec<(String, Option<String>)> {
+    let value = serde_json::to_value(&record.gaps).unwrap_or(Value::Null);
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::Null => None,
+            Value::String(kind) => Some((kind.clone(), None)),
+            Value::Object(object) => Some((
+                object
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                object
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )),
+            other => Some((other.to_string(), None)),
+        })
+        .collect()
 }
 
 fn operation_action(kind: &str, params: &Value) -> Option<String> {
@@ -2992,7 +3229,22 @@ fn render_script(
     .unwrap();
     writeln!(
         out,
-        "// Running a handwritten or generated script is trusted execution; it does not create Baku Kit history records."
+        "// Running a handwritten or generated script is trusted execution. Direct native Psychoscript execution bypasses Baku Kit history; `bk run` records the run in the current live session as a non-replayable `script` revision (`recorded:false`, native gap). Use a fresh session for reconstruction."
+    )
+    .unwrap();
+    let mut unit_contract = BTreeMap::new();
+    for parameter in &planner.parameters {
+        let dimension = match (parameter.kind.as_str(), parameter.unit.as_deref()) {
+            ("number" | "integer", Some("meters")) => "length",
+            ("number" | "integer", Some("degrees")) => "angle",
+            _ => "unitless",
+        };
+        unit_contract.insert(parameter.name.clone(), dimension.to_string());
+    }
+    writeln!(
+        out,
+        "{UNIT_CONTRACT_PREFIX} {}",
+        serde_json::to_string(&unit_contract).unwrap()
     )
     .unwrap();
     writeln!(out).unwrap();
