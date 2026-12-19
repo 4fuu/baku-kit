@@ -15,7 +15,8 @@
 // transform: translate?[xyz], rotate?{axis:[xyz],angle_deg}, scale?number|[xyz], pivot?[xyz];
 //   scale, then rotation about pivot, then translation, all in world metres.
 //   No selection or {by:"part"} transforms the whole object (descendants follow);
-//   any geometric selector transforms only selected vertices.
+//   any geometric selector transforms only selected vertices. Object transforms that
+//   would need shear in the local basis are rejected without changes.
 // bevel: width metres, segments 1..32, affect "edges"|"vertices"; requires a uniform,
 //   unsheared world transform so the local offset matches the requested world width.
 // extrude: explicit face selection, offset[xyz] metres, scale? > 0.
@@ -168,13 +169,40 @@ function resolveTarget(objects, rawId, field) {
   return { ob: ob };
 }
 
-function readMatrix4(ob) {
-  const mw = ob.matrix_world;
+function readMatrixProperty(mw) {
   const m = new Array(16);
   for (let r = 0; r < 4; r++) {
     for (let c = 0; c < 4; c++) m[r * 4 + c] = mw[r][c];
   }
   return m;
+}
+
+function readMatrix4(ob) {
+  return readMatrixProperty(ob.matrix_world);
+}
+
+function isTrsLinear(m) {
+  const c0 = [m[0], m[4], m[8]];
+  const c1 = [m[1], m[5], m[9]];
+  const c2 = [m[2], m[6], m[10]];
+  const len = (c) => Math.sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+  const l0 = len(c0), l1 = len(c1), l2 = len(c2);
+  if (![l0, l1, l2].every((value) => Number.isFinite(value))) return false;
+  const tolerance = 1e-5;
+  const orthogonal = (a, b, la, lb) => {
+    if (la < 1e-12 || lb < 1e-12) return true;
+    const dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb);
+    return Math.abs(dot) <= tolerance;
+  };
+  return orthogonal(c0, c1, l0, l1) && orthogonal(c0, c2, l0, l2) && orthogonal(c1, c2, l1, l2);
+}
+
+function matricesNear(a, b) {
+  for (let i = 0; i < 16; i++) {
+    const scale = Math.max(1, Math.abs(a[i]), Math.abs(b[i]));
+    if (Math.abs(a[i] - b[i]) > 1e-5 * scale) return false;
+  }
+  return true;
 }
 
 function worldPointM(m, x, y, z, scale) {
@@ -849,7 +877,7 @@ function mirrorDataLoss(target, me) {
     const name = attr.name;
     if (typeof name !== "string") continue;
     if (attr.is_internal || attr.is_required) continue;
-    if (name === "sharp_face" || uvNames.has(name)) continue;
+    if (name === "sharp_face" || name === "material_index" || uvNames.has(name)) continue;
     attributes.push(name);
   }
   const customNormals = !!me.has_custom_normals;
@@ -866,7 +894,7 @@ function mirrorDataLoss(target, me) {
   if (customNormals) details.custom_normals = true;
   return {
     message: "mirror rebuild would discard unsupported target data on '" + target.name + "': " + found.join(", "),
-    hint: "Remove vertex groups, shape keys, user attributes or custom normals before mirroring, or mirror a plain copy; the rebuild preserves geometry, materials, smooth flags and UV layers.",
+    hint: "Remove vertex groups, shape keys, user attributes or custom normals before mirroring, or mirror a plain copy; the rebuild preserves geometry, face material assignments, smooth flags, UV layers and mesh custom properties.",
     details: details,
   };
 }
@@ -1015,8 +1043,9 @@ function rebuildMirror(target, g, rawM, scale, resolved, options, flags) {
   newMe.from_pydata(verts, edgeList, faces);
   newMe.update();
   for (const mat of oldMe.materials) newMe.materials.append(mat);
-  for (let fi = 0; fi < newMe.polygons.length && fi < faceMat.length; fi++) {
-    newMe.polygons[fi].material_index = faceMat[fi];
+  const materialIndices = new Int32Array(faceMat);
+  newMe.polygons.foreach_set("material_index", materialIndices);
+  for (let fi = 0; fi < newMe.polygons.length && fi < faceSmooth.length; fi++) {
     newMe.polygons[fi].use_smooth = faceSmooth[fi];
   }
   for (const layer of oldUv) {
@@ -1034,6 +1063,10 @@ function rebuildMirror(target, g, rawM, scale, resolved, options, flags) {
         targetLayer.data[dstLoop].uv.y = layer.data[2 * srcLoop + 1];
       }
     }
+  }
+  if (typeof oldMe.keys === "function") {
+    const keys = oldMe.keys();
+    for (let i = 0; i < keys.length; i++) newMe[keys[i]] = oldMe[keys[i]];
   }
   target.data = newMe;
   removeUnusedMesh(oldMe, newMe);
@@ -1157,8 +1190,28 @@ async function run() {
     let moved;
     if (scope === "object") {
       const newWorld = mul4(t, rawM);
+      const oldBasis = readMatrixProperty(target.matrix_basis);
+      const invOldBasis = invertAffine(oldBasis);
+      let prefixInverse = null;
+      if (invOldBasis !== null) {
+        const prefix = mul4(rawM, invOldBasis);
+        prefixInverse = invertAffine(prefix);
+      }
+      if (prefixInverse !== null && !isTrsLinear(mul4(prefixInverse, newWorld))) {
+        return fail(
+          action,
+          "UNREPRESENTABLE_TRANSFORM",
+          "transform would require shear in the target local basis, which Baku object transforms cannot represent",
+          "Use a vertex selection to apply the transform to geometry, align object/parent/local axes, or split the scale and rotation so the local basis stays orthogonal",
+          undefined,
+          meta
+        );
+      }
       target.matrix_world = Matrix(nested4(newWorld));
       C.view_layer.update();
+      if (!matricesNear(readMatrix4(target), newWorld)) {
+        throw new Error("edit.js: transform cannot be represented by Baku object transforms (matrix changed after update); use a vertex selection or align axes and parent scale");
+      }
       moved = g.nv;
     } else {
       const localDelta = mul4(invRawM, mul4(t, rawM));

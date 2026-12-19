@@ -347,7 +347,77 @@ for (let i = 0; i < 4; i++) {
 const uvOb = addMesh("MirrorUV", uvMe, [0, -3, 0]);
 uvOb["bk_id"] = "mirror-uv";
 
+function centeredBox(name, id, loc) {
+  const ob = addMesh(name, boxData(name, [-0.5,-0.5,-0.5], [0.5,0.5,0.5]), loc);
+  ob["bk_id"] = id;
+  return ob;
+}
+const rotated = centeredBox("TransformRotated", "transform-rotated", [0, 0, 0]);
+rotated.rotation_euler = [0, 0, Math.PI / 4];
+const delta = centeredBox("TransformDelta", "transform-delta", [5, 0, 0]);
+delta.delta_scale = [2, 1, 1];
+const deltaShear = centeredBox("TransformDeltaShear", "transform-delta-shear", [10, 0, 0]);
+deltaShear.rotation_euler = [0, 0, Math.PI / 4];
+deltaShear.delta_scale = [2, 1, 1];
+
+const pRoot1 = D.objects.new("NonuniformRoot", null);
+C.scene.collection.objects.link(pRoot1);
+pRoot1.location = [0, 6, 0];
+pRoot1.scale = [2, 1, 1];
+pRoot1["bk_id"] = "nonuniform-root";
+const pTranslate = centeredBox("ParentTranslate", "parent-translate", [0, 0, 0]);
+pTranslate.parent = pRoot1;
+
+const pRoot2 = D.objects.new("NonuniformRoot2", null);
+C.scene.collection.objects.link(pRoot2);
+pRoot2.location = [0, 8, 0];
+pRoot2.scale = [2, 1, 1];
+pRoot2["bk_id"] = "nonuniform-root-2";
+const pScale = centeredBox("ParentScale", "parent-scale", [0, 0, 0]);
+pScale.parent = pRoot2;
+
+const pRoot3 = D.objects.new("NonuniformRoot3", null);
+C.scene.collection.objects.link(pRoot3);
+pRoot3.location = [0, 10, 0];
+pRoot3.scale = [2, 1, 1];
+pRoot3["bk_id"] = "nonuniform-root-3";
+const pRotate = centeredBox("ParentRotate", "parent-rotate", [0, 0, 0]);
+pRotate.parent = pRoot3;
+
+const legData = boxData("MirrorLeg", [-0.2, -0.1, 0], [0.2, 0.1, 0.5]);
+const legFrame = D.materials.new("MirrorLegFrame");
+const legHardware = D.materials.new("MirrorLegHardware");
+legData.materials.append(legFrame);
+legData.materials.append(legHardware);
+legData.polygons.foreach_set("material_index", new Int32Array([0, 1, 0, 1, 0, 1]));
+legData.shade_smooth();
+legData.update();
+legData["bk_id"] = "mirror-leg/mesh";
+legData["bk_label"] = "Mirror Leg Mesh";
+legData["bk_object_id"] = "mirror-leg";
+const legOb = addMesh("MirrorLeg", legData, [0, 4, 0]);
+legOb["bk_id"] = "mirror-leg";
+legOb["bk_label"] = "Mirror Leg";
+
 return Array.from(C.scene.objects).length;
+JS
+
+cat > "$WORK/leg-state.js" <<'JS'
+const ob = D.objects.get("MirrorLeg");
+const me = ob.data;
+const props = {};
+for (const key of me.keys()) props[key] = me[key];
+return {
+  meshProps: props,
+  obId: ob["bk_id"],
+  obLabel: ob["bk_label"],
+  mats: Array.from(me.materials).map((m) => m.name),
+  matIdx: Array.from(me.polygons).map((p) => p.material_index),
+  smooth: Array.from(me.polygons).map((p) => (p.use_smooth ? 1 : 0)),
+  attrs: Array.from(me.attributes).map((a) => a.name),
+  verts: me.vertices.length,
+  faces: me.polygons.length,
+};
 JS
 
 cat > "$WORK/guard-state.js" <<'JS'
@@ -920,7 +990,23 @@ check "mirror rejects user attributes" "$WORK/guard-mirror-attr.json.res" '
   expect((.error.details.attributes | index("mass")) != null and (.error.details.attributes | index("Paint")) != null; "details") |
   expect(.error.hint | test("user attributes"); "actionable hint")
 '
-snapshot_unchanged edit-guards guard-base "bevel or mirror loss guard changed the scene"
+run_edit edit-guards '{"action":"transform","target":"transform-rotated","scale":[2,1,1]}' "$WORK/guard-rot-shear.json"
+check "transform rejects rotated shear" "$WORK/guard-rot-shear.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNREPRESENTABLE_TRANSFORM"; "error envelope") |
+  expect(.error.message | test("shear"); "message names shear") |
+  expect(.error.hint | test("vertex selection") and test("align"); "actionable hint")
+'
+run_edit edit-guards '{"action":"transform","target":"transform-delta-shear","scale":[2,1,1]}' "$WORK/guard-delta-shear.json"
+check "transform rejects delta_scale shear" "$WORK/guard-delta-shear.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNREPRESENTABLE_TRANSFORM"; "error envelope") |
+  expect(.error.hint | test("vertex selection"); "actionable hint")
+'
+run_edit edit-guards '{"action":"transform","target":"parent-rotate","rotate":{"axis":[0,0,1],"angle_deg":45}}' "$WORK/guard-parent-shear.json"
+check "transform rejects nonuniform parent shear" "$WORK/guard-parent-shear.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNREPRESENTABLE_TRANSFORM"; "error envelope") |
+  expect(.error.hint | test("vertex selection"); "actionable hint")
+'
+snapshot_unchanged edit-guards guard-base "bevel, mirror or transform guards changed the scene"
 run_inspect edit-guards "$WORK/guard-after-errors.json"
 if ! cmp -s <(jq -S . "$WORK/guard-base.json") <(jq -S . "$WORK/guard-after-errors.json"); then
   echo "FAIL: rejected guard inputs changed inspect.js output" >&2
@@ -933,6 +1019,66 @@ check_two "rejected mirror targets keep metadata" "$WORK/guard-state0.json.res" 
   expect($after.vgCount == 1 and $after.vgName == "Pin" and near($after.vgWeight; 0.5; 1e-9); "vertex group lost") |
   expect($after.shapeKeys == ["Basis","Smile"]; "shape keys lost") |
   expect(($after.attrs | index("mass")) != null and ($after.attrs | index("Paint")) != null; "attributes lost")
+'
+
+run_inspect edit-guards "$WORK/guard-before-transform-ok.json"
+run_edit edit-guards '{"action":"transform","target":"transform-delta","scale":[2,1,1]}' "$WORK/guard-delta-ok.json"
+check "delta_scale representable transform" "$WORK/guard-delta-ok.json.res" '
+  expect(.ok == true and .result.scope == "object"; "scope") |
+  expect(boundsNear(.result.after.bounds; [3,-0.5,-0.5]; [7,0.5,0.5]; 1e-5); "bounds")
+'
+run_inspect edit-guards "$WORK/guard-after-delta-ok.json"
+check_two "delta_scale transform safety" "$WORK/guard-before-transform-ok.json" "$WORK/guard-after-delta-ok.json" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect(othersSame($before; $after; ["TransformDelta"]); "non-target changed") |
+  expect(boundsNear(part($after; "TransformDelta").bounds; [3,-0.5,-0.5]; [7,0.5,0.5]; 1e-5); "inspect bounds")
+'
+run_edit edit-guards '{"action":"transform","target":"parent-translate","translate":[0.5,0.3,0]}' "$WORK/guard-parent-translate-ok.json"
+check "nonuniform parent translation" "$WORK/guard-parent-translate-ok.json.res" '
+  expect(.ok == true and .result.scope == "object"; "scope") |
+  expect(boundsNear(.result.after.bounds; [-0.5,5.8,-0.5]; [1.5,6.8,0.5]; 1e-5); "bounds")
+'
+run_inspect edit-guards "$WORK/guard-after-parent-translate-ok.json"
+check_two "nonuniform parent translation safety" "$WORK/guard-after-delta-ok.json" "$WORK/guard-after-parent-translate-ok.json" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect(othersSame($before; $after; ["ParentTranslate"]); "non-target changed") |
+  expect(boundsNear(part($after; "ParentTranslate").bounds; [-0.5,5.8,-0.5]; [1.5,6.8,0.5]; 1e-5); "inspect bounds")
+'
+run_edit edit-guards '{"action":"transform","target":"parent-scale","scale":[2,1,1]}' "$WORK/guard-parent-scale-ok.json"
+check "nonuniform parent scale" "$WORK/guard-parent-scale-ok.json.res" '
+  expect(.ok == true and .result.scope == "object"; "scope") |
+  expect(boundsNear(.result.after.bounds; [-2,7.5,-0.5]; [2,8.5,0.5]; 1e-5); "bounds")
+'
+run_inspect edit-guards "$WORK/guard-after-parent-scale-ok.json"
+check_two "nonuniform parent scale safety" "$WORK/guard-after-parent-translate-ok.json" "$WORK/guard-after-parent-scale-ok.json" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect(othersSame($before; $after; ["ParentScale"]); "non-target changed") |
+  expect(boundsNear(part($after; "ParentScale").bounds; [-2,7.5,-0.5]; [2,8.5,0.5]; 1e-5); "inspect bounds")
+'
+
+run_inspect edit-guards "$WORK/guard-before-leg.json"
+run_script edit-guards "$WORK/leg-state.js" '{}' "$WORK/leg-state0.json"
+run_edit edit-guards '{"action":"mirror","target":"mirror-leg","selection":{"by":"part"},"plane":{"point":[1,4,0],"normal":[1,0,0]}}' "$WORK/guard-leg.json"
+check "chair-style leg mirrors with materials and props" "$WORK/guard-leg.json.res" '
+  expect(.ok == true and .result.mirrored_vertices == 8 and .result.mirrored_faces == 6; "mirror counts") |
+  expect(.result.after.vertices == 16 and .result.after.faces == 12; "topology") |
+  expect(boundsNear(.result.after.bounds; [-0.2,3.9,0]; [2.2,4.1,0.5]; 1e-5); "bounds")
+'
+run_inspect edit-guards "$WORK/guard-after-leg.json"
+check_two "leg mirror leaves other parts unchanged" "$WORK/guard-before-leg.json" "$WORK/guard-after-leg.json" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect(othersSame($before; $after; ["MirrorLeg"]); "non-target changed") |
+  expect(boundsNear(part($after; "MirrorLeg").bounds; [-0.2,3.9,0]; [2.2,4.1,0.5]; 1e-5); "inspect bounds")
+'
+run_script edit-guards "$WORK/leg-state.js" '{}' "$WORK/leg-state1.json"
+check_two "leg mirror preserves materials and mesh props" "$WORK/leg-state0.json.res" "$WORK/leg-state1.json.res" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect($after.meshProps == $before.meshProps and $after.meshProps.bk_id == "mirror-leg/mesh" and $after.meshProps.bk_label == "Mirror Leg Mesh" and $after.meshProps.bk_object_id == "mirror-leg"; "mesh props") |
+  expect($after.obId == $before.obId and $after.obLabel == $before.obLabel; "object props") |
+  expect($after.mats == ["MirrorLegFrame","MirrorLegHardware"]; "materials") |
+  expect($after.matIdx == [0,1,0,1,0,1,0,1,0,1,0,1]; "face material assignments") |
+  expect($after.smooth == ([1,1,1,1,1,1,1,1,1,1,1,1]); "smooth flags") |
+  expect(($after.attrs | index("material_index")) != null; "material_index attribute")
 '
 
 run_inspect edit-guards "$WORK/guard-before-uv.json"
