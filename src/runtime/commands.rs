@@ -7,12 +7,12 @@ use super::protocol::{
     commit_none, commit_state, is_lost_reply, is_session_not_running, map_upstream_error,
     preview_failed, preview_not_requested, preview_pending, preview_succeeded, terminal_state,
     BkError, CommandResult, Meta, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_PARTIAL, EXIT_UNCERTAIN,
+    EXPECTED_BA_VERSION,
 };
 use super::{
     acquire_writer_lock, find_in_path, insert_some, io_error, locate_ba, parse_json_object,
     read_persisted_session, read_stdin_bounded, resolve_existing_path, resolve_module_paths,
     resolve_output_path, resolve_session, validate_session_name, write_persisted_session, Config,
-    EXPECTED_BA_VERSION,
 };
 use crate::{history::HistoryStore, RenderCmd, ScriptCmd};
 

@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+mod codegen;
 mod compare;
 pub mod history;
 pub mod images;

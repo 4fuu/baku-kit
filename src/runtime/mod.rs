@@ -13,7 +13,6 @@ pub mod commands;
 pub mod protocol;
 
 pub const DEFAULT_SESSION: &str = "default";
-pub const EXPECTED_BA_VERSION: &str = "0.7.5";
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn insert_some<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, value: Option<T>) {
@@ -72,7 +71,7 @@ pub fn resolve_existing_path(path: &Path) -> Result<PathBuf, BkError> {
     })
 }
 
-pub fn resolve_output_path(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+fn normalized_absolute(path: &Path) -> Result<PathBuf, BkError> {
     let abs = raw_absolute(path)?;
     let mut resolved = PathBuf::new();
     for component in abs.components() {
@@ -96,10 +95,40 @@ pub fn resolve_output_path(config: &Config, path: &Path) -> Result<PathBuf, BkEr
             }
         }
     }
-    if resolved.starts_with(config.home.join("scenes")) {
+    Ok(resolved)
+}
+
+fn internal_state_roots(config: &Config) -> Result<Vec<PathBuf>, BkError> {
+    [
+        config.home.join("scenes"),
+        config.runtime_dir.clone(),
+        config.locks_dir.clone(),
+        config.session_file.clone(),
+    ]
+    .iter()
+    .map(|path| normalized_absolute(path))
+    .collect()
+}
+
+fn path_in_internal_state(config: &Config, resolved: &Path) -> Result<bool, BkError> {
+    Ok(internal_state_roots(config)?
+        .iter()
+        .any(|root| resolved == *root || resolved.starts_with(root)))
+}
+
+pub fn is_internal_state_path(config: &Config, path: &Path) -> Result<bool, BkError> {
+    path_in_internal_state(config, &normalized_absolute(path)?)
+}
+
+pub fn resolve_output_path(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+    let resolved = normalized_absolute(path)?;
+    if path_in_internal_state(config, &resolved)? {
         return Err(BkError::usage(
             "RESERVED_PATH",
-            "Choose an output outside the Baku Kit scene store",
+            "Choose an output outside the Baku Kit scene store and internal state",
+        )
+        .fix_hint(
+            "Use a path outside $BK_HOME/scenes, $BK_HOME/runtime, $BK_HOME/locks and $BK_HOME/session.",
         ));
     }
     Ok(resolved)

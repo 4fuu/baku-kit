@@ -1,6 +1,6 @@
 # Geometry operations
 
-`scripts/geometry.js` provides generic mesh construction for Baku 0.7.5. The CLI command is `bk geometry <op> <part> <options-json>`; the Rust command combines `op`, `part` and the options fields into the single `params` object read by the script. The same script is the single entry point `bkRunGeometry(params)` and also exposes preflight helpers for generated multi-part sources.
+`scripts/geometry.js` provides generic mesh construction for Baku 0.7.5. The CLI command is `bk geometry <op> <part> <options-json>`; the Rust command combines `op`, `part` and the options fields into the single `params` object read by the script, rejects `op` or `part` repeated inside the options object, and publishes successful writes as history revisions with `operation.kind: "geometry"`, `version: 1`. The same script is the single entry point `bkRunGeometry(params)` and also exposes preflight helpers for generated multi-part sources. All six operations are supported by code generation ([codegen.md](codegen.md#supported-operations)).
 
 ## Units and common parameters
 
