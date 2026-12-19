@@ -2,7 +2,7 @@
 
 The goal is to let an agent build a 3D asset quickly, refine individual parts, compare alternatives and keep the construction logic as editable code. The same workflow should work in a local shell and in a cloud sandbox such as an Amp Orb.
 
-All features below are planned. `bk` and the command examples illustrate the proposed interface. Each phase ends with a task that must work before the phase is complete.
+Checked items have passed their acceptance checks. Use `bk --help` for the installed interface. Each phase ends with a task that must work before the phase is complete.
 
 | Phase | Deliverable | Acceptance example |
 | --- | --- | --- |
@@ -17,10 +17,10 @@ All features below are planned. `bk` and the command examples illustrate the pro
 
 Use a separately installed, pinned Baku release. Reuse its sessions, script execution, snapshots and render jobs instead of maintaining a fork or wrapping every Blender operation.
 
-- [ ] Document installation. Have `bk doctor` report the executable path, version, available devices, disk space and missing capabilities. Measure cold start, resident memory, disk use and time to first preview before recommending a sandbox size.
-- [ ] Let separate shell calls reconnect to the same named session. List, switch, save, restore and close sessions. Isolate concurrent jobs and distinguish temporary snapshots from durable `.blend` files.
-- [ ] Provide command help, structured `--json` output, stable exit codes and actionable errors. Return file paths for previews and assets. Keep mesh buffers out of the agent transcript. Support status, wait and cancellation for long jobs.
-- [ ] Test CPU previews, geometry subscriptions and snapshot recovery. If live updates are unavailable, label the fallback and refresh after edits.
+- [x] Document [installation and measurements](docs/runtime.md). Have `bk doctor` report the executable path, version, available devices, disk space and missing capabilities. Measure cold start, resident memory, disk use and time to first preview before recommending a sandbox size.
+- [x] Let separate shell calls reconnect to the same named session. List, switch, save, restore and close sessions. Isolate concurrent jobs and distinguish temporary snapshots from durable `.blend` files.
+- [x] Provide command help, structured `--json` output, stable exit codes and actionable errors. Return file paths for previews and assets. Keep mesh buffers out of the agent transcript. Support status, wait and cancellation for long jobs.
+- [x] Test CPU previews, geometry subscriptions and snapshot recovery. If live updates are unavailable, label the fallback and refresh after edits.
 
 ### One skill for existing assets and work from scratch
 

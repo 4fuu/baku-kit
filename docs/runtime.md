@@ -1,6 +1,6 @@
 # Baku 0.7.5 runtime setup and checks
 
-Baku Kit uses a separately installed upstream Baku runtime. This document covers installing and verifying the pinned 0.7.5 Linux x64 runtime for the Rust CLI, with measurements and session checks from the headless orb described below. Other platforms and GPU rendering were not tested.
+Baku Kit uses a separately installed upstream Baku runtime. These installation steps and measurements cover Linux x64. The headless CPU workflow also passed on a clean macOS ARM64 VM. GPU rendering was not tested.
 
 ## Pinned release
 
@@ -13,7 +13,7 @@ Baku Kit uses a separately installed upstream Baku runtime. This document covers
 - SHA-256: `6fb277ebde27c2454645a63e68ce93a7a7e7de82766e4c98cf35bc5a19a32ac5`
 - Unpacked size: 1,041,054,916 bytes (`du -sb`; 999 MiB allocated on disk per `du -sh`)
 
-Upstream also publishes `baku-0.7.5-darwin-arm64.tar.xz` and `baku-0.7.5-windows-x64.zip`; neither was downloaded or tested here.
+The macOS check used `baku-0.7.5-darwin-arm64.tar.xz` (SHA-256 `6d278515793cb5ca39c594d6fa61fb11cb85b132c10b142ef58158d70b4552af`) from the same signed release. Windows x64 remains untested.
 
 ## Prerequisites
 
@@ -272,7 +272,7 @@ Observed results:
 
 ## Constraints and fallbacks
 
-- **Platform scope:** only Linux x64 on Debian 13 was tested; do not infer macOS arm64, Windows x64, GPU, farm, or remote behavior.
+- **Platform scope:** the full runtime suite ran on Debian 13 x64. On a clean macOS 27.3 ARM64 VM, `bk` at `a884cd4` reconnected across shells, restored a snapshot, rendered a 160 × 120 Cycles CPU image and reopened the edited `.blend` after shutdown. Both macOS and Linux read the saved part `seat` as 1.5 × 0.8 × 0.25 m, with X bounds 0.25 to 1.75 m. This Mac check did not cover the viewer, background jobs or GLB export.
 - **CPU-only previews:** on this GPU-less session, `render.frame --preset workbench --device CPU` failed with exit 2 `VALIDATION_ERROR` because Workbench runs on the GPU, and direct socket `scene.preview` returned `{"error":"[InternalError] renderer not installed"}`. Use `render.frame` with `engine: "CYCLES"`, `device: "CPU"`, and the scene engine path as shown above. GPU engines and render workers were not tested.
 - **Live geometry fallback:** direct local socket subscription works without a GPU or broker. If it is unavailable, mismatched, or stale, reconnect for a full snapshot, request one-shot `scene.snapshot`, or refresh with `scene.inspect`/`scene.object_inspect` after edits; label that fallback as refresh-after-edit, not live preview.
 - **Snapshots and durable state:** snapshots are temporary and deleted by `session.shutdown`; save a durable `.blend` with `session.save` and reopen it with `session.open` in a fresh session. Jobs also do not survive shutdown/restart; check terminal status before using outputs.

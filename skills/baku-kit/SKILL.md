@@ -17,7 +17,7 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 
 ## Sessions, inspection and history
 
-- Run `bk doctor` first to check the executable, pinned Baku version (0.7.5), devices, disk space and missing capabilities. CPU Cycles previews and headless work need no desktop or MCP server. Linux x64 is the tested platform; label GPU and platform limits.
+- Run `bk doctor` first to check the executable, pinned Baku version (0.7.5), devices, disk space and missing capabilities. Headless CPU rendering was tested on Linux x64 and macOS ARM64 without a desktop or MCP server. Check GPU availability separately.
 - Use named sessions so separate shell calls reconnect to the same live scene (`--session NAME`, or `bk session use NAME`). `bk session list`, `bk session info`, `bk session open PATH`, `bk session reset`, `bk session save PATH` and `bk session close` manage sessions. By default only `session open` and `session reset` start sessions. `bk snapshot save --name NAME` creates a temporary snapshot that disappears on `session close`; `bk session save PATH` writes a durable `.blend`.
 - Snapshot before destructive edits, check changes with `bk snapshot diff`, and restore with `bk snapshot restore --name NAME` or `--steps -1` when needed. After a snapshot restore, inspect the scene and run `bk sync` if the live scene differs from the recorded revision.
 - Use `bk history` to read the active branch, head, sequence, pending requests and revision ancestry. `bk undo [REVISION]` restores an ancestor, `bk branch NAME [--from REV]` creates and selects a branch, and `bk switch NAME` switches branches. Pass `--expect-sequence N` from `bk history` on modeling commands to reject a stale head.
