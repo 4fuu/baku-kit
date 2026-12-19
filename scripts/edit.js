@@ -1,17 +1,21 @@
-// Stateless Phase 1 selection preview and mesh editing for `ba script.run --params`.
-// action: preview | transform | bevel | extrude | mirror | boolean.
+// Stateless Phase 1/2 selection preview and mesh editing for `ba script.run --params`.
+// action: preview | transform | bevel | extrude | mirror | boolean | inset.
 // target: nonempty string matched strictly to inspect.js part id (ob["bk_id"] string);
 //   numeric ids never match string ids and duplicate string ids are rejected.
-// selection (optional for preview/transform/bevel/mirror, required for extrude,
+// selection (optional for preview/transform/bevel/mirror/inset, required for extrude,
 //   omitted or {by:"part"} for boolean):
 //   {by:"part"}
 //   {by:"region", min:[x,y,z], max:[x,y,z], space?:"world"|"local"}
 //   {by:"normal", normal:[x,y,z], min_dot?:number, space?:"world"|"local"}
 //   {by:"edge_angle", min_degrees:number}
 //   {by:"connectivity", seed:[x,y,z], space?:"world"|"local", max_seed_distance?:number}
+//   {by:"material", material:"Slot Name"|slotIndex}
 // Coordinates, distances, bounds and locations are metres using inspect.js METRIC
 // scale_length conversion; local space uses mesh coordinates times scale_length.
 // edge_angle compares mesh-local dihedral angles of two-face edges.
+// material matches polygon material_index against object material slots: a nonempty
+//   string matches slot material names, an integer matches a nonempty slot index;
+//   matching faces bring their vertices and edges, never connected islands.
 // transform: translate?[xyz], rotate?{axis:[xyz],angle_deg}, scale?number|[xyz], pivot?[xyz];
 //   scale, then rotation about pivot, then translation, all in world metres.
 //   No selection or {by:"part"} transforms the whole object (descendants follow);
@@ -23,6 +27,9 @@
 // mirror: plane{point?[xyz],normal:[xyz]}, duplicate? default true; rejects targets with
 //   vertex groups, shape keys, user mesh attributes or custom normals it would discard.
 // boolean: operand bk_id string, operation union|difference|intersect (whole parts).
+// inset: face selection (default part), thickness > 0 metres, depth? metres default 0,
+//   individual? boolean default false; requires a uniform, unsheared world transform
+//   so requested thickness and depth are exact world metres.
 // Success: {ok:true,action,read_only,changed,target,selection,summary,samples,result?};
 // summary holds selected/total counts, world-metre bounds and vertex-centroid location;
 // samples.vertices is capped at 8. Errors return {ok:false,changed:false,error:{code,message,hint}}.
@@ -30,7 +37,7 @@
 
 const MAX_SAMPLES = 8;
 const EPSILON = 1e-9;
-const ACTIONS = ["preview", "transform", "bevel", "extrude", "mirror", "boolean"];
+const ACTIONS = ["preview", "transform", "bevel", "extrude", "mirror", "boolean", "inset"];
 const ALLOWED_KEYS = {
   preview: ["action", "target", "selection"],
   transform: ["action", "target", "selection", "translate", "rotate", "scale", "pivot"],
@@ -38,6 +45,7 @@ const ALLOWED_KEYS = {
   extrude: ["action", "target", "selection", "offset", "scale"],
   mirror: ["action", "target", "selection", "plane", "duplicate"],
   boolean: ["action", "target", "selection", "operand", "operation"],
+  inset: ["action", "target", "selection", "thickness", "depth", "individual"],
 };
 
 const clean = (value) => (value === 0 ? 0 : value);
@@ -294,7 +302,21 @@ function readGeometry(me) {
   if (nf > 0) me.polygons.foreach_get("loop_start", polyStart);
   const polyTotal = new Int32Array(nf);
   if (nf > 0) me.polygons.foreach_get("loop_total", polyTotal);
-  return { me: me, nv: nv, ne: ne, nl: nl, nf: nf, co: co, edgeVerts: edgeVerts, loopVert: loopVert, polyStart: polyStart, polyTotal: polyTotal };
+  const materialIndex = new Int32Array(nf);
+  if (nf > 0) me.polygons.foreach_get("material_index", materialIndex);
+  return {
+    me: me,
+    nv: nv,
+    ne: ne,
+    nl: nl,
+    nf: nf,
+    co: co,
+    edgeVerts: edgeVerts,
+    loopVert: loopVert,
+    polyStart: polyStart,
+    polyTotal: polyTotal,
+    materialIndex: materialIndex,
+  };
 }
 
 function edgeKey(a, b) {
@@ -398,11 +420,11 @@ function validateSpace(raw) {
 
 function validateSelection(raw) {
   if (!isObj(raw)) {
-    return { error: { code: "INVALID_SELECTION", message: "selection must be an object with a string by field", hint: "Use {by:'part'}, region, normal, edge_angle or connectivity" } };
+    return { error: { code: "INVALID_SELECTION", message: "selection must be an object with a string by field", hint: "Use {by:'part'}, region, normal, edge_angle, connectivity or material" } };
   }
   const by = raw.by;
-  if (typeof by !== "string" || ["part", "region", "normal", "edge_angle", "connectivity"].indexOf(by) === -1) {
-    return { error: { code: "INVALID_SELECTION", message: "unknown selection kind '" + String(by) + "'", hint: "Use by: part, region, normal, edge_angle or connectivity" } };
+  if (typeof by !== "string" || ["part", "region", "normal", "edge_angle", "connectivity", "material"].indexOf(by) === -1) {
+    return { error: { code: "INVALID_SELECTION", message: "unknown selection kind '" + String(by) + "'", hint: "Use by: part, region, normal, edge_angle, connectivity or material" } };
   }
   const fields = {
     part: ["by"],
@@ -410,6 +432,7 @@ function validateSelection(raw) {
     normal: ["by", "normal", "min_dot", "space"],
     edge_angle: ["by", "min_degrees"],
     connectivity: ["by", "seed", "space", "max_seed_distance"],
+    material: ["by", "material"],
   };
   const unknown = checkKeys(raw, fields[by], "selection", "for " + by + " selection");
   if (unknown) return { error: unknown };
@@ -454,6 +477,22 @@ function validateSelection(raw) {
     return { desc: { by: "edge_angle", min_degrees: raw.min_degrees } };
   }
 
+  if (by === "material") {
+    if (typeof raw.material === "string") {
+      if (raw.material.length === 0) {
+        return { error: { code: "INVALID_SELECTION", message: "material selection requires a nonempty material slot name or integer slot index", hint: "Pass material:'Copper' for a slot name or material:1 for a zero-based slot index" } };
+      }
+      return { desc: { by: "material", material: raw.material } };
+    }
+    if (typeof raw.material === "number") {
+      if (!Number.isInteger(raw.material) || raw.material < 0) {
+        return { error: { code: "INVALID_SELECTION", message: "material slot index must be a nonnegative integer", hint: "Use a zero-based material slot index or a nonempty slot name" } };
+      }
+      return { desc: { by: "material", material: clean(raw.material) } };
+    }
+    return { error: { code: "INVALID_SELECTION", message: "material selection requires a nonempty material slot name or integer slot index", hint: "Pass material:'Copper' for a slot name or material:1 for a zero-based slot index" } };
+  }
+
   if (!isVec3(raw.seed)) {
     return { error: { code: "INVALID_SELECTION", message: "connectivity selection requires a finite seed [x,y,z] vector", hint: "Pass a point near a vertex of the connected island to select" } };
   }
@@ -471,7 +510,24 @@ function validateSelection(raw) {
   return { desc: desc };
 }
 
-function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, invRawM) {
+function materialSlotNames(ob) {
+  const names = [];
+  const slots = ob.material_slots;
+  if (slots !== null && slots !== undefined) {
+    for (const slot of slots) {
+      const material = slot === null || slot === undefined ? null : slot.material;
+      names.push(material !== null && material !== undefined && typeof material.name === "string" ? material.name : null);
+    }
+    return names;
+  }
+  const materials = ob.data.materials;
+  for (const material of materials) {
+    names.push(material !== null && material !== undefined && typeof material.name === "string" ? material.name : null);
+  }
+  return names;
+}
+
+function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, slotNames, invRawM) {
   const verts = [];
   const edges = [];
   const faces = [];
@@ -573,6 +629,46 @@ function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, in
     return { verts: verts, edges: edges, faces: faces, note: note };
   }
 
+  if (desc.by === "material") {
+    const matchedSlots = new Uint8Array(slotNames.length);
+    let foundSlot = false;
+    for (let slot = 0; slot < slotNames.length; slot++) {
+      const name = slotNames[slot];
+      if (name === null) continue;
+      if ((typeof desc.material === "number" && desc.material === slot) || (typeof desc.material === "string" && desc.material === name)) {
+        matchedSlots[slot] = 1;
+        foundSlot = true;
+      }
+    }
+    if (!foundSlot) {
+      note = typeof desc.material === "number"
+        ? "material slot " + desc.material + " is missing or has no material"
+        : "no material slot uses '" + desc.material + "'";
+      return { verts: verts, edges: edges, faces: faces, note: note };
+    }
+    const vset = new Uint8Array(g.nv);
+    const eset = new Uint8Array(g.ne);
+    for (let fi = 0; fi < g.nf; fi++) {
+      const slot = g.materialIndex[fi];
+      if (slot < 0 || slot >= matchedSlots.length || matchedSlots[slot] === 0) continue;
+      faces.push(fi);
+      const start = g.polyStart[fi], total = g.polyTotal[fi];
+      if (start < 0 || total <= 0 || start + total > g.nl) continue;
+      for (let k = 0; k < total; k++) {
+        const a = g.loopVert[start + k];
+        const b = g.loopVert[start + ((k + 1) % total)];
+        vset[a] = 1;
+        if (a !== b) {
+          const ei = adjacency.edgeMap.get(edgeKey(a, b));
+          if (ei !== undefined) eset[ei] = 1;
+        }
+      }
+    }
+    for (let i = 0; i < g.nv; i++) if (vset[i]) verts.push(i);
+    for (let i = 0; i < g.ne; i++) if (eset[i]) edges.push(i);
+    return { verts: verts, edges: edges, faces: faces, note: note };
+  }
+
   if (g.nv === 0) {
     note = "target mesh has no vertices";
     return { verts: verts, edges: edges, faces: faces, note: note };
@@ -632,10 +728,15 @@ function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, in
 }
 
 function emptySelectionHint(desc, note) {
-  if (note) return note + "; move the seed closer or increase max_seed_distance";
+  if (note) {
+    if (desc.by === "connectivity") return note + "; move the seed closer or increase max_seed_distance";
+    if (desc.by === "material") return note + "; check the part's material slot names or zero-based slot indices";
+    return note;
+  }
   if (desc.by === "region") return "Widen min/max, check space, or use world bounds from scripts/inspect.js in metres";
   if (desc.by === "normal") return "Lower min_dot, adjust normal/space, or check that faces have valid normals";
   if (desc.by === "edge_angle") return "Lower min_degrees or choose a mesh with two-face edges at that angle";
+  if (desc.by === "material") return "Check the part's material slot names or zero-based slot indices and ensure matching faces use that slot";
   if (desc.by === "connectivity") return "Move seed nearer a vertex of the island to select";
   return "Target mesh is empty; choose a mesh with vertices";
 }
@@ -802,6 +903,21 @@ function validateBevel(input) {
   return { options: { width: input.width, segments: segments, affect: affect } };
 }
 
+function validateInset(input) {
+  if (!isNum(input.thickness) || input.thickness <= 0) {
+    return { error: { code: "INVALID_OPTION", message: "inset thickness must be a positive number in metres", hint: "Pass thickness > 0, scaled to the target's world size" } };
+  }
+  const depth = input.depth === undefined ? 0 : input.depth;
+  if (!isNum(depth)) {
+    return { error: { code: "INVALID_OPTION", message: "inset depth must be a finite number in metres", hint: "Omit depth for a flat inset or pass positive/negative metres along the face normal" } };
+  }
+  const individual = input.individual === undefined ? false : input.individual;
+  if (typeof individual !== "boolean") {
+    return { error: { code: "INVALID_OPTION", message: "inset individual must be a boolean", hint: "Use false to inset the selected face region as one or true for each face separately" } };
+  }
+  return { options: { thickness: input.thickness, depth: depth, individual: individual } };
+}
+
 function validateExtrude(input, selectionRaw) {
   if (selectionRaw === undefined) {
     return { error: { code: "INVALID_SELECTION", message: "extrude requires an explicit face selection", hint: "Pass selection with by region, normal or connectivity covering at least one face" } };
@@ -899,7 +1015,8 @@ function mirrorDataLoss(target, me) {
   };
 }
 
-function bevelWorldScale(rawM, scale) {
+function bevelWorldScale(rawM, scale, actionName) {
+  const label = actionName === undefined ? "bevel" : actionName;
   const lx = Math.sqrt(rawM[0] * rawM[0] + rawM[4] * rawM[4] + rawM[8] * rawM[8]);
   const ly = Math.sqrt(rawM[1] * rawM[1] + rawM[5] * rawM[5] + rawM[9] * rawM[9]);
   const lz = Math.sqrt(rawM[2] * rawM[2] + rawM[6] * rawM[6] + rawM[10] * rawM[10]);
@@ -924,7 +1041,7 @@ function bevelWorldScale(rawM, scale) {
     return {
       error: "transform",
       kinds: kinds,
-      message: "bevel requires a uniform, unsheared world transform; target transform is " + kinds.join(" and ") + " (world scale per local axis " + scales.join(", ") + ", axis dots " + [dot01, dot02, dot12].map((value) => clean(Number(value.toFixed(6)))).join(", ") + ")",
+      message: label + " requires a uniform, unsheared world transform; target transform is " + kinds.join(" and ") + " (world scale per local axis " + scales.join(", ") + ", axis dots " + [dot01, dot02, dot12].map((value) => clean(Number(value.toFixed(6)))).join(", ") + ")",
     };
   }
   return { widthScale: widthScale };
@@ -1083,7 +1200,7 @@ async function run() {
   }
   const action = input.action;
   if (typeof action !== "string" || ACTIONS.indexOf(action) === -1) {
-    return fail(typeof action === "string" ? action : null, "INVALID_PARAMS", "unknown or missing action '" + String(action) + "'", "Use action: preview, transform, bevel, extrude, mirror or boolean");
+    return fail(typeof action === "string" ? action : null, "INVALID_PARAMS", "unknown or missing action '" + String(action) + "'", "Use action: preview, transform, bevel, extrude, mirror, boolean or inset");
   }
   const unknown = checkKeys(input, ALLOWED_KEYS[action], "top-level", "for action " + action);
   if (unknown) return fail(action, unknown.code, unknown.message, unknown.hint);
@@ -1147,6 +1264,10 @@ async function run() {
     const v = validateBoolean(input, objects, target);
     if (v.error) return fail(action, v.error.code, v.error.message, v.error.hint, undefined, meta);
     options = v.options;
+  } else if (action === "inset") {
+    const v = validateInset(input);
+    if (v.error) return fail(action, v.error.code, v.error.message, v.error.hint, undefined, meta);
+    options = v.options;
   }
 
   const rawM = readMatrix4(target);
@@ -1155,7 +1276,7 @@ async function run() {
   const pts = worldPoints(g, rawM, scale);
   const adj = buildEdgeMapAndAdjacency(g);
   const normals = faceNormals(g);
-  const resolved = resolveSelection(g, rawM, scale, selDesc, pts, normals, adj, invRawM);
+  const resolved = resolveSelection(g, rawM, scale, selDesc, pts, normals, adj, materialSlotNames(target), invRawM);
   const selectedTotal = resolved.verts.length + resolved.edges.length + resolved.faces.length;
   if (selectedTotal === 0) {
     return fail(action, "EMPTY_SELECTION", "selection " + selDesc.by + " matched no geometry on target '" + input.target + "'", emptySelectionHint(selDesc, resolved.note), undefined, meta);
@@ -1414,6 +1535,61 @@ async function run() {
         vertices: counts.vertices,
         edges: newMesh.edges.length,
         faces: counts.faces,
+        bounds: objectStats(target, scale).bounds,
+      },
+    });
+  }
+
+  if (action === "inset") {
+    if (resolved.faces.length === 0) {
+      return fail(
+        action,
+        "SELECTION_NOT_APPLICABLE",
+        "inset selection matched " + resolved.verts.length + " vertices, " + resolved.edges.length + " edges and 0 faces on target '" + input.target + "'",
+        "Choose a face-producing selection such as material, normal, connectivity or region",
+        undefined,
+        meta
+      );
+    }
+    const worldScale = bevelWorldScale(rawM, scale, "inset");
+    if (worldScale.error === "no_scale") {
+      return fail(action, "INVALID_TARGET", "target world matrix has no usable length scale for inset thickness", "Fix object/parent scale before insetting", undefined, meta);
+    }
+    if (worldScale.error === "transform") {
+      return fail(
+        action,
+        "UNSUPPORTED_INSET_TRANSFORM",
+        worldScale.message,
+        "Apply nonuniform object/parent scale or remove the sheared local/parent rotation before insetting so the requested thickness and depth are exact in metres; alternatively use a uniformly scaled target",
+        undefined,
+        meta
+      );
+    }
+    const thicknessLocal = options.thickness / worldScale.widthScale;
+    const depthLocal = options.depth / worldScale.widthScale;
+    const flags = captureFlags(target.data);
+    ensureSingleUser(target);
+    const applied = await ba.mesh.bmesh_ops({
+      object: target.name,
+      ops: [{
+        op: "inset",
+        selection: { faces: resolved.faces },
+        thickness: thicknessLocal,
+        depth: depthLocal,
+        individual: options.individual,
+      }],
+    });
+    restoreFlags(target.data, flags);
+    C.view_layer.update();
+    return success(action, target, selDesc, summary, samples, {
+      thickness: options.thickness,
+      depth: options.depth,
+      individual: options.individual,
+      selected_faces: resolved.faces.length,
+      after: {
+        vertices: applied.vertices,
+        edges: applied.edges,
+        faces: applied.polygons,
         bounds: objectStats(target, scale).bounds,
       },
     });
