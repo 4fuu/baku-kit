@@ -46,6 +46,7 @@ S_AUTHOR="bkuv-author-$$"
 S_AUTHOR_REOPEN="bkuv-author-reopen-$$"
 S_SELECT="bkuv-select-$$"
 S_REPORT="bkuv-report-$$"
+S_UNWRAP="bkuv-unwrap-$$"
 S_METRIC="bkuv-metric-$$"
 S_DENSITY="bkuv-density-$$"
 S_SHARED="bkuv-shared-$$"
@@ -54,7 +55,7 @@ S_VALID="bkuv-valid-$$"
 S_ROLL_THROW="bkuv-rollthrow-$$"
 S_ROLL_OP="bkuv-rollop-$$"
 S_ROLL_CAUGHT="bkuv-rollcaught-$$"
-SESSIONS="$S_AUTHOR $S_AUTHOR_REOPEN $S_SELECT $S_REPORT $S_METRIC $S_DENSITY $S_SHARED $S_SHARED_REOPEN $S_VALID $S_ROLL_THROW $S_ROLL_OP $S_ROLL_CAUGHT"
+SESSIONS="$S_AUTHOR $S_AUTHOR_REOPEN $S_SELECT $S_REPORT $S_UNWRAP $S_METRIC $S_DENSITY $S_SHARED $S_SHARED_REOPEN $S_VALID $S_ROLL_THROW $S_ROLL_OP $S_ROLL_CAUGHT"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -555,6 +556,43 @@ for (let i = 0; i < 6; i++) {
   sharedEdgeLayer.data[i].uv.y = sharedEdgeUv[i][1];
 }
 addPart("SharedEdgePart", "fixture/shared-edge", sharedEdgeMe);
+const largeX = 0.5 - 32 / 16384;
+trianglePairPart(
+  "LargeOverlapPart", "fixture/large-overlap",
+  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
+  [
+    [0.125, 0.125], [0.5, 0.125], [0.125, 0.5],
+    [largeX, 0.125], [largeX + 0.375, 0.125], [largeX, 0.5]
+  ]
+);
+trianglePairPart(
+  "LargeTouchPart", "fixture/large-touch",
+  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
+  [
+    [0.125, 0.125], [0.5, 0.125], [0.125, 0.5],
+    [0.5, 0.125], [0.875, 0.125], [0.5, 0.5]
+  ]
+);
+const gridMe = D.meshes.new("UnwrapGridMesh");
+const gridVerts = [];
+const gridFaces = [];
+const gridN = 6;
+for (let gy = 0; gy <= gridN; gy++) {
+  for (let gx = 0; gx <= gridN; gx++) {
+    const px = gx / gridN;
+    const py = gy / gridN;
+    gridVerts.push([px, py, 0.08 * Math.sin(px * 5.1) * Math.cos(py * 3.7)]);
+  }
+}
+for (let gy = 0; gy < gridN; gy++) {
+  for (let gx = 0; gx < gridN; gx++) {
+    const a = gy * (gridN + 1) + gx;
+    gridFaces.push([a, a + 1, a + gridN + 2, a + gridN + 1]);
+  }
+}
+gridMe.from_pydata(gridVerts, [], gridFaces);
+gridMe.update();
+addPart("UnwrapGridPart", "fixture/unwrap-grid", gridMe);
 
 for (const other of C.scene.objects) other.select_set(false);
 overlap.select_set(true);
@@ -1096,8 +1134,14 @@ run_uv "$S_REPORT" '{"op":"report","part":"fixture/uv-collapse","resolution":102
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/world-collinear","resolution":1024}' "$WORK/rep_world_collinear.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/tiny-overlap","resolution":16384}' "$WORK/rep_tiny_overlap.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/shared-edge","resolution":16384}' "$WORK/rep_shared_edge.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/large-overlap","resolution":16384}' "$WORK/rep_large_overlap.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/large-touch","resolution":16384}' "$WORK/rep_large_touch.json"
 run_probe "$S_REPORT" "$WORK/rep_after.json"
 close_session "$S_REPORT"
+open_existing "$S_UNWRAP" "$WORK/reports.blend"
+run_uv "$S_UNWRAP" '{"op":"unwrap","part":"fixture/unwrap-grid","resolution":16384,"margin_px":32}' "$WORK/rep_unwrap_real.json"
+run_uv "$S_UNWRAP" '{"op":"pack","part":"fixture/unwrap-grid","resolution":16384,"margin_px":32,"rotate":true,"scale":true}' "$WORK/rep_unwrap_real_pack.json"
+close_session "$S_UNWRAP"
 
 python3 - "$WORK" <<'PY'
 import sys
@@ -1263,6 +1307,8 @@ assert near(tiny["overlap"]["total_area_px"], 18.0, 1e-4), tiny["overlap"]
 assert near(tiny["overlap"]["max_area_uv"], small_area_uv, 1e-4)
 assert tiny["overlap"]["tolerance_area_uv"] == 1e-14
 assert tiny["overlap"]["relative_tolerance"] == 1e-4
+assert tiny["overlap"]["tolerance_cap_px"] == 64
+assert near(tiny["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
 assert len(tiny["overlap"]["samples"]) == 1
 assert near(tiny["overlap"]["samples"][0]["area_px"], 18.0, 1e-4)
 assert tiny["out_of_bounds"]["face_count"] == 0
@@ -1292,7 +1338,61 @@ assert shared_control["checks"]["no_overlap"] is True
 assert shared_control["checks"]["no_degenerate_uv"] is True
 assert shared_control["checks"]["no_zero_world_area"] is True
 assert shared_control["checks"]["all_ok"] is True
-print("ok: exact overlap, adjacent touch, measured gap, partial overlap, out-of-bounds, degenerate blocking and 16K 6px overlap/shared-edge controls")
+
+large = report_of("rep_large_overlap")["report"]
+assert large["resolution"] == 16384
+assert large["islands"]["count"] == 2
+assert large["overlap"]["pair_count"] == 1
+assert large["overlap"]["face_count"] == 2
+assert large["overlap"]["island_pair_count"] == 1
+assert near(large["overlap"]["total_area_uv"], 512.0 / (R16 ** 2), 1e-4), large["overlap"]
+assert near(large["overlap"]["total_area_px"], 512.0, 1e-4), large["overlap"]
+assert near(large["overlap"]["max_area_uv"], 512.0 / (R16 ** 2), 1e-4)
+assert large["overlap"]["tolerance_area_uv"] == 1e-14
+assert large["overlap"]["relative_tolerance"] == 1e-4
+assert large["overlap"]["tolerance_cap_px"] == 64
+assert near(large["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
+assert len(large["overlap"]["samples"]) == 1
+assert near(large["overlap"]["samples"][0]["area_px"], 512.0, 1e-4)
+assert large["checks"]["in_bounds"] is True
+assert large["checks"]["no_overlap"] is False
+assert large["checks"]["all_ok"] is False
+
+touch = report_of("rep_large_touch")["report"]
+assert touch["resolution"] == 16384
+assert touch["islands"]["count"] == 2
+assert touch["overlap"]["pair_count"] == 0
+assert touch["overlap"]["face_count"] == 0
+assert touch["overlap"]["island_pair_count"] == 0
+assert touch["overlap"]["total_area_uv"] == 0 and touch["overlap"]["total_area_px"] == 0
+assert touch["overlap"]["tolerance_cap_px"] == 64
+assert near(touch["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
+assert touch["checks"]["in_bounds"] is True
+assert touch["checks"]["no_overlap"] is True
+assert touch["checks"]["all_ok"] is True
+
+unwrap_real = res("rep_unwrap_real")
+assert unwrap_real["ok"] is True and unwrap_real["operation"] == "unwrap"
+assert unwrap_real["report"]["resolution"] == 16384
+assert unwrap_real["report"]["islands"]["count"] == 1
+assert unwrap_real["report"]["uv_area"] > 0
+assert unwrap_real["report"]["overlap"]["pair_count"] == 0
+assert unwrap_real["report"]["overlap"]["total_area_uv"] == 0
+assert unwrap_real["report"]["out_of_bounds"]["face_count"] == 0
+assert unwrap_real["report"]["checks"]["no_overlap"] is True
+assert unwrap_real["report"]["checks"]["all_ok"] is True
+
+unwrap_pack = res("rep_unwrap_real_pack")
+assert unwrap_pack["ok"] is True and unwrap_pack["operation"] == "pack"
+assert unwrap_pack["report"]["resolution"] == 16384
+assert unwrap_pack["report"]["islands"]["count"] == 1
+assert unwrap_pack["report"]["uv_area"] > 0
+assert unwrap_pack["report"]["overlap"]["pair_count"] == 0
+assert unwrap_pack["report"]["overlap"]["total_area_uv"] == 0
+assert unwrap_pack["report"]["out_of_bounds"]["face_count"] == 0
+assert unwrap_pack["report"]["checks"]["no_overlap"] is True
+assert unwrap_pack["report"]["checks"]["all_ok"] is True
+print("ok: exact overlap, adjacent touch, measured gap, partial overlap, out-of-bounds, degenerate blocking, 16K tiny/large overlap, touch cap and real unwrap controls")
 PY
 
 # ---------------------------------------------------------------------------

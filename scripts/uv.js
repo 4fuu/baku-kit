@@ -46,6 +46,7 @@ const BK_UV_BOUNDS_EPS = 1e-6;
 const BK_UV_AREA_EPS = 1e-14;
 const BK_OVERLAP_AREA_FLOOR = 1e-14;
 const BK_OVERLAP_REL_EPS = 1e-4;
+const BK_OVERLAP_MAX_TOL_PX = 64;
 const BK_ISLAND_UV_TOL = 1e-5;
 const bkFloat32Scratch = new Float32Array(1);
 
@@ -1347,6 +1348,7 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
 
   // Triangle-pair overlap using convex clipping; positive area only, so shared
   // edges, vertices and touching islands are not flagged.
+  const overlapCapAreaUv = BK_OVERLAP_MAX_TOL_PX / (R * R);
   const candidates = [];
   for (let ti = 0; ti < ntri; ti++) {
     const tr = tris[ti];
@@ -1368,7 +1370,7 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       if (tb.minV >= ta.maxV - 1e-12 || tb.maxV <= ta.minV + 1e-12) continue;
       const overlapThreshold = Math.max(
         BK_OVERLAP_AREA_FLOOR,
-        BK_OVERLAP_REL_EPS * Math.min(ta.ua, tb.ua)
+        Math.min(BK_OVERLAP_REL_EPS * Math.min(ta.ua, tb.ua), overlapCapAreaUv)
       );
       const area = bkTriangleOverlapArea(ta, tb);
       if (area > overlapThreshold) {
@@ -1475,6 +1477,8 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       max_area_uv: bkClean(maxOverlapArea),
       tolerance_area_uv: BK_OVERLAP_AREA_FLOOR,
       relative_tolerance: BK_OVERLAP_REL_EPS,
+      tolerance_cap_px: BK_OVERLAP_MAX_TOL_PX,
+      tolerance_cap_area_uv: bkClean(overlapCapAreaUv),
       samples: overlapSamples
     },
     checks: {
