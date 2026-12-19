@@ -1,6 +1,8 @@
 #![allow(clippy::result_large_err)]
 
+pub mod history;
 pub mod images;
+mod modeling;
 mod runtime;
 mod scene;
 
@@ -16,7 +18,7 @@ use runtime::{insert_some, Config};
 const AFTER_HELP: &str = "\
 Global flags may appear before or after the subcommand (before '--').
 --json emits one versioned bk.result/1 JSON object, including structured usage errors.
-Reconnect commands always pass Baku --no-start; only session open/reset start sessions unless --no-start.
+Only session open/reset start working sessions. Export uses a separate disposable session.
 BK_HOME defaults to ~/.baku-kit with runtime root $BK_HOME/runtime. BK_BA overrides the ba executable.
 Exit codes: 0 ok, 1 failure, 2 usage, 3 not found, 5 state/conflict, 6 post step failed after commit, 7 timeout or uncertain write.
 
@@ -44,6 +46,10 @@ struct Cli {
     #[arg(long = "no-start", global = true, action = ArgAction::SetTrue)]
     no_start: bool,
 
+    /// Require this publication sequence for a modeling command (see bk history)
+    #[arg(long, global = true)]
+    expect_sequence: Option<u64>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -54,6 +60,8 @@ enum Command {
     Doctor,
     /// Report part IDs, evaluated geometry, bounds and dimensions in meters
     Inspect,
+    #[command(flatten)]
+    Model(modeling::Model),
     /// Export static meshes and their hierarchy in meters using a disposable session
     Export { path: std::path::PathBuf },
     /// List, switch, open, save, reset, close and inspect named sessions
@@ -193,6 +201,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Doctor => "doctor",
         Command::Inspect => "inspect",
+        Command::Model(command) => command.name(),
         Command::Export { .. } => "export",
         Command::Session { action } => match action {
             SessionAction::List => "session.list",
@@ -452,10 +461,20 @@ fn emit(result: CommandResult, json_mode: bool) -> i32 {
     exit_code
 }
 
-fn dispatch(config: &Config, command: Command) -> CommandResult {
+fn dispatch(config: &Config, command: Command, expected: Option<u64>) -> CommandResult {
+    if expected.is_some() && !matches!(command, Command::Model(_)) {
+        return CommandResult::failure(
+            Meta::new(command_name(&command), config.session_override.clone()),
+            BkError::usage(
+                "INVALID_ARGUMENT",
+                "--expect-sequence applies only to versioned modeling commands",
+            ),
+        );
+    }
     match command {
         Command::Doctor => commands::doctor(config),
         Command::Inspect => commands::inspect(config),
+        Command::Model(command) => modeling::run(config, command, expected),
         Command::Export { path } => scene::export(config, &path),
         Command::Session { action } => match action {
             SessionAction::List => commands::session_list(config),
@@ -534,6 +553,6 @@ fn main() {
             std::process::exit(emit(result, json_mode));
         }
     };
-    let result = dispatch(&config, cli.command);
+    let result = dispatch(&config, cli.command, cli.expect_sequence);
     std::process::exit(emit(result, json_mode));
 }

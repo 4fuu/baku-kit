@@ -72,7 +72,7 @@ pub fn resolve_existing_path(path: &Path) -> Result<PathBuf, BkError> {
     })
 }
 
-pub fn resolve_output_path(path: &Path) -> Result<PathBuf, BkError> {
+pub fn resolve_output_path(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
     let abs = raw_absolute(path)?;
     let mut resolved = PathBuf::new();
     for component in abs.components() {
@@ -95,6 +95,12 @@ pub fn resolve_output_path(path: &Path) -> Result<PathBuf, BkError> {
                 }
             }
         }
+    }
+    if resolved.starts_with(config.home.join("scenes")) {
+        return Err(BkError::usage(
+            "RESERVED_PATH",
+            "Choose an output outside the Baku Kit scene store",
+        ));
     }
     Ok(resolved)
 }

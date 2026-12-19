@@ -54,7 +54,7 @@ fn export_copy(adapter: &BaAdapter, blend: &Path, dest: &Path) -> Result<Value, 
 
 pub fn export(config: &Config, path: &Path) -> CommandResult {
     with_session(config, "export", |adapter, session, meta| {
-        let dest = resolve_output_path(path)?;
+        let dest = resolve_output_path(config, path)?;
         if dest
             .extension()
             .is_none_or(|ext| !ext.eq_ignore_ascii_case("glb"))
