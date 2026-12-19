@@ -14,7 +14,7 @@ use super::{
     resolve_output_path, resolve_session, validate_session_name, write_persisted_session, Config,
     EXPECTED_BA_VERSION,
 };
-use crate::{RenderCmd, ScriptCmd};
+use crate::{history::HistoryStore, RenderCmd, ScriptCmd};
 
 const SCRIPT_TIMEOUT_MS: u64 = 600_000;
 const CALL_TIMEOUT_MS: u64 = 120_000;
@@ -394,7 +394,16 @@ pub fn session_use(config: &Config, name: String) -> CommandResult {
 pub fn session_reset(config: &Config, mut params: Map<String, Value>) -> CommandResult {
     with_session(config, "session.reset", move |adapter, session, meta| {
         params.remove("session");
-        let _lock = acquire_writer_lock(config, session, None)?;
+        let lock = acquire_writer_lock(config, session, None)?;
+        let mut warnings = Vec::new();
+        if let Err(err) =
+            HistoryStore::open(config, session).and_then(|store| store.clear_scene_claim(&lock))
+        {
+            warnings.push(json!({
+                "code": "SCENE_CLAIM_NOT_CLEARED",
+                "message": format!("Could not clear the previous scene claim: {}", err.message),
+            }));
+        }
         let call = sync_mutation(
             adapter,
             session,
@@ -402,8 +411,23 @@ pub fn session_reset(config: &Config, mut params: Map<String, Value>) -> Command
             Value::Object(params),
             config.force_no_start,
         )?;
+        let claim = (|| -> Result<(), BkError> {
+            let inspection = inspect_scene(adapter, session)?;
+            let fingerprint = start_fingerprint(adapter, session, &inspection)?;
+            HistoryStore::open(config, session)?.mark_fresh_empty(&lock, &fingerprint)
+        })();
+        if let Err(err) = claim {
+            warnings.push(json!({
+                "code": "EMPTY_START_NOT_RECORDED",
+                "message": format!(
+                    "Scene reset succeeded, but fresh empty-start evidence was not saved: {}",
+                    err.message
+                ),
+            }));
+        }
+        warnings.extend(crate::live::native(config, adapter, session));
         Ok(CommandResult::success(meta, Value::Object(body_map(call)))
-            .with_warnings(crate::live::native(config, adapter, session))
+            .with_warnings(warnings)
             .with_commit(commit_state("committed")))
     })
 }
@@ -419,7 +443,9 @@ pub fn session_open(config: &Config, raw_path: String) -> CommandResult {
             )
             .fix_hint("Check the path; session open requires an existing .blend file."));
         }
-        let _lock = acquire_writer_lock(config, session, None)?;
+        let lock = acquire_writer_lock(config, session, None)?;
+        HistoryStore::open(config, session)?
+            .mark_external_scene(&lock, format!("Opened {}", path.display()))?;
         let call = sync_mutation(
             adapter,
             session,
@@ -457,7 +483,8 @@ pub fn session_save(config: &Config, raw_path: String) -> CommandResult {
 
 pub fn session_close(config: &Config) -> CommandResult {
     with_session(config, "session.close", |adapter, session, meta| {
-        let _lock = acquire_writer_lock(config, session, None)?;
+        let lock = acquire_writer_lock(config, session, None)?;
+        HistoryStore::open(config, session)?.clear_scene_claim(&lock)?;
         let call = sync_mutation(adapter, session, "session.shutdown", json!({}), true)?;
         let mut data = body_map(call);
         data.insert("closed".into(), true.into());
@@ -540,7 +567,8 @@ pub fn snapshot_restore(
         let mut params = Map::new();
         insert_some(&mut params, "name", name);
         insert_some(&mut params, "steps", steps);
-        let _lock = acquire_writer_lock(config, session, None)?;
+        let lock = acquire_writer_lock(config, session, None)?;
+        HistoryStore::open(config, session)?.clear_scene_claim(&lock)?;
         let call = sync_mutation(
             adapter,
             session,
@@ -656,6 +684,76 @@ pub fn inspect_scene(adapter: &BaAdapter, session: &str) -> Result<Value, BkErro
     Ok(scene)
 }
 
+const START_FINGERPRINT_SCRIPT: &str = r#"
+// BK_START_FINGERPRINT
+const valueOf = (value) => {
+  if (Array.isArray(value)) return value.map(valueOf);
+  if (value === null || typeof value === "number" || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "object" && typeof value.name === "string") return { name: value.name };
+  return String(value);
+};
+const sortedNames = (collection) => {
+  const names = [];
+  if (collection === null || collection === undefined) return names;
+  for (const item of collection) names.push(item.name);
+  names.sort();
+  return names;
+};
+const props = {};
+for (const key of C.scene.keys()) props[key] = valueOf(C.scene[key]);
+const objects = [];
+for (const ob of D.objects) objects.push({ name: ob.name, type: ob.type });
+objects.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
+return {
+  scene_name: C.scene.name,
+  frame: C.scene.frame_current,
+  subframe: C.scene.frame_subframe,
+  unit_system: C.scene.unit_settings.system,
+  unit_scale: C.scene.unit_settings.scale_length,
+  scene_props: props,
+  objects,
+  scenes: sortedNames(D.scenes),
+  collections: sortedNames(D.collections),
+  meshes: sortedNames(D.meshes),
+  materials: sortedNames(D.materials),
+  cameras: sortedNames(D.cameras),
+  lights: sortedNames(D.lights),
+  worlds: sortedNames(D.worlds),
+  images: sortedNames(D.images),
+  curves: sortedNames(D.curves),
+  actions: sortedNames(D.actions),
+  texts: sortedNames(D.texts),
+  node_groups: sortedNames(D.node_groups),
+};
+"#;
+
+pub(crate) fn start_fingerprint(
+    adapter: &BaAdapter,
+    session: &str,
+    inspection: &Value,
+) -> Result<Value, BkError> {
+    let info = sync_read(adapter, session, "session.info", json!({"digest": true}))?;
+    let filepath = info.get("filepath").cloned().unwrap_or(Value::Null);
+    let digest = info.get("digest").cloned().unwrap_or(Value::Null);
+    let scene = script_result(sync_read(
+        adapter,
+        session,
+        "script.run",
+        json!({"code": START_FINGERPRINT_SCRIPT}),
+    )?)?;
+    if !scene.is_object() {
+        return Err(BkError::state(
+            "INVALID_INSPECTION",
+            "Scene fingerprint script returned a non-object result",
+        ));
+    }
+    Ok(json!({
+        "inspection": inspection,
+        "session": {"filepath": filepath, "digest": digest},
+        "scene": scene,
+    }))
+}
+
 fn dimensions(bounds: &Value) -> Result<Value, BkError> {
     if bounds.is_null() {
         return Ok(Value::Null);
@@ -739,7 +837,8 @@ pub fn script(config: &Config, command: ScriptCmd) -> CommandResult {
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(SCRIPT_TIMEOUT_MS);
-        let _lock = acquire_writer_lock(config, session, None)?;
+        let lock = acquire_writer_lock(config, session, None)?;
+        HistoryStore::open(config, session)?.clear_scene_claim(&lock)?;
         let result = adapter.call(
             session,
             "script.run",
