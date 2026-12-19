@@ -507,6 +507,11 @@ check focus "$WORK/out/prep_focus.json" handle Handle Body
 render_cpu "$WORK/out/rotated_focus.png" 600 16; check materials "$WORK/out/rotated_focus.png" 600 0 500 0
 prep '{"view":"front","target":[0.35,-0.18,0.25],"ortho_scale":1.0,"resolution":600}' "$WORK/out/prep_reset.json"
 check focus "$WORK/out/prep_reset.json" - Body,Handle ""
+ba script --json '{"code":"D.objects.get(\"Body\")[\"bk_id\"]=7; D.objects.get(\"Handle\")[\"bk_id\"]=\"7\"; return true;"}' >/dev/null
+prep '{"view":"front","target":[0,0,0],"ortho_scale":1,"focus":"7"}' "$WORK/out/string_id.json"
+check focus "$WORK/out/string_id.json" 7 Handle Body
+ba script --json '{"code":"D.objects.get(\"Body\")[\"bk_id\"]=\"7\"; return true;"}' >/dev/null
+expect_error duplicate_focus '{"view":"front","target":[0,0,0],"ortho_scale":1,"focus":"7"}' "ambiguous bk_id"
 
 # 4. Perspective framing and validation errors.
 copy_open rotated.blend work_persp.blend

@@ -119,8 +119,8 @@ if (p.focus !== undefined && p.focus !== null) {
   if (typeof p.focus !== "string" && typeof p.focus !== "number") {
     fail("params.focus must be a string or number bk_id");
   }
-  focus = String(p.focus);
-  if (focus.length === 0) fail("params.focus must not be empty");
+  focus = p.focus;
+  if (focus === "") fail("params.focus must not be empty");
 }
 
 const sc = C.scene;
@@ -215,13 +215,15 @@ function baseHidden(ob) {
   return !!ob["_bk_preview_base_hide"];
 }
 
-const baseHiddenMap = {};
+const baseHiddenMap = Object.create(null);
 for (const o of geometry) baseHiddenMap[o.name] = baseHidden(o);
 
 let matched = [];
 let visible = [];
 if (focus !== null) {
-  matched = geometry.filter((o) => o.keys().includes("bk_id") && String(o["bk_id"]) === focus);
+  matched = sceneObjects.filter((o) => o.keys().includes("bk_id") && o["bk_id"] === focus);
+  if (matched.length > 1) fail("ambiguous bk_id " + JSON.stringify(focus));
+  if (matched.length && !GEOMETRY_TYPES[matched[0].type]) fail("focus must identify geometry");
   if (matched.length === 0) {
     const ids = geometry.filter((o) => o.keys().includes("bk_id")).map((o) => String(o["bk_id"]));
     fail("no geometry with bk_id " + JSON.stringify(focus) + "; available bk_ids: " + (ids.length ? ids.join(", ") : "(none)"));
@@ -233,7 +235,7 @@ if (focus !== null) {
 }
 if (visible.length === 0) fail("the scene has no visible geometry to preview");
 
-const visibleSet = {};
+const visibleSet = Object.create(null);
 for (const o of visible) visibleSet[o.name] = true;
 for (const o of geometry) o.hide_render = !visibleSet[o.name];
 
