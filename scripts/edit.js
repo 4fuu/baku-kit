@@ -1378,8 +1378,115 @@ function restoreFlags(me, flags) {
   for (let i = 0; i < me.polygons.length; i++) me.polygons[i].select = i < flags.f.length ? flags.f[i] : false;
 }
 
+function customPropInfo(datablock, key) {
+  if (datablock === null || datablock === undefined || typeof datablock.keys !== "function") {
+    return { present: false, value: null };
+  }
+  let keys;
+  try {
+    keys = datablock.keys();
+  } catch (error) {
+    return { present: false, value: null };
+  }
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key) return { present: true, value: datablock[key] };
+  }
+  return { present: false, value: null };
+}
+
+function customStringValue(value) {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  return null;
+}
+
+function collectOccupiedBkIds() {
+  const ids = new Set();
+  for (const store of [D.objects, D.meshes, D.materials, D.collections]) {
+    for (const item of store) {
+      const id = customStringValue(customPropInfo(item, "bk_id").value);
+      if (id !== null) ids.add(id);
+    }
+  }
+  return ids;
+}
+
+function assignUniqueMeshBkId(datablock, base, occupied) {
+  let candidate = base;
+  if (occupied.has(candidate)) {
+    let n = 2;
+    while (occupied.has(base + "-" + n)) n++;
+    candidate = base + "-" + n;
+  }
+  datablock["bk_id"] = candidate;
+  occupied.add(candidate);
+  return candidate;
+}
+
+function otherMeshUsers(me, target) {
+  const users = [];
+  for (const ob of D.objects) {
+    if (ob === target || ob.name === target.name) continue;
+    if (ob.type === "MESH" && ob.data === me) users.push(ob);
+  }
+  users.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return users;
+}
+
+function detachCopiedMeshIdentity(target, oldMe, newMe) {
+  const oldIdInfo = customPropInfo(oldMe, "bk_id");
+  const oldObjectInfo = customPropInfo(oldMe, "bk_object_id");
+  const newIdInfo = customPropInfo(newMe, "bk_id");
+  const newObjectInfo = customPropInfo(newMe, "bk_object_id");
+  if (!oldIdInfo.present && !oldObjectInfo.present && !newIdInfo.present && !newObjectInfo.present) return;
+  const oldMeshId = customStringValue(oldIdInfo.value);
+  const oldObjectId = customStringValue(oldObjectInfo.value);
+  const targetId = customStringValue(customPropInfo(target, "bk_id").value);
+  const remaining = otherMeshUsers(oldMe, target);
+  const oldRemains = remaining.length > 0 || (oldMe.users > 1 && !!oldMe.use_fake_user);
+  if (!oldRemains) return;
+  const targetOwnsOld =
+    targetId !== null &&
+    (oldObjectId === targetId || (oldObjectId === null && oldMeshId === targetId + "/mesh"));
+  const occupied = collectOccupiedBkIds();
+  if (targetOwnsOld) {
+    if (newObjectInfo.present) newMe["bk_object_id"] = targetId;
+    const chosen = remaining.length > 0 ? remaining[0] : null;
+    const chosenId = chosen !== null ? customStringValue(customPropInfo(chosen, "bk_id").value) : null;
+    if (oldIdInfo.present) {
+      const base = chosenId !== null ? chosenId + "/mesh" : (oldMeshId !== null ? oldMeshId + "__detached" : "bk-mesh");
+      assignUniqueMeshBkId(oldMe, base, occupied);
+    }
+    if (oldObjectInfo.present) {
+      if (chosenId !== null) oldMe["bk_object_id"] = chosenId;
+      else delete oldMe["bk_object_id"];
+    }
+    return;
+  }
+  if (newIdInfo.present) {
+    const base = targetId !== null ? targetId + "/mesh" : (oldMeshId !== null ? oldMeshId + "__copy" : "bk-mesh");
+    assignUniqueMeshBkId(newMe, base, occupied);
+  }
+  if (newObjectInfo.present) {
+    if (targetId !== null) newMe["bk_object_id"] = targetId;
+    else delete newMe["bk_object_id"];
+  }
+}
+
+function copyMeshCustomProps(source, dest) {
+  if (source === null || source === undefined || typeof source.keys !== "function") return;
+  const keys = source.keys();
+  for (let i = 0; i < keys.length; i++) dest[keys[i]] = source[keys[i]];
+}
+
 function ensureSingleUser(ob) {
-  if (ob.data.users > 1) ob.data = ob.data.copy();
+  if (ob.data.users > 1) {
+    const oldMe = ob.data;
+    const newMe = oldMe.copy();
+    detachCopiedMeshIdentity(ob, oldMe, newMe);
+    ob.data = newMe;
+  }
 }
 
 function removeUnusedMesh(oldMesh, newMesh) {
@@ -2079,10 +2186,8 @@ function rebuildMirror(target, g, rawM, scale, resolved, options, flags) {
       }
     }
   }
-  if (typeof oldMe.keys === "function") {
-    const keys = oldMe.keys();
-    for (let i = 0; i < keys.length; i++) newMe[keys[i]] = oldMe[keys[i]];
-  }
+  copyMeshCustomProps(oldMe, newMe);
+  detachCopiedMeshIdentity(target, oldMe, newMe);
   target.data = newMe;
   removeUnusedMesh(oldMe, newMe);
   restoreFlags(newMe, flags);
@@ -2296,10 +2401,8 @@ function commitRebuiltMesh(target, oldMe, oldUv, flags, verts, edgePairs, faces,
       }
     }
   }
-  if (typeof oldMe.keys === "function") {
-    const keys = oldMe.keys();
-    for (let i = 0; i < keys.length; i++) newMe[keys[i]] = oldMe[keys[i]];
-  }
+  copyMeshCustomProps(oldMe, newMe);
+  detachCopiedMeshIdentity(target, oldMe, newMe);
   target.data = newMe;
   removeUnusedMesh(oldMe, newMe);
   restoreFlags(newMe, flags);
@@ -3480,6 +3583,8 @@ async function run() {
       for (const prior of priorModifiers) prior.mod.show_viewport = prior.show;
       C.view_layer.update();
     }
+    copyMeshCustomProps(workData, newMesh);
+    detachCopiedMeshIdentity(target, workData, newMesh);
     target.data = newMesh;
     removeUnusedMesh(workData, newMesh);
     restoreFlags(newMesh, flags);
