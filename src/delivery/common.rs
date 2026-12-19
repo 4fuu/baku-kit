@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const GLB_SCRIPT: &str = include_str!("../../scripts/glb.js");
 pub const DELIVERY_SCRIPT: &str = include_str!("../../scripts/delivery.js");
 pub const VALIDATION_SCRIPT: &str = include_str!("../../scripts/validation.js");
+pub const OPTIMIZE_SCRIPT: &str = include_str!("../../scripts/optimize.js");
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -41,6 +42,15 @@ pub fn delivery_action(
     run_script(adapter, session, DELIVERY_SCRIPT, params, mutation)
 }
 
+pub fn optimize_action(
+    adapter: &BaAdapter,
+    session: &str,
+    params: Value,
+    mutation: bool,
+) -> Result<Value, BkError> {
+    run_script(adapter, session, OPTIMIZE_SCRIPT, params, mutation)
+}
+
 pub fn validation_action(
     adapter: &BaAdapter,
     session: &str,
@@ -69,6 +79,17 @@ pub fn with_isolated<T>(
     let result = run(&isolated);
     let _ = sync_mutation(&isolated, "x", "session.shutdown", json!({}), true);
     result
+}
+
+pub fn save_blend(isolated: &BaAdapter, path: &Path) -> Result<(), BkError> {
+    sync_mutation(
+        isolated,
+        "x",
+        "session.save",
+        json!({ "path": path }),
+        false,
+    )?;
+    Ok(())
 }
 
 pub fn open_blend(isolated: &BaAdapter, path: &Path) -> Result<(), BkError> {

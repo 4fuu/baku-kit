@@ -90,6 +90,7 @@ pub struct GlbNode {
     pub parent: Option<String>,
     pub has_mesh: bool,
     pub mesh: Option<usize>,
+    pub triangles: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,6 +104,8 @@ pub struct GlbImage {
     pub bytes: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(skip)]
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +202,7 @@ impl NodeWalker<'_> {
             parent: parent_id.map(str::to_string),
             has_mesh: mesh_index.is_some(),
             mesh: mesh_index,
+            triangles: 0,
         });
         let parent_name = Some(name.as_str());
         if let Some(mesh_index) = mesh_index {
@@ -243,7 +247,11 @@ impl NodeWalker<'_> {
                         "primitive has {indices} vertices/indices not divisible by 3"
                     )));
                 }
-                self.triangles += (indices / 3) as u64;
+                let triangles = (indices / 3) as u64;
+                self.triangles += triangles;
+                if let Some(node) = self.nodes_out.last_mut() {
+                    node.triangles += triangles;
+                }
             }
         }
         for child in node
@@ -800,6 +808,7 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
                 bytes: None,
                 width: None,
                 height: None,
+                data: Vec::new(),
             });
             continue;
         }
@@ -844,6 +853,7 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
             bytes: Some(bytes.len() as u64),
             width,
             height,
+            data: bytes.to_vec(),
         });
     }
 

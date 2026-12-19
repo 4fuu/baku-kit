@@ -20,10 +20,13 @@ use super::formats::{
     bounds_from_json, bounds_match, parse_glb, parse_stl, Bounds, GlbReport, StlReport,
 };
 use super::freeze::{freeze_scene, FreezeRequest, FreezeSource};
+use super::game::{
+    build_game_role, GameArtifact, GameRoleInput, GameRoleOutcome, GAME_OPTIMIZATION_SCHEMA,
+};
 use super::profiles::{
     output_formats, print_wall_effective_threshold_mm, profile_json, required_rules,
-    DeliveryProfile, PrintValidationRequest, MIB, PRINT_WALL_NOMINAL_MIN_MM,
-    PRINT_WALL_NUMERIC_TOLERANCE_MM,
+    DeliveryProfile, PrintValidationRequest, GAME_COLLISION_PROMISE, GAME_COLLISION_RATIO,
+    GAME_LOD1_RATIO, MIB, PRINT_WALL_NOMINAL_MIN_MM, PRINT_WALL_NUMERIC_TOLERANCE_MM,
 };
 use super::sha256;
 
@@ -659,6 +662,16 @@ fn verify_publish_bundle(
             "STL directory exists for a plan that does not produce STL",
         ));
     }
+    let has_derived_game_outputs = plan
+        .outputs
+        .iter()
+        .any(|output| output == "lod" || output == "collision");
+    if !has_derived_game_outputs && staging.join("game").exists() {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Game optimization directory exists for a plan without LOD/collision outputs",
+        ));
+    }
     let reports = manifest["reports"].as_object().ok_or_else(|| {
         BkError::state(
             "DELIVERY_BINDING_MISMATCH",
@@ -876,6 +889,19 @@ fn readback_stl(adapter_path: &Path, stl: &Path) -> Result<(Value, Value), BkErr
         let geometry = scene_inspection(isolated, "x")?;
         Ok((import, geometry))
     })
+}
+
+fn raw_diagonal_m(report: &GlbReport) -> f64 {
+    report
+        .bounds_zup_meters
+        .map(|bounds| {
+            let dimensions = bounds.dimensions();
+            (dimensions[0] * dimensions[0]
+                + dimensions[1] * dimensions[1]
+                + dimensions[2] * dimensions[2])
+                .sqrt()
+        })
+        .unwrap_or(0.0)
 }
 
 fn bounds_difference(a: &Bounds, b: &Bounds) -> f64 {
@@ -1738,6 +1764,13 @@ fn build_check_plan(
     if has_stl {
         outputs.push("stl".to_string());
     }
+    if profile == Some(DeliveryProfile::Game) {
+        outputs = vec![
+            "collision".to_string(),
+            "glb".to_string(),
+            "lod".to_string(),
+        ];
+    }
     let mut checks = Vec::new();
     macro_rules! planned {
         ($rule:expr, $stage:expr, $role:expr, $lod:expr, $scope:expr, $unit:expr, $threshold:expr, $comparison:expr, $parent:expr, $transform:expr) => {
@@ -2494,6 +2527,34 @@ fn bound_reference<'a>(binding: &'a Value, role: &str) -> Option<(&'a str, &'a s
             ))
         }
     }
+}
+
+fn game_binding_output(artifact: &GameArtifact, base_sha256: &str) -> Value {
+    let mut raw_materials: Vec<String> = artifact
+        .raw
+        .materials
+        .iter()
+        .map(|material| material.name.clone())
+        .collect();
+    raw_materials.sort();
+    raw_materials.dedup();
+    json!({
+        "format": "glb",
+        "lod": artifact.lod.map(Value::from).unwrap_or(Value::Null),
+        "path": artifact.relative_path,
+        "sha256": artifact.sha256,
+        "bytes": artifact.bytes,
+        "units": "meters",
+        "parent_role": "glb",
+        "parent_sha256": base_sha256,
+        "raw_triangles": artifact.raw.triangles,
+        "raw_diagonal_m": raw_diagonal_m(&artifact.raw),
+        "raw_texture_count": artifact.raw.images.len(),
+        "raw_max_texture_px": artifact.raw.max_texture_edge_px(),
+        "raw_materials": raw_materials,
+        "raw_bounds_m": artifact.raw.bounds_zup_meters.map(Bounds::to_json),
+        "derivation": artifact.derivation.clone(),
+    })
 }
 
 fn artifact_entry(
@@ -3625,6 +3686,58 @@ fn deliver_stage(
     } else {
         None
     };
+    let mut game_outcomes: BTreeMap<String, GameRoleOutcome> = BTreeMap::new();
+    if profile == Some(DeliveryProfile::Game) {
+        let glb = glb_stage.as_ref().ok_or_else(|| {
+            BkError::state(
+                "INVALID_CHECK_PLAN",
+                "Game profile has no baseline GLB output",
+            )
+        })?;
+        let base_glb_path = staging.join("web").join("asset.glb");
+        let base_diagonal_m = raw_diagonal_m(&glb.raw);
+        let freeze_runtime_version = freeze_manifest["runtime_version"]
+            .as_str()
+            .ok_or_else(|| {
+                BkError::state(
+                    "FREEZE_VERIFY_FAILED",
+                    "Frozen manifest has no runtime version for game optimization",
+                )
+            })?
+            .to_string();
+        let runtime_identity = freeze_manifest["runtime_identity"].clone();
+        for (role, lod, ratio, relative_path) in [
+            ("lod", Some(1u32), GAME_LOD1_RATIO, "game/lod1.glb"),
+            (
+                "collision",
+                None,
+                GAME_COLLISION_RATIO,
+                "game/collision.glb",
+            ),
+        ] {
+            let artifact_path = staging.join(relative_path);
+            let input = GameRoleInput {
+                adapter_path: &adapter.path,
+                base_glb_path: &base_glb_path,
+                base_raw: &glb.raw,
+                base_sha256: &glb.sha256,
+                base_bytes: glb.bytes,
+                base_relative_path: "web/asset.glb",
+                base_diagonal_m,
+                artifact_path: &artifact_path,
+                artifact_relative_path: relative_path,
+                work_dir: &work_dir,
+                role,
+                lod,
+                ratio,
+                target_parts: &allowed_parts,
+                freeze_runtime_version: &freeze_runtime_version,
+                runtime_identity: &runtime_identity,
+            };
+            let outcome = build_game_role(&input);
+            game_outcomes.insert(role.to_string(), outcome);
+        }
+    }
 
     let (freeze_sha_after, _) = sha256::hash_file(&freeze.source_blend)
         .map_err(|err| io_error(format!("Could not hash frozen source: {err}")))?;
@@ -3706,6 +3819,13 @@ fn deliver_stage(
                 "parent_sha256": freeze_source_sha,
             }),
         );
+    }
+    if let Some(glb) = &glb_stage {
+        for (role, outcome) in &game_outcomes {
+            if let Some(artifact) = &outcome.artifact {
+                binding_outputs.insert(role.clone(), game_binding_output(artifact, &glb.sha256));
+            }
+        }
     }
     let binding = json!({
         "policy_version": POLICY_VERSION,
@@ -4211,39 +4331,97 @@ fn deliver_stage(
                 })?;
                 add_realtime_budget_checks(&mut records, &plan, profile, &glb.raw)?;
                 if profile == DeliveryProfile::Game {
-                    add_skipped_check(
-                        &mut records,
-                        &plan,
-                        "game.lod_chain",
-                        json!({
-                            "available": false,
-                            "reason": "No optimization stage is integrated; a single base GLB cannot prove a reduced LOD chain.",
-                            "base_glb_sha256": glb.sha256,
-                            "required_evidence": {
-                                "roles": ["glb", "lod"],
-                                "minimum_levels": 2,
-                                "reduced_lod_required": true,
-                                "per_lod": ["digest", "triangles", "part_mapping", "error"],
-                            },
-                        }),
-                        "game profile requires independently reopenable LOD evidence",
-                    )?;
-                    add_skipped_check(
-                        &mut records,
-                        &plan,
-                        "game.collision_mesh",
-                        json!({
-                            "available": false,
-                            "reason": "No optimization stage is integrated; no collision artifact exists.",
-                            "base_glb_sha256": glb.sha256,
-                            "required_evidence": {
-                                "mesh_count": 1,
-                                "non_empty": true,
-                                "checks": ["alignment", "coverage", "complexity", "not_duplicate_of_base_glb"],
-                            },
-                        }),
-                        "game profile requires collision mesh evidence",
-                    )?;
+                    for (role, rule, measured, message) in [
+                        (
+                            "lod",
+                            "game.lod_chain",
+                            json!(2),
+                            "game LOD1 artifact is derived from the final GLB and read back in a fresh runtime",
+                        ),
+                        (
+                            "collision",
+                            "game.collision_mesh",
+                            json!(1),
+                            "game collision artifact is derived independently and read back in a fresh runtime",
+                        ),
+                    ] {
+                        match game_outcomes.get(role) {
+                            Some(GameRoleOutcome {
+                                artifact: Some(artifact),
+                                ..
+                            }) => {
+                                add_check(
+                                    &mut records,
+                                    &plan,
+                                    rule,
+                                    measured,
+                                    json!({
+                                        "optimized": true,
+                                        "role": role,
+                                        "artifact": artifact.relative_path,
+                                        "artifact_sha256": artifact.sha256,
+                                        "artifact_bytes": artifact.bytes,
+                                        "source_glb_sha256": glb.sha256,
+                                        "source_triangles": glb.raw.triangles,
+                                        "artifact_triangles": artifact.raw.triangles,
+                                        "parameters": artifact.derivation["parameters"].clone(),
+                                        "collision_scope": artifact.derivation["collision_scope"].clone(),
+                                        "collision_hit": artifact.derivation["collision_hit"].clone(),
+                                        "optimization": artifact.derivation.clone(),
+                                        "optimizer_derive": artifact.derive_report.clone(),
+                                        "optimizer_verify": artifact.verify_report.clone(),
+                                    }),
+                                    true,
+                                    message,
+                                )?;
+                            }
+                            Some(GameRoleOutcome {
+                                failure: Some(failure),
+                                ..
+                            }) => {
+                                let reason = failure
+                                    .details
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("OPTIMIZATION_FAILED")
+                                    .to_string();
+                                add_skipped_check(
+                                    &mut records,
+                                    &plan,
+                                    rule,
+                                    json!({
+                                        "available": false,
+                                        "role": role,
+                                        "stage": failure.stage,
+                                        "reason": reason,
+                                        "failure_message": failure.message,
+                                        "failure": failure.details.clone(),
+                                        "base_glb_sha256": glb.sha256,
+                                        "optimizer_derive": failure.derive_report.clone(),
+                                        "optimizer_verify": failure.verify_report.clone(),
+                                    }),
+                                    &format!(
+                                        "game {role} optimization evidence is unavailable ({}): {}",
+                                        failure.stage, failure.message
+                                    ),
+                                )?;
+                            }
+                            _ => {
+                                add_skipped_check(
+                                    &mut records,
+                                    &plan,
+                                    rule,
+                                    json!({
+                                        "available": false,
+                                        "role": role,
+                                        "reason": "optimization outcome is missing",
+                                        "base_glb_sha256": glb.sha256,
+                                    }),
+                                    &format!("game {role} optimization evidence is missing"),
+                                )?;
+                            }
+                        }
+                    }
                 }
             }
             DeliveryProfile::Print => {
@@ -4516,6 +4694,31 @@ fn deliver_stage(
             artifact_entry(&binding, "stl", Some(0), &transform, &mapping)?,
         );
     }
+    for (role, outcome) in &game_outcomes {
+        let Some(artifact) = &outcome.artifact else {
+            continue;
+        };
+        let transform_kind = if role == "lod" {
+            "optimization_lod"
+        } else {
+            "optimization_collision"
+        };
+        let transform = json!({
+            "kind": transform_kind,
+            "runtime_version": artifact.derivation["tool"]["runtime_version"],
+            "derivation": artifact.derivation,
+        });
+        entries.insert(
+            role.clone(),
+            artifact_entry(
+                &binding,
+                role,
+                artifact.lod,
+                &transform,
+                &artifact.part_mapping,
+            )?,
+        );
+    }
     attach_check_evidence(&mut records, &plan, &binding, &entries)?;
     let context = CheckContext {
         binding: &binding,
@@ -4562,6 +4765,60 @@ fn deliver_stage(
         report_paths.insert("raw_stl".into(), json!("reports/raw-stl.json"));
         report_paths.insert("readback_stl".into(), json!("reports/readback-stl.json"));
     }
+    for (role, outcome) in &game_outcomes {
+        let tag = if role == "lod" { "lod1" } else { role.as_str() };
+        if let Some(artifact) = &outcome.artifact {
+            let raw_rel = format!("reports/raw-{tag}.json");
+            write_json(
+                &reports_dir.join(format!("raw-{tag}.json")),
+                &serde_json::to_value(&artifact.raw).unwrap_or(Value::Null),
+            )?;
+            report_paths.insert(format!("raw_{tag}"), json!(raw_rel));
+            let derive_rel = format!("reports/optimize-{tag}-derive.json");
+            write_json(
+                &reports_dir.join(format!("optimize-{tag}-derive.json")),
+                &artifact.derive_report,
+            )?;
+            report_paths.insert(format!("optimize_{tag}_derive"), json!(derive_rel));
+            let verify_rel = format!("reports/optimize-{tag}-verify.json");
+            write_json(
+                &reports_dir.join(format!("optimize-{tag}-verify.json")),
+                &artifact.verify_report,
+            )?;
+            report_paths.insert(format!("optimize_{tag}_verify"), json!(verify_rel));
+        } else if let Some(failure) = &outcome.failure {
+            if let Some(derive) = &failure.derive_report {
+                let derive_rel = format!("reports/optimize-{tag}-derive.json");
+                write_json(
+                    &reports_dir.join(format!("optimize-{tag}-derive.json")),
+                    derive,
+                )?;
+                report_paths.insert(format!("optimize_{tag}_derive"), json!(derive_rel));
+            }
+            if let Some(verify) = &failure.verify_report {
+                let verify_rel = format!("reports/optimize-{tag}-verify.json");
+                write_json(
+                    &reports_dir.join(format!("optimize-{tag}-verify.json")),
+                    verify,
+                )?;
+                report_paths.insert(format!("optimize_{tag}_verify"), json!(verify_rel));
+            }
+            let failure_rel = format!("reports/optimize-{tag}-failure.json");
+            write_json(
+                &reports_dir.join(format!("optimize-{tag}-failure.json")),
+                &json!({
+                    "role": role,
+                    "lod": failure.lod,
+                    "stage": failure.stage,
+                    "message": failure.message,
+                    "details": failure.details,
+                    "derive_report": failure.derive_report,
+                    "verify_report": failure.verify_report,
+                }),
+            )?;
+            report_paths.insert(format!("optimize_{tag}_failure"), json!(failure_rel));
+        }
+    }
     let mut outputs = Map::new();
     if let Some(glb) = &glb_stage {
         outputs.insert(
@@ -4603,6 +4860,110 @@ fn deliver_stage(
             }),
         );
     }
+    for (role, outcome) in &game_outcomes {
+        if let Some(artifact) = &outcome.artifact {
+            outputs.insert(
+                role.clone(),
+                json!({
+                    "format": "glb",
+                    "path": artifact.relative_path,
+                    "sha256": artifact.sha256,
+                    "bytes": artifact.bytes,
+                    "units": "meters",
+                    "coordinate_system": "glTF 2.0 Y-up, converted to Blender Z-up on import",
+                    "preserves_part_ids": true,
+                    "export": artifact.export_report,
+                    "raw": artifact.raw,
+                    "optimization": artifact.derivation,
+                    "export_verify": artifact.verify_report,
+                    "optimizer_derive": artifact.derive_report,
+                }),
+            );
+        }
+    }
+    let optimization_report = if profile == Some(DeliveryProfile::Game) {
+        let mut artifacts = Map::new();
+        for (role, outcome) in &game_outcomes {
+            if let Some(artifact) = &outcome.artifact {
+                let byte_identity = artifact.derivation["image_pixels"]["images"]
+                    .as_array()
+                    .map(|images| {
+                        images
+                            .iter()
+                            .all(|image| image["byte_identity"].as_bool() == Some(true))
+                    })
+                    .unwrap_or(true);
+                artifacts.insert(
+                    role.clone(),
+                    json!({
+                        "status": "verified",
+                        "role": role,
+                        "lod": artifact.lod,
+                        "path": artifact.relative_path,
+                        "sha256": artifact.sha256,
+                        "bytes": artifact.bytes,
+                        "source_glb": {
+                            "path": "web/asset.glb",
+                            "sha256": binding["outputs"]["glb"]["sha256"],
+                            "bytes": binding["outputs"]["glb"]["bytes"],
+                        },
+                        "triangles": {
+                            "source": artifact.derivation["source_triangles"],
+                            "artifact": artifact.derivation["artifact_triangles"],
+                        },
+                        "bounds": artifact.derivation["errors"]["bounds"],
+                        "surface": artifact.derivation["errors"]["surface"],
+                        "parts": artifact.derivation["errors"]["parts"],
+                        "parameters": artifact.derivation["parameters"],
+                        "tool": artifact.derivation["tool"],
+                        "budget": artifact.derivation["budget"],
+                        "materials": artifact.derivation["materials"],
+                        "image_pixels": artifact.derivation["image_pixels"],
+                        "collision_scope": artifact.derivation["collision_scope"],
+                        "collision_hit": artifact.derivation["collision_hit"],
+                        "readback": artifact.derivation["readback"],
+                        "dependency_report": {
+                            "embedded_images": artifact.raw.images.len(),
+                            "decoded_pixels_preserved": true,
+                            "decoded_pixel_rule": "decoded_rgba8_pixel_equality",
+                            "png_byte_identity_preserved": byte_identity,
+                            "material_channel_links_preserved": true,
+                            "material_pbr_preserved": true,
+                            "uv_bindings_preserved": true,
+                            "losses": [],
+                        },
+                    }),
+                );
+            } else if let Some(failure) = &outcome.failure {
+                artifacts.insert(
+                    role.clone(),
+                    json!({
+                        "status": "blocked",
+                        "role": role,
+                        "lod": failure.lod,
+                        "stage": failure.stage,
+                        "message": failure.message,
+                        "details": failure.details,
+                    }),
+                );
+            }
+        }
+        Some(json!({
+            "schema": GAME_OPTIMIZATION_SCHEMA,
+            "profile": "game",
+            "artifacts": Value::Object(artifacts),
+            "static_collision_approximation": {
+                "promise": GAME_COLLISION_PROMISE,
+                "solid_body": false,
+                "watertight_required": false,
+                "convex_required": false,
+                "rigid_body_physics": false,
+                "limits": "Deterministic 20x20 grid of axis rays per MESH part against source bounds; static simplified triangle mesh approximation only, not continuous collision or physics validation.",
+            },
+        }))
+    } else {
+        None
+    };
     let unmeasured = match profile {
         None => json!({
             "wall_thickness": {
@@ -4676,6 +5037,9 @@ fn deliver_stage(
             "published": false,
         },
     });
+    if let Some(report) = optimization_report {
+        manifest["optimization"] = report;
+    }
     if !gate.passed {
         write_json(&staging.join("manifest.json"), &manifest)?;
         let blocking: Vec<Value> = gate
@@ -4732,6 +5096,14 @@ fn deliver_stage(
             "stl".into(),
             json!(out.join("print/asset.stl").display().to_string()),
         );
+    }
+    for (role, outcome) in &game_outcomes {
+        if let Some(artifact) = &outcome.artifact {
+            published_outputs.insert(
+                role.clone(),
+                json!(out.join(&artifact.relative_path).display().to_string()),
+            );
+        }
     }
     published_outputs.insert(
         "freeze".into(),

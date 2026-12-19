@@ -68,7 +68,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -1176,19 +1176,320 @@ set -e
 [[ $GAME_CODE -eq 5 ]] || fail "game profile missing LOD/collision exit code $GAME_CODE"
 [[ ! -e "$GAME_PKG" ]] || fail "game profile missing evidence created output"
 jq -e '
-  .profile.name == "game" and .profile.outputs == ["glb"] and
+  .profile.name == "game" and .profile.outputs == ["collision", "glb", "lod"] and
   .profile.config.max_triangles == 200000 and .profile.config.max_texture_px == 4096 and
   .profile.config.lod_required == true and .profile.config.collision_required == true and
+  .profile.config.lod1_ratio == 0.5 and .profile.config.collision_ratio == 0.2 and
+  .profile.config.min_part_triangles == 16 and
+  .profile.config.max_bounds_error_ratio == 0.02 and
+  .profile.config.max_surface_error_ratio == 0.05 and
+  .profile.config.max_collision_hit_mismatch_ratio == 0.05 and
+  .profile.config.collision_ray_grid == 20 and
+  .profile.config.collision_scope == "static_simplified_triangle_mesh" and
+  .profile.config.preserve_boundaries == true and
+  .profile.config.preserve_sharp == false and
+  .profile.config.preserve_uv_seams == false and
+  .profile.config.weld_duplicate_vertices == true and
   (.outputs | has("glb") and (has("stl") | not)) and
+  (.binding.outputs | keys) == ["glb"] and
   all(.checks.records[] | select(.rule == "game.lod_chain" or .rule == "game.collision_mesh");
-    .status == "skipped" and .severity == "required" and .measured == null) and
+    .status == "skipped" and .severity == "required" and .measured == null and
+    .evidence.failure.reason == "NO_REDUCTION" and
+    .evidence.available == false and .evidence.reason == "NO_REDUCTION") and
   any(.checks.records[]; .rule == "game.max_triangles" and .status == "pass") and
   any(.checks.records[]; .rule == "game.texture_max_px" and .status == "pass")
 ' "$(jq -r '.data.diagnostics' "$WORK/deliver-game.json")/manifest.json" >/dev/null \
   || fail "game profile diagnostics wrong"
 GAME_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-game.json")
 [[ ! -e "$GAME_DIAG/print" ]] || fail "game profile exported STL"
+[[ -z "$(find "$GAME_DIAG/game" -type f -print -quit 2>/dev/null)" ]] || fail "blocked game profile emitted derived artifacts"
 assert_manifest_files "$GAME_DIAG"
+
+# A 720-triangle textured shell plus a preserved 12-triangle bracket derives
+# independent LOD1 and static collision artifacts from the final GLB, verifies
+# both in fresh isolated sessions, checks decoded pixels/materials/UVs and
+# publishes only after the whole package passes.
+log "11b. Game profile LOD1 and independent collision delivery"
+bk_session gameok session reset --width 64 --height 64 >/dev/null
+bk_session gameok script - --params "{\"img\":\"$WORK/src/tex.png\"}" >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const root = D.objects.new("AssetRoot", null);
+C.scene.collection.objects.link(root);
+root["bk_id"] = "asset-root";
+root["bk_label"] = "Asset Root";
+const R = 5, N = 24, M = 16;
+const verts = [[0, 0, R]];
+for (let j = 1; j < M; j++) {
+  const ph = Math.PI * j / M;
+  const rr = R * Math.sin(ph), z = R * Math.cos(ph);
+  for (let i = 0; i < N; i++) {
+    const th = 2 * Math.PI * i / N;
+    verts.push([rr * Math.cos(th), rr * Math.sin(th), z]);
+  }
+}
+verts.push([0, 0, -R]);
+const ringIdx = (j, i) => 1 + (j - 1) * N + (i % N);
+const bottom = verts.length - 1;
+const faces = [], faceUvs = [];
+for (let i = 0; i < N; i++) {
+  faces.push([0, ringIdx(1, i), ringIdx(1, i + 1)]);
+  faceUvs.push([[i / N, 1], [(i + 0.5) / N, 1 - 1 / M], [(i + 1) / N, 1]]);
+}
+for (let j = 1; j < M - 1; j++) {
+  for (let i = 0; i < N; i++) {
+    faces.push([ringIdx(j, i), ringIdx(j + 1, i), ringIdx(j + 1, i + 1), ringIdx(j, i + 1)]);
+    faceUvs.push([
+      [i / N, 1 - j / M], [i / N, 1 - (j + 1) / M],
+      [(i + 1) / N, 1 - (j + 1) / M], [(i + 1) / N, 1 - j / M]
+    ]);
+  }
+}
+for (let i = 0; i < N; i++) {
+  faces.push([bottom, ringIdx(M - 1, i + 1), ringIdx(M - 1, i)]);
+  faceUvs.push([[(i + 0.5) / N, 0], [(i + 1) / N, 1 / M], [i / N, 1 / M]]);
+}
+const shellMesh = D.meshes.new("ShellMesh");
+shellMesh.from_pydata(verts, [], faces);
+shellMesh.update();
+const shell = D.objects.new("Shell", shellMesh);
+C.scene.collection.objects.link(shell);
+shell.parent = root;
+shell["bk_id"] = "shell";
+shell["bk_label"] = "Shell";
+const shellMat = D.materials.new("ShellPaint");
+shellMat.use_nodes = true;
+const nt = shellMat.node_tree;
+const bsdf = nt.nodes.get("Principled BSDF");
+const tex = nt.nodes.new("ShaderNodeTexImage");
+const img = bpy.data.images.load(params.img);
+img.colorspace_settings.name = "sRGB";
+tex.image = img;
+nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+shellMesh.materials.append(shellMat);
+shellMesh.uv_layers.new({name:"UVMap"});
+let loopIndex = 0;
+for (let f = 0; f < faceUvs.length; f++) {
+  for (let k = 0; k < faceUvs[f].length; k++) {
+    shellMesh.uv_layers[0].data[loopIndex].uv = faceUvs[f][k];
+    loopIndex++;
+  }
+}
+const bracketMesh = D.meshes.new("BracketMesh");
+bracketMesh.from_pydata(
+  [[8,4,-1.5],[12,4,-1.5],[12,8,-1.5],[8,8,-1.5],[8,4,1.5],[12,4,1.5],[12,8,1.5],[8,8,1.5]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+bracketMesh.update();
+const bracket = D.objects.new("Bracket", bracketMesh);
+C.scene.collection.objects.link(bracket);
+bracket.parent = root;
+bracket["bk_id"] = "bracket";
+bracket["bk_label"] = "Bracket";
+const bracketMat = D.materials.new("BracketMetal");
+bracketMat.use_nodes = true;
+bracketMesh.materials.append(bracketMat);
+C.view_layer.update();
+return true;
+JS
+bk_session gameok session save "$WORK/src/game-ok.blend" >/dev/null
+bk_session gameok session open "$WORK/src/game-ok.blend" >/dev/null
+bk_session gameok script - >/dev/null <<'JS'
+const img = D.images[0];
+img.filepath = "//tex.png";
+img.filepath_raw = "//tex.png";
+img.reload();
+return true;
+JS
+bk_session gameok session save "$WORK/src/game-ok.blend" >/dev/null
+bk_session gameok session open "$WORK/src/game-ok.blend" >/dev/null
+bk_session gameok sync >/dev/null
+GAME_OK="$WORK/out/game-ok"
+"$BK" --session gameok --expect-sequence 1 --json deliver "$GAME_OK" --profile game > "$WORK/deliver-game-ok.json" \
+  || { cat "$WORK/deliver-game-ok.json" >&2; fail "successful game profile delivery failed"; }
+jq -e '
+  .ok == true and .data.status == "published" and .data.published == true and
+  .data.command_ok == true and .data.checks_passed == true and
+  .data.checks.fail == 0 and .data.checks.skipped == 0 and .data.checks.blocking == 0 and
+  .data.profile.name == "game" and .data.profile.outputs == ["collision", "glb", "lod"] and
+  .data.checks.total >= 17
+' "$WORK/deliver-game-ok.json" >/dev/null || fail "game delivery result wrong"
+jq -e '
+  (.outputs | keys) == ["collision", "glb", "lod"] and
+  (.binding.outputs | keys) == ["collision", "glb", "lod"] and
+  .binding.outputs.glb.path == "web/asset.glb" and
+  .binding.outputs.glb.lod == 0 and
+  .binding.outputs.glb.raw_triangles == 732 and
+  .binding.outputs.glb.raw_texture_count == 1 and
+  .binding.outputs.glb.raw_max_texture_px == 8 and
+  .binding.outputs.lod.path == "game/lod1.glb" and
+  .binding.outputs.lod.lod == 1 and
+  .binding.outputs.lod.raw_triangles == 372 and
+  .binding.outputs.lod.parent_role == "glb" and
+  .binding.outputs.lod.parent_sha256 == .binding.outputs.glb.sha256 and
+  .binding.outputs.lod.raw_materials == ["BracketMetal", "ShellPaint"] and
+  .binding.outputs.collision.path == "game/collision.glb" and
+  .binding.outputs.collision.lod == null and
+  .binding.outputs.collision.raw_triangles == 156 and
+  .binding.outputs.collision.parent_role == "glb" and
+  .binding.outputs.collision.parent_sha256 == .binding.outputs.glb.sha256 and
+  .binding.outputs.collision.raw_materials == ["BracketMetal", "ShellPaint"] and
+  (.reports | has("raw_lod1") and has("raw_collision") and
+    has("raw_glb") and has("readback_glb") and
+    has("optimize_lod1_derive") and has("optimize_lod1_verify") and
+    has("optimize_collision_derive") and has("optimize_collision_verify")) and
+  (.optimization.artifacts | keys) == ["collision", "lod"] and
+  .optimization.static_collision_approximation.promise == "static_simplified_triangle_mesh" and
+  .optimization.static_collision_approximation.solid_body == false and
+  .optimization.static_collision_approximation.rigid_body_physics == false and
+  all(.checks.records[] | select(.rule == "game.lod_chain");
+    .status == "pass" and .severity == "required" and .measured == 2 and
+    .evidence.optimized == true and .evidence.artifact != null) and
+  all(.checks.records[] | select(.rule == "game.collision_mesh");
+    .status == "pass" and .severity == "required" and .measured == 1 and
+    .evidence.optimized == true and .evidence.artifact != null)
+' "$GAME_OK/manifest.json" >/dev/null || fail "game manifest binding/raw/reports wrong"
+python3 - "$GAME_OK/manifest.json" <<'PY'
+import json, math, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+base = m["binding"]["outputs"]["glb"]
+base_sha = base["sha256"]
+base_tri = base["raw_triangles"]
+expected_params = {
+    "action": "derive", "method": "ba.mesh.decimate", "decimate_type": "COLLAPSE",
+    "device": "CPU", "units": "meters", "axes": {"up": "Z", "width": "X", "front": "-Y"},
+    "min_part_triangles": 16, "preserve_boundaries": True, "preserve_sharp": False,
+    "preserve_uv_seams": False, "weld_duplicate_vertices": True,
+    "max_bounds_error_ratio": 0.02, "max_surface_error_ratio": 0.05,
+    "max_collision_hit_mismatch_ratio": 0.05,
+}
+for role, ratio, level in [("lod", 0.5, 1), ("collision", 0.2, None)]:
+    out = m["binding"]["outputs"][role]
+    d = out["derivation"]
+    assert out["parent_sha256"] == base_sha and out["lod"] == level
+    assert d["independent"] is True and d["parent_sha256"] == base_sha
+    assert d["parent_path"] == "web/asset.glb" and d["parent_lod"] == 0
+    assert d["level"] == level
+    assert d["parameters"] == {**expected_params, "kind": role, "ratio": ratio, "level": level}
+    assert d["source_triangles"] == base_tri
+    assert out["raw_triangles"] == d["artifact_triangles"] == d["budget"]["actual_triangles"]
+    assert d["artifact_triangles"] < d["source_triangles"]
+    assert abs(d["errors"]["kept_ratio"] - d["artifact_triangles"] / d["source_triangles"]) < 1e-9
+    assert d["errors"]["geometry_changed"] is True and d["errors"]["duplicate_of_parent"] is False
+    assert d["tool"]["runtime_version"] == "0.7.5"
+    assert d["tool"]["runtime_commit"] == "9664773" and d["tool"]["blender"] == "5.3.0"
+    assert d["errors"]["bounds"]["within_tolerance"] is True
+    assert d["errors"]["bounds"]["max_part_error_ratio"] <= 0.02
+    assert d["errors"]["surface"]["within_tolerance"] is True
+    assert d["errors"]["surface"]["max_part_error_ratio"] <= 0.05
+    assert d["budget"]["actual_texture_px"] == 8 and d["budget"]["texture_count"] == 1
+    assert d["budget"]["actual_texture_px"] <= d["budget"]["max_texture_px"]
+    assert d["budget"]["actual_triangles"] <= d["budget"]["max_triangles"]
+    assert d["materials"]["source_materials"] == ["BracketMetal", "ShellPaint"]
+    assert d["materials"]["artifact_materials"] == ["BracketMetal", "ShellPaint"]
+    links = d["materials"]["channel_links"]
+    assert len(links) == 1 and links[0]["material"] == "ShellPaint" and links[0]["channel"] == "baseColorTexture"
+    pixels = d["image_pixels"]
+    assert pixels["decoded"] is True and pixels["method"] == "decoded_rgba8_pixel_equality"
+    assert pixels["byte_exact_required"] is False and pixels["all_pixels_equal"] is True
+    assert len(pixels["images"]) == 1 and pixels["images"][0]["channels"] == 4
+    image = pixels["images"][0]
+    assert image["decoded_pixels_checked"] is True and image["pixels_equal"] is True
+    assert image["source_rgba_sha256"] == image["artifact_rgba_sha256"]
+    assert image["name"] in [x["name"] for x in d["materials"]["source_image_inventory"]]
+    assert len(d["materials"]["part_bindings"]) == 2
+    assert {p["source_id"] for p in d["materials"]["part_bindings"]} == {"bracket", "shell"}
+    for part in d["errors"]["parts"]:
+        assert part["bounds_within_tolerance"] is True
+        assert part["surface_within_tolerance"] is True
+        assert part["surface_samples"]["includes_triangle_interiors"] is True
+        assert part["surface_samples"]["barycentric_interior_samples_per_triangle"] == 4
+    verify = d["readback"]
+    assert verify["schema"] == "bk.optimize.verify/1" and verify["verified"] is True
+    assert verify["read_only"] is True and verify["changed"] is False
+    assert verify["artifact_sha256"] == out["sha256"] and verify["artifact_bytes"] == out["bytes"]
+    assert verify["artifact_path"] == out["path"] and verify["parent_sha256"] == base_sha
+    assert verify["collision_occupancy_match"] is (True if role == "collision" else None)
+    assert verify["chain_decreasing"] is (True if role == "lod" else None)
+    assert all(v is True for k, v in d["derive_checks"].items() if k not in ("chain_decreasing", "collision_hit_checks"))
+    assert all(v is True for k, v in d["verify_checks"].items() if k not in ("chain_decreasing", "collision_hit_checks"))
+    if role == "lod":
+        chain = d["chain"]
+        assert len(chain) == 2 and chain[0]["role"] == "glb" and chain[1]["role"] == "lod"
+        assert chain[0]["triangles"] == base_tri and chain[1]["triangles"] == d["artifact_triangles"]
+        assert chain[1]["sha256"] == out["sha256"]
+        assert verify["chain"]["decreasing"] is True
+        assert d["collision_hit"] is None and d["collision_scope"] is None
+    else:
+        assert "chain" not in d
+        assert d["collision_scope"]["promise"] == "static_simplified_triangle_mesh"
+        assert d["collision_scope"]["solid_body"] is False
+        hit = d["collision_hit"]
+        assert hit["promise"] == "static_simplified_triangle_mesh"
+        assert hit["static_sampling_only"] is True
+        assert hit["solid_watertight_convex_physics_certified"] is False
+        assert hit["grid_resolution"] == 20 and hit["tolerance_ratio"] == 0.05
+        ids = set()
+        for part in hit["parts"]:
+            ids.add(part["source_id"])
+            assert part["type"] == "MESH" and part["ray_grid"] == 20 and part["rays"] == 1200
+            assert part["mismatch_denominator"] == part["rays"]
+            assert part["hole_false_hit_denominator"] == part["hole_rays"]
+            assert part["solid_miss_denominator"] == part["solid_rays"]
+            assert part["depth_mismatch_denominator"] == part["common_hits"]
+            assert part["solid_rays"] == part["source_hits"]
+            assert part["hole_rays"] == part["rays"] - part["source_hits"]
+            assert part["common_hits"] == part["solid_rays"] - part["solid_misses"]
+            assert part["artifact_hits"] == part["common_hits"] + part["hole_false_hits"]
+            classes = [
+                ("mismatch", part["solid_misses"] + part["hole_false_hits"], part["rays"]),
+                ("hole_false_hit", part["hole_false_hits"], part["hole_rays"]),
+                ("solid_miss", part["solid_misses"], part["solid_rays"]),
+                ("depth_mismatch", part["depth_mismatches"], part["common_hits"]),
+            ]
+            for name, num, den in classes:
+                ratio = None if den == 0 else num / den
+                recorded = part[f"{name}_ratio"]
+                if ratio is None:
+                    assert recorded is None
+                else:
+                    assert math.isclose(recorded, ratio, abs_tol=1e-12) and recorded <= 0.05
+            assert part["passed"] is True and part["proven"] is True
+        assert ids == {"bracket", "shell"}
+        assert hit["totals"]["rays"] == sum(p["rays"] for p in hit["parts"])
+        for field in ["source_hits", "artifact_hits", "hole_rays", "common_hits",
+                      "solid_misses", "hole_false_hits", "depth_mismatches"]:
+            assert hit["totals"][field] == sum(p[field] for p in hit["parts"])
+        assert hit["totals"]["solid_rays"] == hit["totals"]["source_hits"]
+        assert hit["denominators"] == {
+            "mismatch": hit["totals"]["rays"],
+            "hole_false_hit": hit["totals"]["hole_rays"],
+            "solid_miss": hit["totals"]["solid_rays"],
+            "depth_mismatch": hit["totals"]["common_hits"],
+        }
+        summary_classes = [
+            ("mismatch", hit["totals"]["solid_misses"] + hit["totals"]["hole_false_hits"], hit["totals"]["rays"]),
+            ("hole_false_hit", hit["totals"]["hole_false_hits"], hit["totals"]["hole_rays"]),
+            ("solid_miss", hit["totals"]["solid_misses"], hit["totals"]["solid_rays"]),
+            ("depth_mismatch", hit["totals"]["depth_mismatches"], hit["totals"]["common_hits"]),
+        ]
+        for name, num, den in summary_classes:
+            ratio = None if den == 0 else num / den
+            recorded = hit[f"{name}_ratio"]
+            if ratio is None:
+                assert recorded is None
+            else:
+                assert math.isclose(recorded, ratio, abs_tol=1e-12) and recorded <= 0.05
+        bracket = [p for p in hit["parts"] if p["source_id"] == "bracket"][0]
+        assert bracket["hole_rays"] == 0 and bracket["hole_false_hit_ratio"] is None
+        assert hit["totals"]["solid_rays"] > 0 and hit["totals"]["common_hits"] > 0
+print("game derivation, collision denominators/ratios, pixel and readback evidence ok")
+PY
+[[ -f "$GAME_OK/web/asset.glb" && -f "$GAME_OK/game/lod1.glb" && -f "$GAME_OK/game/collision.glb" ]] \
+  || fail "game package missing GLB outputs"
+[[ ! -e "$GAME_OK/print" ]] || fail "game package exported STL"
+assert_manifest_files "$GAME_OK"
 
 PRODUCT_PKG="$WORK/out/product-profile"
 set +e

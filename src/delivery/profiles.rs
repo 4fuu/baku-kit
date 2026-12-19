@@ -8,6 +8,18 @@ pub const PROFILE_SCHEMA: &str = "bk.delivery.profile/1";
 pub const MIB: u64 = 1024 * 1024;
 pub const GAME_MAX_TRIANGLES: u64 = 200_000;
 pub const GAME_MAX_TEXTURE_PX: u64 = 4096;
+pub const GAME_LOD1_RATIO: f64 = 0.5;
+pub const GAME_COLLISION_RATIO: f64 = 0.2;
+pub const GAME_MIN_PART_TRIANGLES: u64 = 16;
+pub const GAME_PRESERVE_BOUNDARIES: bool = true;
+pub const GAME_PRESERVE_SHARP: bool = false;
+pub const GAME_PRESERVE_UV_SEAMS: bool = false;
+pub const GAME_WELD_DUPLICATE_VERTICES: bool = true;
+pub const GAME_MAX_BOUNDS_ERROR_RATIO: f64 = 0.02;
+pub const GAME_MAX_SURFACE_ERROR_RATIO: f64 = 0.05;
+pub const GAME_MAX_COLLISION_HIT_MISMATCH_RATIO: f64 = 0.05;
+pub const GAME_COLLISION_GRID_RESOLUTION: u64 = 20;
+pub const GAME_COLLISION_PROMISE: &str = "static_simplified_triangle_mesh";
 pub const PINNED_BAKU_COMMIT: &str = "9664773";
 pub const PINNED_BLENDER_VERSION: &str = "5.3.0";
 pub const PRINT_WALL_NOMINAL_MIN_MM: f64 = 1.0;
@@ -51,7 +63,8 @@ impl DeliveryProfile {
 
     pub fn outputs(self) -> Vec<&'static str> {
         match self {
-            Self::Mobile | Self::Web | Self::Game | Self::Product => vec!["glb"],
+            Self::Mobile | Self::Web | Self::Product => vec!["glb"],
+            Self::Game => vec!["collision", "glb", "lod"],
             Self::Print => vec!["stl"],
             Self::Film => Vec::new(),
         }
@@ -66,6 +79,19 @@ impl DeliveryProfile {
                 "max_texture_px": GAME_MAX_TEXTURE_PX,
                 "lod_required": true,
                 "collision_required": true,
+                "lod_levels": 1,
+                "lod1_ratio": GAME_LOD1_RATIO,
+                "collision_ratio": GAME_COLLISION_RATIO,
+                "min_part_triangles": GAME_MIN_PART_TRIANGLES,
+                "preserve_boundaries": GAME_PRESERVE_BOUNDARIES,
+                "preserve_sharp": GAME_PRESERVE_SHARP,
+                "preserve_uv_seams": GAME_PRESERVE_UV_SEAMS,
+                "weld_duplicate_vertices": GAME_WELD_DUPLICATE_VERTICES,
+                "max_bounds_error_ratio": GAME_MAX_BOUNDS_ERROR_RATIO,
+                "max_surface_error_ratio": GAME_MAX_SURFACE_ERROR_RATIO,
+                "max_collision_hit_mismatch_ratio": GAME_MAX_COLLISION_HIT_MISMATCH_RATIO,
+                "collision_scope": GAME_COLLISION_PROMISE,
+                "collision_ray_grid": GAME_COLLISION_GRID_RESOLUTION,
             }),
             Self::Print => json!({
                 "min_wall_mm": PRINT_WALL_NOMINAL_MIN_MM,

@@ -2,10 +2,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::runtime::EXPECTED_BA_VERSION;
+use crate::runtime::protocol::EXPECTED_BA_VERSION;
 
 use super::profiles::{
-    GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES, PINNED_BAKU_COMMIT, PINNED_BLENDER_VERSION,
+    GAME_COLLISION_RATIO, GAME_LOD1_RATIO, GAME_MAX_BOUNDS_ERROR_RATIO,
+    GAME_MAX_COLLISION_HIT_MISMATCH_RATIO, GAME_MAX_SURFACE_ERROR_RATIO, GAME_MAX_TEXTURE_PX,
+    GAME_MAX_TRIANGLES, GAME_MIN_PART_TRIANGLES, GAME_PRESERVE_BOUNDARIES, GAME_PRESERVE_SHARP,
+    GAME_PRESERVE_UV_SEAMS, GAME_WELD_DUPLICATE_VERTICES, PINNED_BAKU_COMMIT,
+    PINNED_BLENDER_VERSION,
 };
 
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
@@ -385,6 +389,681 @@ fn close_enough(actual: f64, expected: f64, relative: f64) -> bool {
         && (actual - expected).abs() <= relative * actual.abs().max(expected.abs()).max(1e-12)
 }
 
+fn checked_raw_bounds(
+    value: &Value,
+    status: &'static str,
+    label: &str,
+) -> Result<(Value, f64), (&'static str, String)> {
+    let bounds = required_object(value, status, label)?;
+    for key in ["min", "max"] {
+        let coords = bounds
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| (status, format!("{label}.{key} must be an array")))?;
+        if coords.len() != 3
+            || coords
+                .iter()
+                .any(|coord| coord.as_f64().is_none_or(|value| !value.is_finite()))
+        {
+            return Err((
+                status,
+                format!("{label}.{key} must contain three finite numbers"),
+            ));
+        }
+    }
+    let min: Vec<f64> = bounds["min"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let max: Vec<f64> = bounds["max"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    if (0..3).any(|axis| min[axis] > max[axis]) {
+        return Err((status, format!("{label} min exceeds max")));
+    }
+    let dimensions = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+    let diagonal = (dimensions[0] * dimensions[0]
+        + dimensions[1] * dimensions[1]
+        + dimensions[2] * dimensions[2])
+        .sqrt();
+    Ok((value.clone(), diagonal))
+}
+
+type RawPartErrors = (BTreeMap<String, f64>, f64, f64);
+
+fn validate_raw_part_errors(
+    errors: &serde_json::Map<String, Value>,
+    mesh_ids: &[String],
+    bounds_ratio: f64,
+    surface_ratio: f64,
+    status: &'static str,
+) -> Result<RawPartErrors, (&'static str, String)> {
+    let items = errors
+        .get("parts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            (
+                status,
+                "derivation.errors.parts must be an array".to_string(),
+            )
+        })?;
+    if items.len() != mesh_ids.len() {
+        return Err((
+            status,
+            format!(
+                "derivation.errors.parts has {} entries for {} MESH parts",
+                items.len(),
+                mesh_ids.len()
+            ),
+        ));
+    }
+    let expected: BTreeSet<&String> = mesh_ids.iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut diagonals = BTreeMap::new();
+    let mut max_bounds_ratio = 0.0f64;
+    let mut max_surface_ratio = 0.0f64;
+    for item in items {
+        let part = required_object(item, status, "derivation.errors.parts[]")?;
+        let source_id = required_str(part, "source_id", status, "derivation.errors.parts[]")?;
+        if !expected.contains(&source_id.to_string()) || !seen.insert(source_id.to_string()) {
+            return Err((
+                status,
+                format!("derivation.errors.parts has unknown or duplicate part '{source_id}'"),
+            ));
+        }
+        if required_str(part, "output_id", status, "derivation.errors.parts[]")? != source_id {
+            return Err((
+                status,
+                format!("derivation.errors.parts changed output_id for '{source_id}'"),
+            ));
+        }
+        let policy = required_str(part, "policy", status, "derivation.errors.parts[]")?;
+        let reduced = part
+            .get("reduced")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                (
+                    status,
+                    "derivation.errors.parts.reduced must be boolean".to_string(),
+                )
+            })?;
+        let source_triangles = required_u64(
+            part,
+            "source_triangles",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        let artifact_triangles = required_u64(
+            part,
+            "artifact_triangles",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        if source_triangles == 0
+            || artifact_triangles == 0
+            || artifact_triangles > source_triangles
+            || !matches!(
+                policy,
+                "decimated" | "preserved_minimal" | "preserved_constrained"
+            )
+            || reduced != (artifact_triangles < source_triangles)
+            || (policy == "decimated") != reduced
+        {
+            return Err((
+                status,
+                format!(
+                    "derivation.errors.parts '{source_id}' triangle/policy evidence is invalid"
+                ),
+            ));
+        }
+        let diagonal = required_f64(
+            part,
+            "source_diagonal_m",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        if diagonal <= 0.0 {
+            return Err((
+                status,
+                format!("derivation.errors.parts '{source_id}' diagonal must be positive"),
+            ));
+        }
+        diagonals.insert(source_id.to_string(), diagonal);
+        let bounds_delta =
+            required_f64(part, "bounds_delta_m", status, "derivation.errors.parts[]")?;
+        let bounds_tolerance = required_f64(
+            part,
+            "bounds_tolerance_m",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        let bounds_error_ratio = required_f64(
+            part,
+            "bounds_error_ratio",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        if bounds_delta < 0.0
+            || bounds_tolerance <= 0.0
+            || bounds_error_ratio < 0.0
+            || !close_enough(bounds_tolerance, bounds_ratio * diagonal, 1e-6)
+            || !close_enough(bounds_error_ratio, bounds_delta / diagonal, 1e-6)
+            || bounds_delta > bounds_tolerance + 1e-12
+            || bounds_error_ratio > bounds_ratio + 1e-12
+            || part.get("bounds_within_tolerance").and_then(Value::as_bool) != Some(true)
+        {
+            return Err((
+                status,
+                format!("derivation.errors.parts '{source_id}' bounds error/tolerance is invalid"),
+            ));
+        }
+        max_bounds_ratio = max_bounds_ratio.max(bounds_error_ratio);
+        let surface_error =
+            required_f64(part, "surface_error_m", status, "derivation.errors.parts[]")?;
+        let surface_rms = required_f64(
+            part,
+            "surface_rms_error_m",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        let surface_tolerance = required_f64(
+            part,
+            "surface_tolerance_m",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        let surface_error_ratio = required_f64(
+            part,
+            "surface_error_ratio",
+            status,
+            "derivation.errors.parts[]",
+        )?;
+        if surface_error < 0.0
+            || surface_rms < 0.0
+            || surface_rms > surface_error + 1e-12
+            || surface_tolerance <= 0.0
+            || surface_error_ratio < 0.0
+            || !close_enough(surface_tolerance, surface_ratio * diagonal, 1e-6)
+            || !close_enough(surface_error_ratio, surface_error / diagonal, 1e-6)
+            || surface_error > surface_tolerance + 1e-12
+            || surface_error_ratio > surface_ratio + 1e-12
+            || part
+                .get("surface_within_tolerance")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return Err((
+                status,
+                format!("derivation.errors.parts '{source_id}' surface error/tolerance is invalid"),
+            ));
+        }
+        max_surface_ratio = max_surface_ratio.max(surface_error_ratio);
+        let samples = required_object(
+            part.get("surface_samples").unwrap_or(&Value::Null),
+            status,
+            "derivation.errors.parts[].surface_samples",
+        )?;
+        if samples
+            .get("includes_triangle_interiors")
+            .and_then(Value::as_bool)
+            != Some(true)
+            || samples
+                .get("barycentric_interior_samples_per_triangle")
+                .and_then(Value::as_u64)
+                != Some(4)
+            || samples.get("method").and_then(Value::as_str)
+                != Some(
+                    "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle",
+                )
+        {
+            return Err((
+                status,
+                format!("derivation.errors.parts '{source_id}' surface sample rule is invalid"),
+            ));
+        }
+        let mut total = 0u64;
+        let mut direction_max = 0.0f64;
+        for direction in ["source_to_artifact", "artifact_to_source"] {
+            let detail = required_object(
+                samples.get(direction).unwrap_or(&Value::Null),
+                status,
+                "surface_samples.direction",
+            )?;
+            let count = required_u64(detail, "samples", status, "surface_samples.direction")?;
+            let vertex = required_u64(
+                detail,
+                "vertex_samples",
+                status,
+                "surface_samples.direction",
+            )?;
+            let interior = required_u64(
+                detail,
+                "interior_samples",
+                status,
+                "surface_samples.direction",
+            )?;
+            let max = required_f64(detail, "max_error_m", status, "surface_samples.direction")?;
+            let rms = required_f64(detail, "rms_error_m", status, "surface_samples.direction")?;
+            if count == 0
+                || vertex == 0
+                || interior == 0
+                || count != vertex + interior
+                || max < 0.0
+                || rms < 0.0
+                || rms > max + 1e-12
+            {
+                return Err((
+                    status,
+                    format!(
+                        "derivation.errors.parts '{source_id}' surface sample direction '{direction}' is invalid"
+                    ),
+                ));
+            }
+            total += count;
+            direction_max = direction_max.max(max);
+        }
+        if samples.get("total_samples").and_then(Value::as_u64) != Some(total)
+            || !close_enough(direction_max, surface_error, 1e-6)
+        {
+            return Err((
+                status,
+                format!("derivation.errors.parts '{source_id}' surface sample totals are invalid"),
+            ));
+        }
+    }
+    if seen.len() != mesh_ids.len() {
+        return Err((
+            status,
+            "derivation.errors.parts does not cover every MESH part".into(),
+        ));
+    }
+    Ok((diagonals, max_bounds_ratio, max_surface_ratio))
+}
+
+fn part_errors_surface_max(errors: &serde_json::Map<String, Value>) -> Option<f64> {
+    let parts = errors.get("parts")?.as_array()?;
+    let mut maximum = 0.0f64;
+    for part in parts {
+        maximum = maximum.max(part.get("surface_error_m")?.as_f64()?);
+    }
+    Some(maximum)
+}
+
+fn validate_derived_materials(
+    derivation: &serde_json::Map<String, Value>,
+    raw_texture_count: u64,
+    raw_max_texture_px: u64,
+    raw_materials: &[String],
+    mesh_ids: &[String],
+    actual_texture_px: u64,
+    status: &'static str,
+) -> Result<(), (&'static str, String)> {
+    let err = |message: String| (status, message);
+    let materials = required_object(
+        derivation.get("materials").unwrap_or(&Value::Null),
+        status,
+        "derivation.materials",
+    )?;
+    let source_materials = sorted_string_list(
+        materials.get("source_materials").unwrap_or(&Value::Null),
+        status,
+        "derivation.materials.source_materials",
+    )?;
+    let artifact_materials = sorted_string_list(
+        materials.get("artifact_materials").unwrap_or(&Value::Null),
+        status,
+        "derivation.materials.artifact_materials",
+    )?;
+    if source_materials != raw_materials || artifact_materials != raw_materials {
+        return Err(err(
+            "derivation.materials source/artifact names do not match raw GLB materials".into(),
+        ));
+    }
+    let links = materials
+        .get("channel_links")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("derivation.materials.channel_links must be an array".into()))?;
+    let mut link_seen = BTreeSet::new();
+    let mut link_images = BTreeSet::new();
+    for link in links {
+        let link = required_object(link, status, "derivation.materials.channel_links[]")?;
+        let material = required_str(
+            link,
+            "material",
+            status,
+            "derivation.materials.channel_links[]",
+        )?;
+        let channel = required_str(
+            link,
+            "channel",
+            status,
+            "derivation.materials.channel_links[]",
+        )?;
+        let image = required_str(
+            link,
+            "image",
+            status,
+            "derivation.materials.channel_links[]",
+        )?;
+        if !raw_materials.iter().any(|name| name == material)
+            || !link_seen.insert((material.to_string(), channel.to_string()))
+        {
+            return Err(err(format!(
+                "derivation.materials.channel_links has unknown/duplicate material channel '{material}/{channel}'"
+            )));
+        }
+        link_images.insert(image.to_string());
+    }
+    if raw_texture_count > 0 && links.is_empty() {
+        return Err(err(
+            "textured derived GLB lacks effective material channel links".into(),
+        ));
+    }
+    if raw_texture_count == 0 && !links.is_empty() {
+        return Err(err(
+            "untextured derived GLB declares material channel links".into(),
+        ));
+    }
+    let script_fidelity = super::game::validate_script_image_fidelity(
+        materials
+            .get("script_image_fidelity")
+            .unwrap_or(&Value::Null),
+        "derivation.materials.script_image_fidelity",
+    )
+    .map_err(err)?;
+    if script_fidelity["decoded_pixels_status"] != "not_verified_by_script" {
+        return Err(err("script image fidelity status is unsupported".into()));
+    }
+    let material_readback = super::game::validate_material_readback(
+        materials.get("material_readback").unwrap_or(&Value::Null),
+        "derivation.materials.material_readback",
+    )
+    .map_err(err)?;
+    let verify_readback = super::game::validate_material_readback(
+        materials
+            .get("verify_material_readback")
+            .unwrap_or(&Value::Null),
+        "derivation.materials.verify_material_readback",
+    )
+    .map_err(err)?;
+    if material_readback["checked"] != true || verify_readback["checked"] != true {
+        return Err(err("material readback evidence is not checked".into()));
+    }
+    if materials
+        .get("material_detail_preserved")
+        .and_then(Value::as_bool)
+        != Some(true)
+        || materials
+            .get("image_inventory_preserved")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(err(
+            "derivation.materials must record preserved material details and image inventory"
+                .into(),
+        ));
+    }
+    let source_inventory = materials
+        .get("source_image_inventory")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("derivation.materials.source_image_inventory is missing".into()))?;
+    let artifact_inventory = materials
+        .get("artifact_image_inventory")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("derivation.materials.artifact_image_inventory is missing".into()))?;
+    if source_inventory != artifact_inventory
+        || source_inventory.len() != raw_texture_count as usize
+    {
+        return Err(err(
+            "derivation.materials image inventory does not match raw image count".into(),
+        ));
+    }
+    let mut inventory_dimensions = BTreeMap::new();
+    for image in source_inventory {
+        let image = required_object(image, status, "source_image_inventory[]")?;
+        let name = required_str(image, "name", status, "source_image_inventory[]")?;
+        let size = image
+            .get("size")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("source_image_inventory.size must be an array".into()))?;
+        let width = size.first().and_then(Value::as_u64).unwrap_or(0);
+        let height = size.get(1).and_then(Value::as_u64).unwrap_or(0);
+        if size.len() != 2
+            || width == 0
+            || height == 0
+            || image.get("packed").and_then(Value::as_bool) != Some(true)
+            || image
+                .get("colorspace")
+                .and_then(Value::as_str)
+                .is_none_or(|value| value.trim().is_empty())
+            || inventory_dimensions
+                .insert(name.to_string(), (width, height))
+                .is_some()
+        {
+            return Err(err(format!(
+                "source_image_inventory entry '{name}' is invalid"
+            )));
+        }
+    }
+    let part_bindings = materials
+        .get("part_bindings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("derivation.materials.part_bindings must be an array".into()))?;
+    if part_bindings.len() != mesh_ids.len() {
+        return Err(err(
+            "derivation.materials.part_bindings must cover every MESH part".into(),
+        ));
+    }
+    let expected_mesh: BTreeSet<&String> = mesh_ids.iter().collect();
+    let mut binding_seen = BTreeSet::new();
+    for binding in part_bindings {
+        let binding = required_object(binding, status, "derivation.materials.part_bindings[]")?;
+        let source_id = required_str(
+            binding,
+            "source_id",
+            status,
+            "derivation.materials.part_bindings[]",
+        )?;
+        if !expected_mesh.contains(&source_id.to_string())
+            || !binding_seen.insert(source_id.to_string())
+            || required_str(
+                binding,
+                "output_id",
+                status,
+                "derivation.materials.part_bindings[]",
+            )? != source_id
+        {
+            return Err(err(format!(
+                "derivation.materials.part_bindings has invalid part '{source_id}'"
+            )));
+        }
+        let slots = binding
+            .get("material_slots")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("material_slots must be an array".into()))?;
+        for slot in slots {
+            if !(slot.is_null() || slot.as_str().is_some_and(|name| !name.trim().is_empty())) {
+                return Err(err("material_slots entries must be strings or null".into()));
+            }
+        }
+        let face_counts = binding
+            .get("material_face_counts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("material_face_counts must be an array".into()))?;
+        if face_counts.is_empty() {
+            return Err(err("material_face_counts must not be empty".into()));
+        }
+        for entry in face_counts {
+            let entry = required_object(entry, status, "material_face_counts[]")?;
+            required_u64(entry, "slot", status, "material_face_counts[]")?;
+            required_str(entry, "material", status, "material_face_counts[]")?;
+            if required_u64(entry, "faces", status, "material_face_counts[]")? == 0 {
+                return Err(err("material_face_counts.faces must be positive".into()));
+            }
+        }
+        let assignment = required_str(
+            binding,
+            "material_assignment_fingerprint",
+            status,
+            "derivation.materials.part_bindings[]",
+        )?;
+        if assignment.len() < 8 {
+            return Err(err("material_assignment_fingerprint is invalid".into()));
+        }
+        let uv_layers: Vec<String> = binding
+            .get("uv_layers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("uv_layers must be an array".into()))?
+            .iter()
+            .map(|layer| {
+                layer
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| err("uv_layers must contain strings".into()))
+            })
+            .collect::<Result<_, _>>()?;
+        let uv_bindings = binding
+            .get("uv_bindings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("uv_bindings must be an array".into()))?;
+        if uv_bindings.len() != uv_layers.len() {
+            return Err(err("uv_bindings count does not match uv_layers".into()));
+        }
+        for (index, layer) in uv_bindings.iter().enumerate() {
+            let layer = required_object(layer, status, "uv_bindings[]")?;
+            if required_str(layer, "name", status, "uv_bindings[]")? != uv_layers[index]
+                || required_str(layer, "fingerprint", status, "uv_bindings[]")?.len() < 8
+            {
+                return Err(err(
+                    "uv_bindings entry does not bind the expected layer fingerprint".into(),
+                ));
+            }
+        }
+        if required_str(
+            binding,
+            "uv_binding_fingerprint",
+            status,
+            "derivation.materials.part_bindings[]",
+        )?
+        .len()
+            < 8
+            || binding
+                .get("verify_matches_derived")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return Err(err(
+                "part UV binding or verify readback evidence is invalid".into(),
+            ));
+        }
+    }
+    if binding_seen.len() != mesh_ids.len() {
+        return Err(err(
+            "derivation.materials.part_bindings does not match MESH parts".into(),
+        ));
+    }
+    let pixels = required_object(
+        derivation.get("image_pixels").unwrap_or(&Value::Null),
+        status,
+        "derivation.image_pixels",
+    )?;
+    if pixels.get("decoded").and_then(Value::as_bool) != Some(true)
+        || pixels.get("method").and_then(Value::as_str) != Some("decoded_rgba8_pixel_equality")
+        || pixels.get("byte_exact_required").and_then(Value::as_bool) != Some(false)
+        || pixels.get("all_pixels_equal").and_then(Value::as_bool) != Some(true)
+        || pixels.get("image_count").and_then(Value::as_u64) != Some(raw_texture_count)
+    {
+        return Err(err(
+            "decoded pixel fidelity requires decoded_rgba8_pixel_equality with byte_exact_required=false"
+                .into(),
+        ));
+    }
+    let images = pixels
+        .get("images")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err("derivation.image_pixels.images must be an array".into()))?;
+    if images.len() != raw_texture_count as usize {
+        return Err(err(
+            "derivation.image_pixels.images count does not match texture_count".into(),
+        ));
+    }
+    let mut pixel_names = BTreeSet::new();
+    let mut max_px = 0u64;
+    for image in images {
+        let image = required_object(image, status, "derivation.image_pixels.images[]")?;
+        let name = required_str(image, "name", status, "derivation.image_pixels.images[]")?;
+        let width = required_u64(image, "width", status, "image_pixels.images[]")?;
+        let height = required_u64(image, "height", status, "image_pixels.images[]")?;
+        let channels = required_u64(image, "channels", status, "image_pixels.images[]")?;
+        let source_bytes = required_u64(image, "source_bytes", status, "image_pixels.images[]")?;
+        let artifact_bytes =
+            required_u64(image, "artifact_bytes", status, "image_pixels.images[]")?;
+        let source_sha = required_str(image, "source_sha256", status, "image_pixels.images[]")?;
+        let artifact_sha = required_str(image, "artifact_sha256", status, "image_pixels.images[]")?;
+        let source_rgba =
+            required_str(image, "source_rgba_sha256", status, "image_pixels.images[]")?;
+        let artifact_rgba = required_str(
+            image,
+            "artifact_rgba_sha256",
+            status,
+            "image_pixels.images[]",
+        )?;
+        let byte_identity = image
+            .get("byte_identity")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| err("image_pixels.byte_identity must be boolean".into()))?;
+        if width == 0
+            || height == 0
+            || channels != 4
+            || source_bytes == 0
+            || artifact_bytes == 0
+            || !sha_ok(&Value::String(source_sha.to_string()))
+            || !sha_ok(&Value::String(artifact_sha.to_string()))
+            || !sha_ok(&Value::String(source_rgba.to_string()))
+            || !sha_ok(&Value::String(artifact_rgba.to_string()))
+            || source_rgba != artifact_rgba
+            || image.get("decoded_pixels_checked").and_then(Value::as_bool) != Some(true)
+            || image.get("pixels_equal").and_then(Value::as_bool) != Some(true)
+            || (byte_identity && source_sha != artifact_sha)
+            || !pixel_names.insert(name.to_string())
+            || inventory_dimensions.get(name) != Some(&(width, height))
+        {
+            return Err(err(format!(
+                "derivation.image_pixels image '{name}' evidence is invalid"
+            )));
+        }
+        if matches!(
+            image.get("source_format").and_then(Value::as_str),
+            Some("Png" | "Jpeg")
+        ) != matches!(
+            image.get("artifact_format").and_then(Value::as_str),
+            Some("Png" | "Jpeg")
+        ) {
+            return Err(err(format!(
+                "derivation.image_pixels image '{name}' format is unsupported"
+            )));
+        }
+        max_px = max_px.max(width).max(height);
+    }
+    if pixel_names.len() != inventory_dimensions.len()
+        || !link_images.iter().all(|name| pixel_names.contains(name))
+        || max_px != raw_max_texture_px
+        || max_px != actual_texture_px
+    {
+        return Err(err(
+            "derivation.image_pixels does not match material links or measured texture budget"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_derived_output(
     role: &str,
     output: &Value,
@@ -539,6 +1218,72 @@ fn validate_derived_output(
             "derivation.source_diagonal_m must match the baseline GLB diagonal".into(),
         ));
     }
+    let raw_triangles = required_u64(out, "raw_triangles", TRIANGLES, "derived output")?;
+    if raw_triangles != artifact_triangles {
+        return Err((
+            TRIANGLES,
+            "derived output raw_triangles does not match derivation artifact_triangles".into(),
+        ));
+    }
+    let raw_diagonal = required_f64(out, "raw_diagonal_m", TRIANGLES, "derived output")?;
+    let artifact_diagonal =
+        required_f64(derivation, "artifact_diagonal_m", TRIANGLES, "derivation")?;
+    if raw_diagonal <= 0.0
+        || artifact_diagonal <= 0.0
+        || !close_enough(raw_diagonal, artifact_diagonal, 1e-6)
+    {
+        return Err((
+            TRIANGLES,
+            "derived artifact raw diagonal does not match derivation.artifact_diagonal_m".into(),
+        ));
+    }
+    let (artifact_bounds, raw_bounds_diagonal) = checked_raw_bounds(
+        out.get("raw_bounds_m").unwrap_or(&Value::Null),
+        TRIANGLES,
+        "derived output.raw_bounds_m",
+    )?;
+    if derivation.get("artifact_bounds_m") != Some(&artifact_bounds)
+        || !close_enough(raw_bounds_diagonal, raw_diagonal, 1e-6)
+    {
+        return Err((
+            TRIANGLES,
+            "derived output raw bounds do not match derivation.artifact_bounds_m".into(),
+        ));
+    }
+    let (source_bounds, source_bounds_diagonal) = checked_raw_bounds(
+        derivation.get("source_bounds_m").unwrap_or(&Value::Null),
+        TRIANGLES,
+        "derivation.source_bounds_m",
+    )?;
+    if !close_enough(source_bounds_diagonal, source_diagonal, 1e-6)
+        || raw_bounds_diagonal >= source_bounds_diagonal
+            && source_triangles > 0
+            && artifact_triangles == source_triangles
+        || source_bounds.as_object().is_none()
+    {
+        return Err((
+            TRIANGLES,
+            "derivation.source_bounds_m does not match the baseline diagonal".into(),
+        ));
+    }
+    let raw_texture_count = required_u64(
+        out,
+        "raw_texture_count",
+        "wrong_derivation_budget",
+        "derived output",
+    )?;
+    let raw_max_texture_px = out
+        .get("raw_max_texture_px")
+        .and_then(Value::as_u64)
+        .ok_or((
+            "wrong_derivation_budget",
+            "derived output raw_max_texture_px must be an unsigned integer".to_string(),
+        ))?;
+    let raw_materials = sorted_string_list(
+        out.get("raw_materials").unwrap_or(&Value::Null),
+        "wrong_derivation_budget",
+        "derived output.raw_materials",
+    )?;
 
     const PARAMETERS: &str = "wrong_derivation_parameters";
     let parameters = required_object(
@@ -546,37 +1291,86 @@ fn validate_derived_output(
         PARAMETERS,
         "derivation.parameters",
     )?;
+    let allowed_parameter_keys: BTreeSet<&str> = [
+        "action",
+        "kind",
+        "ratio",
+        "level",
+        "min_part_triangles",
+        "preserve_boundaries",
+        "preserve_sharp",
+        "preserve_uv_seams",
+        "weld_duplicate_vertices",
+        "max_bounds_error_ratio",
+        "max_surface_error_ratio",
+        "max_collision_hit_mismatch_ratio",
+        "units",
+        "axes",
+        "method",
+        "decimate_type",
+        "device",
+    ]
+    .into_iter()
+    .collect();
+    if parameters
+        .keys()
+        .any(|key| !allowed_parameter_keys.contains(key.as_str()))
+        || allowed_parameter_keys
+            .iter()
+            .any(|key| !parameters.contains_key(*key))
+    {
+        return Err((
+            PARAMETERS,
+            format!("derived role '{role}' parameters must contain the complete fixed optimizer parameter set"),
+        ));
+    }
     if parameters.get("action").and_then(Value::as_str) != Some("derive")
         || parameters.get("kind").and_then(Value::as_str) != Some(role)
         || parameters.get("method").and_then(Value::as_str) != Some("ba.mesh.decimate")
         || parameters.get("decimate_type").and_then(Value::as_str) != Some("COLLAPSE")
         || parameters.get("device").and_then(Value::as_str) != Some("CPU")
         || parameters.get("units").and_then(Value::as_str) != Some("meters")
+        || parameters.get("min_part_triangles").and_then(Value::as_u64)
+            != Some(GAME_MIN_PART_TRIANGLES)
+        || parameters
+            .get("preserve_boundaries")
+            .and_then(Value::as_bool)
+            != Some(GAME_PRESERVE_BOUNDARIES)
+        || parameters.get("preserve_sharp").and_then(Value::as_bool) != Some(GAME_PRESERVE_SHARP)
+        || parameters.get("preserve_uv_seams").and_then(Value::as_bool)
+            != Some(GAME_PRESERVE_UV_SEAMS)
+        || parameters
+            .get("weld_duplicate_vertices")
+            .and_then(Value::as_bool)
+            != Some(GAME_WELD_DUPLICATE_VERTICES)
+        || parameters.get("axes") != Some(&json!({ "up": "Z", "width": "X", "front": "-Y" }))
     {
         return Err((
             PARAMETERS,
-            format!("derived role '{role}' parameters do not match the optimizer contract"),
+            format!("derived role '{role}' parameters do not match the fixed game config"),
         ));
     }
+    let expected_ratio = if role == "lod" {
+        GAME_LOD1_RATIO
+    } else {
+        GAME_COLLISION_RATIO
+    };
     let ratio = required_f64(parameters, "ratio", PARAMETERS, "parameters")?;
-    if ratio <= 0.0 || ratio >= 1.0 {
-        return Err((PARAMETERS, "parameters.ratio must be in (0, 1)".into()));
-    }
-    if required_u64(parameters, "min_part_triangles", PARAMETERS, "parameters")? < 1 {
+    if !close_enough(ratio, expected_ratio, 1e-12) {
         return Err((
             PARAMETERS,
-            "parameters.min_part_triangles must be positive".into(),
+            format!("parameters.ratio must match fixed game config {expected_ratio}"),
         ));
     }
-    for flag in [
-        "preserve_boundaries",
-        "preserve_sharp",
-        "preserve_uv_seams",
-        "weld_duplicate_vertices",
-    ] {
-        if parameters.get(flag).and_then(Value::as_bool).is_none() {
-            return Err((PARAMETERS, format!("parameters.{flag} must be boolean")));
+    if role == "lod" {
+        if parameters.get("level").and_then(Value::as_u64) != Some(1) {
+            return Err((PARAMETERS, "LOD parameters.level must be 1".into()));
         }
+    } else if !parameters.get("level").is_some_and(Value::is_null) {
+        return Err((
+            PARAMETERS,
+            "collision parameters.level must be present and null".into(),
+        ));
     }
     let bounds_ratio = required_f64(
         parameters,
@@ -590,20 +1384,23 @@ fn validate_derived_output(
         PARAMETERS,
         "parameters",
     )?;
-    if bounds_ratio <= 0.0 || bounds_ratio > 1.0 || surface_ratio <= 0.0 || surface_ratio > 1.0 {
-        return Err((PARAMETERS, "derived error ratios must be in (0, 1]".into()));
-    }
-    if role == "lod" {
-        if parameters.get("level").and_then(Value::as_u64) != Some(1) {
-            return Err((PARAMETERS, "LOD parameters.level must be 1".into()));
-        }
-    } else if parameters
-        .get("level")
-        .is_some_and(|value| !value.is_null())
+    let collision_ratio = required_f64(
+        parameters,
+        "max_collision_hit_mismatch_ratio",
+        PARAMETERS,
+        "parameters",
+    )?;
+    if !close_enough(bounds_ratio, GAME_MAX_BOUNDS_ERROR_RATIO, 1e-12)
+        || !close_enough(surface_ratio, GAME_MAX_SURFACE_ERROR_RATIO, 1e-12)
+        || !close_enough(
+            collision_ratio,
+            GAME_MAX_COLLISION_HIT_MISMATCH_RATIO,
+            1e-12,
+        )
     {
         return Err((
             PARAMETERS,
-            "collision parameters.level must be absent or null".into(),
+            "derived tolerance ratios must match the fixed game config".into(),
         ));
     }
 
@@ -645,6 +1442,12 @@ fn validate_derived_output(
         TOOL,
         "freeze.runtime_identity",
     )?;
+    let identity_date = required_str(
+        runtime_identity,
+        "baku_date",
+        TOOL,
+        "freeze.runtime_identity",
+    )?;
     let identity_output = required_str(
         runtime_identity,
         "baku_version_output",
@@ -670,15 +1473,17 @@ fn validate_derived_output(
     }
     let tool_version = required_str(tool, "runtime_version", TOOL, "derivation.tool")?;
     let tool_commit = required_str(tool, "runtime_commit", TOOL, "derivation.tool")?;
+    let tool_date = required_str(tool, "runtime_date", TOOL, "derivation.tool")?;
     let tool_blender = required_str(tool, "blender", TOOL, "derivation.tool")?;
     if tool_version != identity_version
         || tool_commit != identity_commit
+        || tool_date != identity_date
         || tool_blender != identity_blender
     {
         return Err((
             TOOL,
             format!(
-                "derivation.tool must match the actual freeze runtime identity (Baku {identity_version}/{identity_commit}, Blender {identity_blender})"
+                "derivation.tool must match the actual freeze runtime identity (Baku {identity_version}/{identity_commit}/{identity_date}, Blender {identity_blender})"
             ),
         ));
     }
@@ -719,7 +1524,13 @@ fn validate_derived_output(
         ))?;
     let texture_count_matches_edge = (texture_count == 0 && actual_texture_px == 0)
         || (texture_count > 0 && actual_texture_px > 0);
-    if actual_texture_px > max_texture_px || !texture_budget_met || !texture_count_matches_edge {
+    if actual_texture_px != raw_max_texture_px
+        || texture_count != raw_texture_count
+        || raw_max_texture_px > max_texture_px
+        || actual_texture_px > max_texture_px
+        || !texture_budget_met
+        || !texture_count_matches_edge
+    {
         return Err((
             BUDGET,
             format!(
@@ -803,6 +1614,14 @@ fn validate_derived_output(
                 .into(),
         ));
     }
+    let mut mesh_ids: Vec<String> = reduced.iter().chain(preserved.iter()).cloned().collect();
+    mesh_ids.sort();
+    if reduced.len() + preserved.len() != mesh_count as usize {
+        return Err((
+            PARTS,
+            "derived reduced/preserved mesh lists must cover every MESH part".into(),
+        ));
+    }
 
     const ERROR: &str = "wrong_derivation_error";
     let errors = required_object(
@@ -834,18 +1653,69 @@ fn validate_derived_output(
         ERROR,
         "derivation.errors",
     )?;
+    let (part_diagonals, max_part_bounds_ratio, max_part_surface_ratio) =
+        validate_raw_part_errors(errors, &mesh_ids, bounds_ratio, surface_ratio, ERROR)?;
     let bounds = required_object(
         errors.get("bounds").unwrap_or(&Value::Null),
         ERROR,
         "derivation.errors.bounds",
     )?;
     let bounds_max = required_f64(bounds, "max_error_m", ERROR, "derivation.errors.bounds")?;
+    let bounds_global = required_f64(
+        bounds,
+        "max_global_error_m",
+        ERROR,
+        "derivation.errors.bounds",
+    )?;
+    let bounds_part = required_f64(
+        bounds,
+        "max_part_error_m",
+        ERROR,
+        "derivation.errors.bounds",
+    )?;
     let bounds_tolerance = required_f64(bounds, "tolerance_m", ERROR, "derivation.errors.bounds")?;
+    let bounds_error_ratio =
+        required_f64(bounds, "error_ratio", ERROR, "derivation.errors.bounds")?;
+    let bounds_max_part_ratio = required_f64(
+        bounds,
+        "max_part_error_ratio",
+        ERROR,
+        "derivation.errors.bounds",
+    )?;
     if bounds_max < 0.0
+        || bounds_global < 0.0
+        || bounds_part < 0.0
         || bounds_tolerance <= 0.0
         || !close_enough(bounds_tolerance, bounds_ratio * source_diagonal, 1e-6)
-        || bounds_max > bounds_tolerance
+        || !close_enough(
+            bounds
+                .get("tolerance_ratio")
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN),
+            bounds_ratio,
+            1e-12,
+        )
+        || !close_enough(bounds_max, bounds_global.max(bounds_part), 1e-6)
+        || !close_enough(bounds_error_ratio, bounds_global / source_diagonal, 1e-6)
+        || !close_enough(bounds_max_part_ratio, max_part_bounds_ratio, 1e-6)
+        || bounds_max > bounds_tolerance + 1e-12
+        || bounds_global > bounds_tolerance + 1e-12
+        || bounds_part > bounds_tolerance + 1e-12
+        || bounds_error_ratio > bounds_ratio + 1e-12
+        || bounds_max_part_ratio > bounds_ratio + 1e-12
         || bounds.get("within_tolerance").and_then(Value::as_bool) != Some(true)
+        || bounds
+            .get("own_part_tolerances_enforced")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || bounds
+            .get("scene_within_tolerance")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || bounds
+            .get("parts_within_tolerance")
+            .and_then(Value::as_bool)
+            != Some(true)
     {
         return Err((
             ERROR,
@@ -861,17 +1731,149 @@ fn validate_derived_output(
     let surface_rms = required_f64(surface, "rms_error_m", ERROR, "derivation.errors.surface")?;
     let surface_tolerance =
         required_f64(surface, "tolerance_m", ERROR, "derivation.errors.surface")?;
+    let surface_error_ratio =
+        required_f64(surface, "error_ratio", ERROR, "derivation.errors.surface")?;
+    let surface_max_part_ratio = required_f64(
+        surface,
+        "max_part_error_ratio",
+        ERROR,
+        "derivation.errors.surface",
+    )?;
+    let surface_source_vertices = required_u64(
+        surface,
+        "source_vertices",
+        ERROR,
+        "derivation.errors.surface",
+    )?;
+    let surface_artifact_vertices = required_u64(
+        surface,
+        "artifact_vertices",
+        ERROR,
+        "derivation.errors.surface",
+    )?;
     if surface_max < 0.0
         || surface_rms < 0.0
         || surface_rms > surface_max + 1e-12
         || surface_tolerance <= 0.0
+        || surface_source_vertices == 0
+        || surface_artifact_vertices == 0
         || !close_enough(surface_tolerance, surface_ratio * source_diagonal, 1e-6)
-        || surface_max > surface_tolerance
+        || !close_enough(surface_error_ratio, surface_max / source_diagonal, 1e-6)
+        || !close_enough(surface_max_part_ratio, max_part_surface_ratio, 1e-6)
+        || surface_max > surface_tolerance + 1e-12
+        || surface_error_ratio > surface_ratio + 1e-12
+        || surface_max_part_ratio > surface_ratio + 1e-12
+        || surface.get("method").and_then(Value::as_str)
+            != Some("bidirectional_surface_samples_to_surface")
+        || surface.get("sample_method").and_then(Value::as_str)
+            != Some("deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle")
+        || surface
+            .get("includes_triangle_interiors")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || surface
+            .get("barycentric_interior_samples_per_triangle")
+            .and_then(Value::as_u64)
+            != Some(4)
+        || surface.get("units").and_then(Value::as_str) != Some("meters")
+        || surface
+            .get("distance_source")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+        || surface
+            .get("tolerance_basis")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+        || !close_enough(
+            surface
+                .get("tolerance_ratio")
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN),
+            surface_ratio,
+            1e-12,
+        )
         || surface.get("within_tolerance").and_then(Value::as_bool) != Some(true)
+        || surface
+            .get("own_part_tolerances_enforced")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || surface
+            .get("scene_within_tolerance")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || surface
+            .get("parts_within_tolerance")
+            .and_then(Value::as_bool)
+            != Some(true)
     {
         return Err((
             ERROR,
             "derivation surface error exceeds or misstates the bound tolerance".into(),
+        ));
+    }
+    let directions = required_object(
+        surface.get("directions").unwrap_or(&Value::Null),
+        ERROR,
+        "derivation.errors.surface.directions",
+    )?;
+    let mut total_samples = 0u64;
+    let mut total_vertex_samples = 0u64;
+    let mut total_interior_samples = 0u64;
+    let mut direction_max = 0.0f64;
+    for (direction, vertices, triangles) in [
+        (
+            "source_to_artifact",
+            surface_source_vertices,
+            source_triangles,
+        ),
+        (
+            "artifact_to_source",
+            surface_artifact_vertices,
+            artifact_triangles,
+        ),
+    ] {
+        let detail = required_object(
+            directions.get(direction).unwrap_or(&Value::Null),
+            ERROR,
+            "derivation.errors.surface.directions",
+        )?;
+        let samples = required_u64(detail, "samples", ERROR, "surface.directions")?;
+        let vertex_samples = required_u64(detail, "vertex_samples", ERROR, "surface.directions")?;
+        let interior_samples =
+            required_u64(detail, "interior_samples", ERROR, "surface.directions")?;
+        let max = required_f64(detail, "max_error_m", ERROR, "surface.directions")?;
+        let rms = required_f64(detail, "rms_error_m", ERROR, "surface.directions")?;
+        if samples != vertices + triangles * 4
+            || vertex_samples != vertices
+            || interior_samples != triangles * 4
+            || samples != vertex_samples + interior_samples
+            || max < 0.0
+            || rms < 0.0
+            || rms > max + 1e-12
+        {
+            return Err((
+                ERROR,
+                format!("derivation surface direction '{direction}' sample evidence is invalid"),
+            ));
+        }
+        total_samples += samples;
+        total_vertex_samples += vertex_samples;
+        total_interior_samples += interior_samples;
+        direction_max = direction_max.max(max);
+    }
+    if surface.get("sample_count").and_then(Value::as_u64) != Some(total_samples)
+        || surface.get("vertex_samples").and_then(Value::as_u64) != Some(total_vertex_samples)
+        || surface.get("interior_samples").and_then(Value::as_u64) != Some(total_interior_samples)
+        || !close_enough(direction_max, surface_max, 1e-6)
+        || !close_enough(
+            surface_max,
+            part_errors_surface_max(errors).unwrap_or(f64::NAN),
+            1e-6,
+        )
+    {
+        return Err((
+            ERROR,
+            "derivation surface direction totals or per-part maximum is inconsistent".into(),
         ));
     }
 
@@ -922,6 +1924,168 @@ fn validate_derived_output(
             ));
         }
     }
+    validate_derived_materials(
+        derivation,
+        raw_texture_count,
+        raw_max_texture_px,
+        &raw_materials,
+        &mesh_ids,
+        actual_texture_px,
+        STRUCTURE,
+    )?;
+    super::game::validate_derive_checks(
+        derivation.get("derive_checks").unwrap_or(&Value::Null),
+        role,
+    )
+    .map_err(|message| ("wrong_derivation_checks", message))?;
+    let verify_checks = super::game::validate_verify_checks(
+        derivation.get("verify_checks").unwrap_or(&Value::Null),
+        role,
+    )
+    .map_err(|message| ("wrong_derivation_checks", message))?;
+    if derivation.get("verify_checks") != Some(&verify_checks) {
+        return Err((
+            "wrong_derivation_checks",
+            "derivation.verify_checks is not canonical".into(),
+        ));
+    }
+    if role == "collision" {
+        super::game::validate_collision_scope(
+            derivation.get("collision_scope").unwrap_or(&Value::Null),
+        )
+        .map_err(|message| ("wrong_collision_scope", message))?;
+        super::game::validate_normalized_collision_hit(
+            derivation.get("collision_hit").unwrap_or(&Value::Null),
+            collision_ratio,
+            &mesh_ids,
+            &part_diagonals,
+        )
+        .map_err(|message| ("wrong_collision_hit", message))?;
+    } else {
+        if !derivation
+            .get("collision_scope")
+            .is_some_and(Value::is_null)
+        {
+            return Err((
+                "wrong_collision_scope",
+                "LOD derivation.collision_scope must be null".into(),
+            ));
+        }
+        if !derivation.get("collision_hit").is_some_and(Value::is_null) {
+            return Err((
+                "wrong_collision_hit",
+                "LOD derivation.collision_hit must be null".into(),
+            ));
+        }
+    }
+    let readback = required_object(
+        derivation.get("readback").unwrap_or(&Value::Null),
+        "wrong_derivation_readback",
+        "derivation.readback",
+    )?;
+    let rb = "wrong_derivation_readback";
+    let same_level = match role {
+        "lod" => readback.get("level").and_then(Value::as_u64) == Some(1),
+        _ => readback.get("level").is_some_and(Value::is_null),
+    };
+    if readback.get("schema").and_then(Value::as_str) != Some("bk.optimize.verify/1")
+        || readback.get("verified").and_then(Value::as_bool) != Some(true)
+        || readback.get("read_only").and_then(Value::as_bool) != Some(true)
+        || readback.get("changed").and_then(Value::as_bool) != Some(false)
+        || readback.get("kind").and_then(Value::as_str) != Some(role)
+        || !same_level
+        || readback.get("artifact_path").and_then(Value::as_str) != Some(out_path)
+        || readback.get("artifact_sha256").and_then(Value::as_str) != Some(out_sha)
+        || readback.get("artifact_bytes").and_then(Value::as_u64) != Some(out_bytes)
+        || readback.get("parent_path").and_then(Value::as_str) != Some(base_path)
+        || readback.get("parent_sha256").and_then(Value::as_str) != Some(base_sha)
+        || readback.get("parent_bytes").and_then(Value::as_u64) != Some(base_bytes)
+        || readback.get("all_checks_passed").and_then(Value::as_bool) != Some(true)
+        || readback.get("geometry_matches").and_then(Value::as_bool) != Some(true)
+        || readback
+            .get("artifact_bounds_match_raw")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || readback.get("part_mapping_match").and_then(Value::as_bool) != Some(true)
+        || readback.get("uv_binding_readback").and_then(Value::as_bool) != Some(true)
+        || readback
+            .get("material_detail_preserved")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || readback
+            .get("image_inventory_match")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || readback
+            .get("image_pixels_verified_by_rust")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err((
+            rb,
+            "derivation.readback does not bind the verified artifact and parent".into(),
+        ));
+    }
+    if role == "lod" {
+        if readback.get("previous_triangles").and_then(Value::as_u64) != Some(source_triangles)
+            || readback.get("chain_decreasing").and_then(Value::as_bool) != Some(true)
+            || !readback
+                .get("collision_occupancy_match")
+                .is_some_and(Value::is_null)
+        {
+            return Err((
+                rb,
+                "LOD readback must bind the baseline previous triangle count and decreasing chain"
+                    .into(),
+            ));
+        }
+        let chain = required_object(
+            readback.get("chain").unwrap_or(&Value::Null),
+            rb,
+            "derivation.readback.chain",
+        )?;
+        if chain.get("baseline_triangles").and_then(Value::as_u64) != Some(source_triangles)
+            || chain.get("previous_triangles").and_then(Value::as_u64) != Some(source_triangles)
+            || chain.get("artifact_triangles").and_then(Value::as_u64) != Some(artifact_triangles)
+            || chain.get("previous_source").and_then(Value::as_str)
+                != Some("expected_source_baseline")
+            || chain.get("decreasing").and_then(Value::as_bool) != Some(true)
+        {
+            return Err((
+                rb,
+                "LOD readback chain evidence does not bind LOD0 and LOD1".into(),
+            ));
+        }
+    } else {
+        if !readback
+            .get("previous_triangles")
+            .is_some_and(Value::is_null)
+            || !readback.get("chain_decreasing").is_some_and(Value::is_null)
+            || readback
+                .get("collision_occupancy_match")
+                .and_then(Value::as_bool)
+                != Some(true)
+            || !readback.get("chain").is_some_and(Value::is_null)
+        {
+            return Err((
+                rb,
+                "collision readback must bind occupancy without a visual LOD chain".into(),
+            ));
+        }
+    }
+    let rb_checks =
+        super::game::validate_verify_checks(readback.get("checks").unwrap_or(&Value::Null), role)
+            .map_err(|message| (rb, message))?;
+    if readback.get("checks") != Some(&rb_checks) || readback.get("checks") != Some(&verify_checks)
+    {
+        return Err((
+            rb,
+            "derivation.readback.checks does not match verified check evidence".into(),
+        ));
+    }
+    let rb_material = readback.get("material_readback").unwrap_or(&Value::Null);
+    super::game::validate_material_readback(rb_material, "derivation.readback.material_readback")
+        .map_err(|message| (rb, message))?;
     Ok(())
 }
 
@@ -2967,6 +4131,227 @@ mod tests {
         ]
     }
 
+    fn fixture_bounds() -> Value {
+        json!({
+            "min": [-0.2, 0.0, 0.11],
+            "max": [0.4, 0.4, 0.25452536]
+        })
+    }
+
+    fn fixture_checks(role: &str, verify: bool) -> Value {
+        let mut checks = json!({
+            "supported_content": true,
+            "non_empty": true,
+            "part_mapping_complete": true,
+            "hierarchy_preserved": true,
+            "materials_preserved": true,
+            "material_pbr_preserved": true,
+            "material_assignments_preserved": true,
+            "uv_bindings_preserved": true,
+            "image_links_preserved": true,
+            "images_preserved": true,
+            "triangle_reduction": true,
+            "no_part_increase": true,
+            "geometry_changed": true,
+            "not_duplicate_of_base_glb": true,
+            "bounds_within_tolerance": true,
+            "surface_error_within_tolerance": true,
+            "alignment": true,
+            "part_coverage": true,
+            "complexity": true,
+            "all_ok": true,
+            "collision_hit_checks": if role == "collision" { json!(true) } else { Value::Null },
+        });
+        if verify {
+            checks["geometry_matches_derive"] = json!(true);
+            checks["chain_decreasing"] = if role == "lod" {
+                json!(true)
+            } else {
+                Value::Null
+            };
+        }
+        checks
+    }
+
+    fn fixture_material_readback() -> Value {
+        json!({
+            "checked": true,
+            "material_names_preserved": true,
+            "material_pbr_preserved": true,
+            "material_assignments_preserved": true,
+            "uv_bindings_preserved": true,
+            "image_links_preserved": true,
+            "issues": []
+        })
+    }
+
+    fn fixture_script_fidelity() -> Value {
+        json!({
+            "inventory_checked": true,
+            "inventory_matches": true,
+            "decoded_pixels_checked": false,
+            "decoded_pixels_verified": false,
+            "decoded_pixels_status": "not_verified_by_script"
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fixture_part_surface_samples(
+        source_vertices: u64,
+        source_interior: u64,
+        source_max: f64,
+        source_rms: f64,
+        artifact_vertices: u64,
+        artifact_interior: u64,
+        artifact_max: f64,
+        artifact_rms: f64,
+    ) -> Value {
+        json!({
+            "method": "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle",
+            "includes_triangle_interiors": true,
+            "barycentric_interior_samples_per_triangle": 4,
+            "total_samples": source_vertices + source_interior + artifact_vertices + artifact_interior,
+            "source_to_artifact": {
+                "samples": source_vertices + source_interior,
+                "vertex_samples": source_vertices,
+                "interior_samples": source_interior,
+                "max_error_m": source_max,
+                "rms_error_m": source_rms
+            },
+            "artifact_to_source": {
+                "samples": artifact_vertices + artifact_interior,
+                "vertex_samples": artifact_vertices,
+                "interior_samples": artifact_interior,
+                "max_error_m": artifact_max,
+                "rms_error_m": artifact_rms
+            }
+        })
+    }
+
+    fn fixture_collision_hit() -> Value {
+        let parts: Value = json!([
+            {
+                "source_id": "bracket",
+                "output_id": "bracket",
+                "source_name": "Bracket",
+                "output_name": "Bracket",
+                "type": "MESH",
+                "source_triangles": 12,
+                "artifact_triangles": 12,
+                "ray_grid": 20,
+                "axes": ["X", "Y", "Z"],
+                "rays": 1200,
+                "source_hits": 1200,
+                "artifact_hits": 1200,
+                "solid_rays": 1200,
+                "hole_rays": 0,
+                "common_hits": 1200,
+                "solid_misses": 0,
+                "hole_false_hits": 0,
+                "depth_mismatches": 0,
+                "depth_tolerance_m": 0.005,
+                "mismatch_denominator": 1200,
+                "hole_false_hit_denominator": 0,
+                "solid_miss_denominator": 1200,
+                "depth_mismatch_denominator": 1200,
+                "mismatch_ratio": 0.0,
+                "hole_false_hit_ratio": Value::Null,
+                "solid_miss_ratio": 0.0,
+                "depth_mismatch_ratio": 0.0,
+                "applicable": {"mismatch": true, "hole_false_hit": false, "solid_miss": true, "depth_mismatch": true},
+                "proven": true,
+                "proof_status": "proven",
+                "unproven_reasons": [],
+                "tolerance_ratio": 0.05,
+                "source_occupancy_fingerprint": "0123456789abcdef",
+                "artifact_occupancy_fingerprint": "0123456789abcdef",
+                "passed": true
+            },
+            {
+                "source_id": "shell",
+                "output_id": "shell",
+                "source_name": "Shell",
+                "output_name": "Shell",
+                "type": "MESH",
+                "source_triangles": 2048,
+                "artifact_triangles": 410,
+                "ray_grid": 20,
+                "axes": ["X", "Y", "Z"],
+                "rays": 1200,
+                "source_hits": 956,
+                "artifact_hits": 946,
+                "solid_rays": 956,
+                "hole_rays": 244,
+                "common_hits": 938,
+                "solid_misses": 18,
+                "hole_false_hits": 8,
+                "depth_mismatches": 13,
+                "depth_tolerance_m": 0.025,
+                "mismatch_denominator": 1200,
+                "hole_false_hit_denominator": 244,
+                "solid_miss_denominator": 956,
+                "depth_mismatch_denominator": 938,
+                "mismatch_ratio": 26.0 / 1200.0,
+                "hole_false_hit_ratio": 8.0 / 244.0,
+                "solid_miss_ratio": 18.0 / 956.0,
+                "depth_mismatch_ratio": 13.0 / 938.0,
+                "applicable": {"mismatch": true, "hole_false_hit": true, "solid_miss": true, "depth_mismatch": true},
+                "proven": true,
+                "proof_status": "proven",
+                "unproven_reasons": [],
+                "tolerance_ratio": 0.05,
+                "source_occupancy_fingerprint": "fedcba9876543210",
+                "artifact_occupancy_fingerprint": "fedcba9876543210",
+                "passed": true
+            }
+        ]);
+        let totals = json!({
+            "rays": 2400,
+            "source_hits": 2156,
+            "artifact_hits": 2146,
+            "solid_rays": 2156,
+            "hole_rays": 244,
+            "common_hits": 2138,
+            "solid_misses": 18,
+            "hole_false_hits": 8,
+            "depth_mismatches": 13
+        });
+        let denominators = json!({
+            "mismatch": 2400,
+            "hole_false_hit": 244,
+            "solid_miss": 2156,
+            "depth_mismatch": 2138
+        });
+        json!({
+            "method": "axis_ray_triangle_hit_comparison",
+            "promise": "static_simplified_triangle_mesh",
+            "grid_resolution": 20,
+            "axes": ["X", "Y", "Z"],
+            "tolerance_ratio": 0.05,
+            "depth_tolerance_basis": "max_surface_error_ratio times each part's own diagonal",
+            "static_sampling_only": true,
+            "solid_watertight_convex_physics_certified": false,
+            "limitations": "Deterministic 20x20 ray grid per axis; static simplified sampling approximation only.",
+            "parts": parts,
+            "totals": totals,
+            "denominators": denominators,
+            "mismatch_denominator": 2400,
+            "hole_false_hit_denominator": 244,
+            "solid_miss_denominator": 2156,
+            "depth_mismatch_denominator": 2138,
+            "mismatch_ratio": 26.0 / 2400.0,
+            "hole_false_hit_ratio": 8.0 / 244.0,
+            "solid_miss_ratio": 18.0 / 2156.0,
+            "depth_mismatch_ratio": 13.0 / 2138.0,
+            "applicable": {"mismatch": true, "hole_false_hit": true, "solid_miss": true, "depth_mismatch": true},
+            "proven": true,
+            "proof_status": "proven",
+            "unproven_reasons": [],
+            "passed": true,
+            "within_tolerance": true
+        })
+    }
+
     fn valid_derivation(
         kind: &str,
         base_sha: &str,
@@ -2981,25 +4366,271 @@ mod tests {
         let diagonal = 0.73545062_f64;
         let bounds_ratio = 0.02_f64;
         let surface_ratio = 0.05_f64;
-        let mut parameters = json!({
+        let collision_ratio = 0.05_f64;
+        let shell_artifact_triangles = artifact_triangles - 12;
+        let parameters = json!({
             "action": "derive",
             "kind": kind,
             "ratio": if kind == "lod" { 0.5 } else { 0.2 },
+            "level": if kind == "lod" { json!(1) } else { Value::Null },
             "min_part_triangles": 16,
             "preserve_boundaries": true,
-            "preserve_sharp": true,
-            "preserve_uv_seams": true,
+            "preserve_sharp": false,
+            "preserve_uv_seams": false,
             "weld_duplicate_vertices": true,
             "max_bounds_error_ratio": bounds_ratio,
             "max_surface_error_ratio": surface_ratio,
+            "max_collision_hit_mismatch_ratio": collision_ratio,
+            "units": "meters",
+            "axes": {"up": "Z", "width": "X", "front": "-Y"},
             "method": "ba.mesh.decimate",
             "decimate_type": "COLLAPSE",
-            "device": "CPU",
-            "units": "meters",
+            "device": "CPU"
         });
-        if kind == "lod" {
-            parameters["level"] = json!(1);
-        }
+        let source_vertices = 4096u64;
+        let artifact_vertices = 2048u64;
+        let global_bounds: f64 = 0.00016484;
+        let part_bounds: f64 = 0.0001;
+        let part_diagonals = [0.1_f64, 0.5_f64];
+        let shell_bounds_delta: f64 = 0.0001;
+        let shell_surface_error: f64 = 0.0015;
+        let shell_surface_rms: f64 = 0.0002;
+        let bounds_max = global_bounds.max(part_bounds);
+        let bounds_tolerance = bounds_ratio * diagonal;
+        let source_to_artifact_samples = source_vertices + source_triangles * 4;
+        let artifact_to_source_samples = artifact_vertices + artifact_triangles * 4;
+        let surface_tolerance = surface_ratio * diagonal;
+        let surface_error = shell_surface_error;
+        let surface_rms = shell_surface_rms;
+        let surface_max_part_ratio = shell_surface_error / part_diagonals[1];
+        let errors = json!({
+            "triangles_removed": removed,
+            "kept_ratio": kept_ratio,
+            "geometry_changed": true,
+            "duplicate_of_parent": false,
+            "bounds": {
+                "max_error_m": bounds_max,
+                "max_global_error_m": global_bounds,
+                "max_part_error_m": part_bounds,
+                "tolerance_m": bounds_tolerance,
+                "tolerance_ratio": bounds_ratio,
+                "error_ratio": global_bounds / diagonal,
+                "max_part_error_ratio": shell_bounds_delta / part_diagonals[1],
+                "own_part_tolerances_enforced": true,
+                "scene_within_tolerance": true,
+                "parts_within_tolerance": true,
+                "within_tolerance": true
+            },
+            "surface": {
+                "method": "bidirectional_surface_samples_to_surface",
+                "sample_method": "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle",
+                "distance_source": "ba.bulk.mesh_distance",
+                "units": "meters",
+                "includes_triangle_interiors": true,
+                "barycentric_interior_samples_per_triangle": 4,
+                "directions": {
+                    "source_to_artifact": {
+                        "samples": source_to_artifact_samples,
+                        "vertex_samples": source_vertices,
+                        "interior_samples": source_triangles * 4,
+                        "max_error_m": surface_error,
+                        "rms_error_m": surface_rms
+                    },
+                    "artifact_to_source": {
+                        "samples": artifact_to_source_samples,
+                        "vertex_samples": artifact_vertices,
+                        "interior_samples": artifact_triangles * 4,
+                        "max_error_m": 0.0014,
+                        "rms_error_m": 0.00019
+                    }
+                },
+                "sample_count": source_to_artifact_samples + artifact_to_source_samples,
+                "source_vertices": source_vertices,
+                "artifact_vertices": artifact_vertices,
+                "vertex_samples": source_vertices + artifact_vertices,
+                "interior_samples": (source_triangles + artifact_triangles) * 4,
+                "max_error_m": surface_error,
+                "rms_error_m": surface_rms,
+                "error_ratio": surface_error / diagonal,
+                "max_part_error_ratio": surface_max_part_ratio,
+                "tolerance_ratio": surface_ratio,
+                "tolerance_m": surface_tolerance,
+                "tolerance_basis": "scene diagonal plus each part's own diagonal",
+                "own_part_tolerances_enforced": true,
+                "scene_within_tolerance": true,
+                "parts_within_tolerance": true,
+                "within_tolerance": true
+            },
+            "parts": [
+                {
+                    "source_id": "bracket",
+                    "output_id": "bracket",
+                    "policy": "preserved_minimal",
+                    "reduced": false,
+                    "source_triangles": 12,
+                    "artifact_triangles": 12,
+                    "source_diagonal_m": part_diagonals[0],
+                    "bounds_delta_m": 0.0,
+                    "bounds_tolerance_m": bounds_ratio * part_diagonals[0],
+                    "bounds_error_ratio": 0.0,
+                    "bounds_within_tolerance": true,
+                    "surface_error_m": 0.0,
+                    "surface_rms_error_m": 0.0,
+                    "surface_tolerance_m": surface_ratio * part_diagonals[0],
+                    "surface_error_ratio": 0.0,
+                    "surface_within_tolerance": true,
+                    "surface_samples": fixture_part_surface_samples(24, 48, 0.0, 0.0, 24, 48, 0.0, 0.0)
+                },
+                {
+                    "source_id": "shell",
+                    "output_id": "shell",
+                    "policy": "decimated",
+                    "reduced": true,
+                    "source_triangles": 2048,
+                    "artifact_triangles": shell_artifact_triangles,
+                    "source_diagonal_m": part_diagonals[1],
+                    "bounds_delta_m": shell_bounds_delta,
+                    "bounds_tolerance_m": bounds_ratio * part_diagonals[1],
+                    "bounds_error_ratio": shell_bounds_delta / part_diagonals[1],
+                    "bounds_within_tolerance": true,
+                    "surface_error_m": shell_surface_error,
+                    "surface_rms_error_m": shell_surface_rms,
+                    "surface_tolerance_m": surface_ratio * part_diagonals[1],
+                    "surface_error_ratio": shell_surface_error / part_diagonals[1],
+                    "surface_within_tolerance": true,
+                    "surface_samples": fixture_part_surface_samples(
+                        1536,
+                        2048 * 4,
+                        shell_surface_error,
+                        shell_surface_rms,
+                        768,
+                        shell_artifact_triangles * 4,
+                        0.0014,
+                        0.00019
+                    )
+                }
+            ]
+        });
+        let source_inventory = json!([
+            {"name": "tex", "size": [8, 8], "packed": true, "colorspace": "sRGB"}
+        ]);
+        let materials = json!({
+            "source_materials": ["BracketMetal", "ShellPaint"],
+            "artifact_materials": ["BracketMetal", "ShellPaint"],
+            "channel_links": [
+                {"material": "ShellPaint", "channel": "baseColorTexture", "image": "tex"}
+            ],
+            "material_readback": fixture_material_readback(),
+            "verify_material_readback": fixture_material_readback(),
+            "material_detail_preserved": true,
+            "script_image_fidelity": fixture_script_fidelity(),
+            "image_inventory_preserved": true,
+            "source_image_inventory": source_inventory,
+            "artifact_image_inventory": source_inventory,
+            "part_bindings": [
+                {
+                    "source_id": "bracket",
+                    "output_id": "bracket",
+                    "material_slots": ["BracketMetal"],
+                    "material_face_counts": [{"slot": 0, "material": "BracketMetal", "faces": 6}],
+                    "material_assignment_fingerprint": "1111111111111111",
+                    "uv_layers": [],
+                    "uv_bindings": [],
+                    "uv_binding_fingerprint": "2222222222222222",
+                    "verify_matches_derived": true
+                },
+                {
+                    "source_id": "shell",
+                    "output_id": "shell",
+                    "material_slots": ["ShellPaint"],
+                    "material_face_counts": [{"slot": 0, "material": "ShellPaint", "faces": 2048}],
+                    "material_assignment_fingerprint": "3333333333333333",
+                    "uv_layers": ["UVMap"],
+                    "uv_bindings": [{"name": "UVMap", "fingerprint": "4444444444444444", "quantization_uv": 0.00001, "loops": 6144}],
+                    "uv_binding_fingerprint": "5555555555555555",
+                    "verify_matches_derived": true
+                }
+            ]
+        });
+        let image_pixels = json!({
+            "decoded": true,
+            "method": "decoded_rgba8_pixel_equality",
+            "byte_exact_required": false,
+            "all_pixels_equal": true,
+            "image_count": 1,
+            "images": [{
+                "name": "tex",
+                "width": 8,
+                "height": 8,
+                "channels": 4,
+                "source_format": "Png",
+                "artifact_format": "Png",
+                "source_bytes": 254,
+                "artifact_bytes": 87,
+                "source_sha256": "a".repeat(64),
+                "artifact_sha256": "b".repeat(64),
+                "byte_identity": false,
+                "source_rgba_sha256": "c".repeat(64),
+                "artifact_rgba_sha256": "c".repeat(64),
+                "decoded_pixels_checked": true,
+                "pixels_equal": true
+            }]
+        });
+        let (collision_scope, collision_hit) = if kind == "collision" {
+            (
+                json!({
+                    "promise": "static_simplified_triangle_mesh",
+                    "solid_body": false,
+                    "watertight_required": false,
+                    "convex_required": false,
+                    "rigid_body_physics": false,
+                    "note": "Collision artifacts are reduced static triangle mesh candidates only."
+                }),
+                fixture_collision_hit(),
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
+        let derive_checks = fixture_checks(kind, false);
+        let verify_checks = fixture_checks(kind, true);
+        let readback = json!({
+            "schema": "bk.optimize.verify/1",
+            "verified": true,
+            "read_only": true,
+            "changed": false,
+            "kind": kind,
+            "level": if kind == "lod" { json!(1) } else { Value::Null },
+            "artifact_path": artifact_path,
+            "artifact_sha256": artifact_sha,
+            "artifact_bytes": artifact_bytes,
+            "parent_path": "web/asset.glb",
+            "parent_sha256": base_sha,
+            "parent_bytes": 146_904,
+            "previous_triangles": if kind == "lod" { json!(source_triangles) } else { Value::Null },
+            "all_checks_passed": true,
+            "geometry_matches": true,
+            "artifact_bounds_match_raw": true,
+            "part_mapping_match": true,
+            "uv_binding_readback": true,
+            "material_detail_preserved": true,
+            "image_inventory_match": true,
+            "image_pixels_verified_by_rust": true,
+            "collision_occupancy_match": if kind == "collision" { json!(true) } else { Value::Null },
+            "chain_decreasing": if kind == "lod" { json!(true) } else { Value::Null },
+            "chain": if kind == "lod" {
+                json!({
+                    "baseline_triangles": source_triangles,
+                    "previous_triangles": source_triangles,
+                    "previous_source": "expected_source_baseline",
+                    "artifact_triangles": artifact_triangles,
+                    "decreasing": true
+                })
+            } else {
+                Value::Null
+            },
+            "material_readback": fixture_material_readback(),
+            "checks": verify_checks
+        });
         let mut derivation = json!({
             "kind": kind,
             "level": if kind == "lod" { json!(1) } else { Value::Null },
@@ -3012,15 +4643,21 @@ mod tests {
             "source_triangles": source_triangles,
             "artifact_triangles": artifact_triangles,
             "source_diagonal_m": diagonal,
+            "artifact_diagonal_m": diagonal,
+            "source_bounds_m": fixture_bounds(),
+            "artifact_bounds_m": fixture_bounds(),
             "parameters": parameters,
             "tool": {
                 "script": "baku-kit/optimize/1",
                 "schema": "bk.optimize/1",
                 "runtime_version": "0.7.5",
                 "runtime_commit": "9664773",
+                "runtime_date": "2026-12-18",
                 "blender": "5.3.0",
                 "device": "CPU",
                 "gpu_enabled": false,
+                "gpu_backend": "NONE",
+                "cycles_device": "CPU"
             },
             "budget": {
                 "max_triangles": GAME_MAX_TRIANGLES,
@@ -3031,7 +4668,7 @@ mod tests {
                 "triangle_budget_met": true,
                 "texture_budget_met": true,
                 "max_bounds_error_ratio": bounds_ratio,
-                "max_surface_error_ratio": surface_ratio,
+                "max_surface_error_ratio": surface_ratio
             },
             "parts": {
                 "source_ids": ["asset-root", "bracket", "shell"],
@@ -3042,25 +4679,16 @@ mod tests {
                 "empty_count": 1,
                 "reduced_meshes": ["shell"],
                 "preserved_meshes": ["bracket"],
-                "missing": [],
+                "missing": []
             },
-            "errors": {
-                "triangles_removed": removed,
-                "kept_ratio": kept_ratio,
-                "geometry_changed": true,
-                "duplicate_of_parent": false,
-                "bounds": {
-                    "max_error_m": 0.00016484,
-                    "tolerance_m": bounds_ratio * diagonal,
-                    "within_tolerance": true,
-                },
-                "surface": {
-                    "max_error_m": 0.0012692,
-                    "rms_error_m": 0.00028084,
-                    "tolerance_m": surface_ratio * diagonal,
-                    "within_tolerance": true,
-                },
-            },
+            "errors": errors,
+            "materials": materials,
+            "image_pixels": image_pixels,
+            "collision_scope": collision_scope,
+            "collision_hit": collision_hit,
+            "readback": readback,
+            "derive_checks": derive_checks,
+            "verify_checks": verify_checks
         });
         if kind == "lod" {
             derivation["chain"] = json!([
@@ -3070,7 +4698,7 @@ mod tests {
                     "path": "web/asset.glb",
                     "sha256": base_sha,
                     "bytes": 146_904,
-                    "triangles": source_triangles,
+                    "triangles": source_triangles
                 },
                 {
                     "role": "lod",
@@ -3078,35 +4706,45 @@ mod tests {
                     "path": artifact_path,
                     "sha256": artifact_sha,
                     "bytes": artifact_bytes,
-                    "triangles": artifact_triangles,
-                },
+                    "triangles": artifact_triangles
+                }
             ]);
         }
         derivation
+    }
+
+    fn fixture_output(
+        role: &str,
+        base_sha: &str,
+        sha: &str,
+        bytes: u64,
+        path: &str,
+        triangles: u64,
+    ) -> Value {
+        let derivation = valid_derivation(role, base_sha, sha, path, bytes, triangles, 2_060);
+        json!({
+            "format": "glb",
+            "lod": if role == "lod" { json!(1) } else { Value::Null },
+            "path": path,
+            "sha256": sha,
+            "bytes": bytes,
+            "units": "meters",
+            "parent_role": "glb",
+            "parent_sha256": base_sha,
+            "raw_triangles": triangles,
+            "raw_diagonal_m": 0.73545062,
+            "raw_texture_count": 1,
+            "raw_max_texture_px": 8,
+            "raw_materials": ["BracketMetal", "ShellPaint"],
+            "raw_bounds_m": fixture_bounds(),
+            "derivation": derivation
+        })
     }
 
     fn game_binding() -> Value {
         let base_sha = "c".repeat(64);
         let lod_sha = "d".repeat(64);
         let collision_sha = "e".repeat(64);
-        let lod_derivation = valid_derivation(
-            "lod",
-            &base_sha,
-            &lod_sha,
-            "game/lod1.glb",
-            27_980,
-            1_036,
-            2_060,
-        );
-        let collision_derivation = valid_derivation(
-            "collision",
-            &base_sha,
-            &collision_sha,
-            "game/collision.glb",
-            14_472,
-            422,
-            2_060,
-        );
         let mut binding = binding_with_outputs(json!({
             "glb": {
                 "format": "glb",
@@ -3120,28 +4758,8 @@ mod tests {
                 "raw_triangles": 2_060,
                 "raw_diagonal_m": 0.73545062,
             },
-            "lod": {
-                "format": "glb",
-                "lod": 1,
-                "path": "game/lod1.glb",
-                "sha256": lod_sha,
-                "bytes": 27_980,
-                "units": "meters",
-                "parent_role": "glb",
-                "parent_sha256": base_sha,
-                "derivation": lod_derivation,
-            },
-            "collision": {
-                "format": "glb",
-                "lod": Value::Null,
-                "path": "game/collision.glb",
-                "sha256": collision_sha,
-                "bytes": 14_472,
-                "units": "meters",
-                "parent_role": "glb",
-                "parent_sha256": base_sha,
-                "derivation": collision_derivation,
-            },
+            "lod": fixture_output("lod", &base_sha, &lod_sha, 27_980, "game/lod1.glb", 1_036),
+            "collision": fixture_output("collision", &base_sha, &collision_sha, 14_472, "game/collision.glb", 422),
         }));
         binding["profile"] = json!("game");
         binding["freeze"]["runtime_version"] = json!("ba 0.7.5 (9664773 2026-12-18)");
@@ -3439,15 +5057,51 @@ mod tests {
         assert_game_gate_rejects(&missing_tool, "wrong_derivation_tool");
     }
 
+    fn set_fixture_texture_size(binding: &mut Value, size: Option<u64>) {
+        for role in ["lod", "collision"] {
+            let output = &mut binding["outputs"][role];
+            let (count, px) = match size {
+                Some(value) => (1u64, value),
+                None => (0u64, 0u64),
+            };
+            output["raw_texture_count"] = json!(count);
+            output["raw_max_texture_px"] = json!(px);
+            let derivation = &mut output["derivation"];
+            derivation["budget"]["actual_texture_px"] = json!(px);
+            derivation["budget"]["texture_count"] = json!(count);
+            derivation["budget"]["texture_budget_met"] = json!(true);
+            derivation["image_pixels"]["image_count"] = json!(count);
+            derivation["image_pixels"]["all_pixels_equal"] = json!(true);
+            let materials = &mut derivation["materials"];
+            match size {
+                Some(value) => {
+                    materials["channel_links"] = json!([
+                        {"material": "ShellPaint", "channel": "baseColorTexture", "image": "tex"}
+                    ]);
+                    materials["source_image_inventory"] = json!([
+                        {"name": "tex", "size": [value, value], "packed": true, "colorspace": "sRGB"}
+                    ]);
+                    materials["artifact_image_inventory"] =
+                        materials["source_image_inventory"].clone();
+                    let mut image = derivation["image_pixels"]["images"][0].clone();
+                    image["width"] = json!(value);
+                    image["height"] = json!(value);
+                    derivation["image_pixels"]["images"] = json!([image]);
+                }
+                None => {
+                    materials["channel_links"] = json!([]);
+                    materials["source_image_inventory"] = json!([]);
+                    materials["artifact_image_inventory"] = json!([]);
+                    derivation["image_pixels"]["images"] = json!([]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn game_derived_texture_budget_requires_measured_edge_verdict_and_verified_zero() {
         let mut zero_textures = game_binding();
-        for role in ["lod", "collision"] {
-            zero_textures["outputs"][role]["derivation"]["budget"]["actual_texture_px"] = json!(0);
-            zero_textures["outputs"][role]["derivation"]["budget"]["texture_count"] = json!(0);
-            zero_textures["outputs"][role]["derivation"]["budget"]["texture_budget_met"] =
-                json!(true);
-        }
+        set_fixture_texture_size(&mut zero_textures, None);
         let gate = game_gate(&zero_textures);
         assert!(
             gate.passed,
@@ -3456,12 +5110,7 @@ mod tests {
         );
 
         let mut at_limit = game_binding();
-        for role in ["lod", "collision"] {
-            at_limit["outputs"][role]["derivation"]["budget"]["actual_texture_px"] =
-                json!(GAME_MAX_TEXTURE_PX);
-            at_limit["outputs"][role]["derivation"]["budget"]["texture_count"] = json!(2);
-            at_limit["outputs"][role]["derivation"]["budget"]["texture_budget_met"] = json!(true);
-        }
+        set_fixture_texture_size(&mut at_limit, Some(GAME_MAX_TEXTURE_PX));
         let gate = game_gate(&at_limit);
         assert!(
             gate.passed,
@@ -3694,6 +5343,108 @@ mod tests {
             .blocking
             .iter()
             .any(|item| item.status == "plan_outputs_mismatch"));
+    }
+
+    #[test]
+    fn game_derived_rejects_pixel_uv_material_fidelity_and_cross_role_counterexamples() {
+        let mut changed_pixels = game_binding();
+        changed_pixels["outputs"]["lod"]["derivation"]["image_pixels"]["images"][0]
+            ["artifact_rgba_sha256"] = json!("d".repeat(64));
+        assert_game_gate_rejects(&changed_pixels, "invalid_derived_binding");
+
+        let mut byte_exact_claim = game_binding();
+        byte_exact_claim["outputs"]["collision"]["derivation"]["image_pixels"]
+            ["byte_exact_required"] = json!(true);
+        assert_game_gate_rejects(&byte_exact_claim, "invalid_derived_binding");
+
+        let mut missing_uv = game_binding();
+        missing_uv["outputs"]["lod"]["derivation"]["materials"]["part_bindings"][1]
+            ["uv_bindings"][0]["fingerprint"] = json!("short");
+        assert_game_gate_rejects(&missing_uv, "invalid_derived_binding");
+
+        let mut unknown_link_image = game_binding();
+        unknown_link_image["outputs"]["collision"]["derivation"]["materials"]["channel_links"][0]
+            ["image"] = json!("missing-image");
+        assert_game_gate_rejects(&unknown_link_image, "invalid_derived_binding");
+
+        let mut unknown_derive_check = game_binding();
+        unknown_derive_check["outputs"]["lod"]["derivation"]["derive_checks"]["forged"] =
+            json!(true);
+        assert_game_gate_rejects(&unknown_derive_check, "wrong_derivation_checks");
+
+        let mut unknown_verify_check = game_binding();
+        unknown_verify_check["outputs"]["collision"]["derivation"]["verify_checks"]["forged"] =
+            json!(true);
+        assert_game_gate_rejects(&unknown_verify_check, "wrong_derivation_checks");
+
+        let mut forged_readback = game_binding();
+        forged_readback["outputs"]["collision"]["derivation"]["readback"]["artifact_sha256"] =
+            json!("f".repeat(64));
+        assert_game_gate_rejects(&forged_readback, "wrong_derivation_readback");
+
+        let mut swapped_roles = game_binding();
+        let lod_path = swapped_roles["outputs"]["lod"]["path"].clone();
+        let collision_path = swapped_roles["outputs"]["collision"]["path"].clone();
+        swapped_roles["outputs"]["lod"]["path"] = collision_path;
+        swapped_roles["outputs"]["collision"]["path"] = lod_path;
+        assert!(!game_gate(&swapped_roles).passed);
+    }
+
+    #[test]
+    fn game_derived_collision_recomputes_class_denominators_and_requires_real_hits() {
+        let valid = game_binding();
+        assert!(game_gate(&valid).passed);
+
+        let mut over_ring_holes = game_binding();
+        let shell =
+            &mut over_ring_holes["outputs"]["collision"]["derivation"]["collision_hit"]["parts"][1];
+        shell["hole_false_hits"] = json!(23);
+        shell["hole_false_hit_ratio"] = json!(23.0 / 244.0);
+        let hit = &mut over_ring_holes["outputs"]["collision"]["derivation"]["collision_hit"];
+        hit["totals"]["hole_false_hits"] = json!(23);
+        hit["mismatch_ratio"] = json!((18.0 + 23.0) / 2400.0);
+        hit["hole_false_hit_ratio"] = json!(23.0 / 244.0);
+        let gate = game_gate(&over_ring_holes);
+        assert!(!gate.passed);
+        assert!(
+            gate.blocking
+                .iter()
+                .any(|item| item.status == "wrong_collision_hit"),
+            "23/244 ring hole false hits must fail despite 41/2400 summary mismatch: {:?}",
+            gate.blocking
+        );
+
+        let mut zero_denominator_claim = game_binding();
+        zero_denominator_claim["outputs"]["collision"]["derivation"]["collision_hit"]["parts"][0]
+            ["hole_false_hit_ratio"] = json!(0.0);
+        assert_game_gate_rejects(&zero_denominator_claim, "wrong_collision_hit");
+
+        let mut no_solid_rays = game_binding();
+        let parts = no_solid_rays["outputs"]["collision"]["derivation"]["collision_hit"]["parts"]
+            .as_array_mut()
+            .unwrap();
+        for part in parts {
+            part["source_hits"] = json!(0);
+            part["solid_rays"] = json!(0);
+        }
+        let gate = game_gate(&no_solid_rays);
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_collision_hit"
+                && item.message.contains("no solid rays")));
+
+        let mut no_common_hits = game_binding();
+        no_common_hits["outputs"]["collision"]["derivation"]["collision_hit"]["parts"][0]
+            ["common_hits"] = json!(0);
+        let gate = game_gate(&no_common_hits);
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_collision_hit"
+                && item.message.contains("no common solid hits")));
     }
 
     #[test]

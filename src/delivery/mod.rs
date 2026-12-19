@@ -27,6 +27,7 @@ mod checks;
 mod common;
 mod formats;
 mod freeze;
+mod game;
 mod pipeline;
 mod profiles;
 mod sha256;
