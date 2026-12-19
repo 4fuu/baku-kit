@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0f0e">
+  <meta name="description" content="Baku Kit 3D review workspace">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23f47d4e'/%3E%3Cpath d='M16 5.5 26 11v10L16 26.5 6 21V11z' fill='%2317110e'/%3E%3Cpath d='M16 10 21.5 13.2v5.6L16 22 10.5 18.8v-5.6z' fill='none' stroke='%23ffd9c6' stroke-width='1.4'/%3E%3C/svg%3E">
+  <title>Baku Kit Viewer</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="app" data-status="connecting" data-mode="model" data-connection="connecting" data-model-state="none" data-comparison="false" data-overlay="false" data-wireframe="false" data-dimensions="true" data-projection="perspective">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" id="brand-mark" aria-hidden="true"></span>
+        <span class="brand-copy">
+          <span class="brand-name">Baku Kit</span>
+          <span class="brand-tagline">Review workspace</span>
+        </span>
+      </div>
+      <span class="topbar-rule" aria-hidden="true"></span>
+      <div class="scene-block">
+        <span class="eyebrow">Scene</span>
+        <h1 id="scene-name" class="scene-name">Connecting</h1>
+      </div>
+      <div class="topbar-spacer"></div>
+      <div class="revision-block" id="revision-block" aria-live="polite">
+        <span class="revision-item">
+          <span class="revision-key">HEAD</span>
+          <code id="revision-head" title="Head revision">—</code>
+        </span>
+        <span class="revision-sep" aria-hidden="true"></span>
+        <span class="revision-item">
+          <span class="revision-key">SHOWN</span>
+          <code id="revision-shown" title="Revision currently on screen">—</code>
+        </span>
+      </div>
+      <div class="status-pill" id="status-pill" data-tone="neutral" role="status" title="Read-only polling of relative manifest.json with caching disabled">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-label">Connecting</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <nav class="tool-rail" aria-label="Viewport tools">
+        <div class="rail-group">
+          <button type="button" class="rail-btn" data-tool="dimensions" aria-pressed="true">
+            <span class="rail-icon" data-icon="dimensions"></span><span class="rail-label">Dims</span>
+          </button>
+          <button type="button" class="rail-btn" data-tool="wireframe" aria-pressed="false">
+            <span class="rail-icon" data-icon="wireframe"></span><span class="rail-label">Wire</span>
+          </button>
+          <button type="button" class="rail-btn" data-tool="reference" aria-pressed="false" disabled>
+            <span class="rail-icon" data-icon="reference"></span><span class="rail-label">Ref</span>
+          </button>
+        </div>
+        <span class="rail-rule" aria-hidden="true"></span>
+        <div class="rail-group">
+          <button type="button" class="rail-btn" data-tool="projection" aria-pressed="false">
+            <span class="rail-icon" data-icon="ortho"></span><span class="rail-label">Ortho</span>
+          </button>
+          <button type="button" class="rail-btn" data-action="fit-all">
+            <span class="rail-icon" data-icon="fit"></span><span class="rail-label">Fit</span>
+          </button>
+        </div>
+      </nav>
+
+      <section class="stage-column" aria-label="3D review viewport">
+        <div class="stage" id="stage" data-mode="model">
+          <div class="canvas-host" id="canvas-host"></div>
+          <div class="overlay-layer" id="overlay-layer" aria-hidden="true" hidden>
+            <img id="overlay-image" alt="" draggable="false" decoding="async">
+          </div>
+          <div class="dim-labels" id="dim-labels" aria-hidden="true"></div>
+          <div class="stage-vignette" aria-hidden="true"></div>
+
+          <div class="stage-top">
+            <div class="mode-switch" role="tablist" aria-label="Workspace mode">
+              <button type="button" class="mode-btn is-active" id="mode-model" role="tab" aria-selected="true" data-mode="model">
+                <span class="btn-icon" data-icon="cube"></span><span>3D view</span>
+              </button>
+              <button type="button" class="mode-btn" id="mode-compare" role="tab" aria-selected="false" data-mode="compare" disabled>
+                <span class="btn-icon" data-icon="compare"></span><span>Compare</span><span class="mode-pip" id="compare-pip" hidden></span>
+              </button>
+            </div>
+            <div class="view-presets" id="view-presets" role="group" aria-label="Camera view preset">
+              <button type="button" class="preset-btn" data-view="iso" title="Isometric view">Iso</button>
+              <button type="button" class="preset-btn" data-view="front" title="Front view">Front</button>
+              <button type="button" class="preset-btn" data-view="side" title="Side view">Side</button>
+              <button type="button" class="preset-btn" data-view="top" title="Top view">Top</button>
+            </div>
+          </div>
+
+          <div class="stage-notices" id="stage-notices" aria-live="polite"></div>
+
+          <div class="stage-state" id="stage-state" hidden></div>
+
+          <section class="compare-board" id="compare-board" aria-label="Variant comparison" hidden>
+            <div class="compare-head">
+              <div class="compare-title">
+                <span class="eyebrow">Variant review</span>
+                <h2>Matched renders</h2>
+              </div>
+              <div class="compare-tabs" role="tablist" aria-label="Comparison view">
+                <button type="button" class="compare-tab is-active" data-compare="side" role="tab" aria-selected="true">
+                  <span class="btn-icon" data-icon="compare"></span><span>Side by side</span>
+                </button>
+                <button type="button" class="compare-tab" data-compare="overlay" role="tab" aria-selected="false">
+                  <span class="btn-icon" data-icon="overlay"></span><span>Overlay</span>
+                </button>
+                <button type="button" class="compare-tab" data-compare="difference" role="tab" aria-selected="false">
+                  <span class="btn-icon" data-icon="difference"></span><span>Difference</span>
+                </button>
+              </div>
+            </div>
+            <div class="compare-content" id="compare-content"></div>
+          </section>
+
+          <div class="overlay-controls" id="overlay-controls" hidden>
+            <span class="overlay-controls-icon" data-icon="reference"></span>
+            <label for="opacity-stage">Opacity</label>
+            <input type="range" id="opacity-stage" min="0" max="100" step="1" value="50" aria-label="Overlay opacity" data-opacity-input>
+            <output id="opacity-stage-value" for="opacity-stage" data-opacity-output>50%</output>
+          </div>
+
+          <div class="stage-bottom">
+            <div class="viewport-hint" aria-hidden="true">
+              <span><kbd>Drag</kbd> orbit</span>
+              <span><kbd>Right-drag</kbd> pan</span>
+              <span><kbd>Scroll</kbd> zoom</span>
+            </div>
+            <div class="mobile-tools" role="toolbar" aria-label="Viewport tools">
+              <button type="button" class="dock-btn" data-tool="dimensions" aria-pressed="true">
+                <span data-icon="dimensions"></span><span>Dims</span>
+              </button>
+              <button type="button" class="dock-btn" data-tool="wireframe" aria-pressed="false">
+                <span data-icon="wireframe"></span><span>Wire</span>
+              </button>
+              <button type="button" class="dock-btn" data-tool="reference" aria-pressed="false" disabled>
+                <span data-icon="reference"></span><span>Ref</span>
+              </button>
+              <button type="button" class="dock-btn" data-tool="projection" aria-pressed="false">
+                <span data-icon="ortho"></span><span>Ortho</span>
+              </button>
+              <button type="button" class="dock-btn" data-action="fit-all">
+                <span data-icon="fit"></span><span>Fit</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector" id="inspector" aria-label="Scene inspector">
+        <div class="sheet-handle" aria-hidden="true"><span></span></div>
+        <div class="inspector-tabs" role="tablist" aria-label="Inspector sections">
+          <button type="button" class="inspector-tab is-active" id="tab-parts" role="tab" aria-selected="true" aria-controls="panel-parts">
+            <span class="btn-icon" data-icon="cube"></span><span>Parts</span><span class="tab-count" id="parts-tab-count">0</span>
+          </button>
+          <button type="button" class="inspector-tab" id="tab-review" role="tab" aria-selected="false" aria-controls="panel-review">
+            <span class="btn-icon" data-icon="compare"></span><span>Review</span><span class="tab-dot" id="review-dot" hidden></span>
+          </button>
+        </div>
+
+        <div class="inspector-body">
+          <section class="panel" id="panel-parts" role="tabpanel" aria-labelledby="tab-parts">
+            <div class="overview-block">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">Model</span>
+                  <h2>Scene metrics</h2>
+                </div>
+                <span class="unit-tag" title="Blender convention from glTF Y-up: X width, Y depth, Z height">meters · XYZ</span>
+              </div>
+              <div class="metric-grid" id="model-metrics">
+                <div class="metric metric--x">
+                  <span class="metric-axis">X · W</span>
+                  <span class="metric-value" id="metric-width">—</span>
+                </div>
+                <div class="metric metric--y">
+                  <span class="metric-axis">Y · D</span>
+                  <span class="metric-value" id="metric-depth">—</span>
+                </div>
+                <div class="metric metric--z">
+                  <span class="metric-axis">Z · H</span>
+                  <span class="metric-value" id="metric-height">—</span>
+                </div>
+              </div>
+              <div class="overview-meta">
+                <span><span class="meta-icon" data-icon="cube"></span><strong id="metric-tris">0</strong> triangles</span>
+                <span class="meta-divider" aria-hidden="true"></span>
+                <span><span class="meta-icon" data-icon="group"></span><strong id="metric-parts">0</strong> parts</span>
+              </div>
+            </div>
+
+            <div class="selection-card" id="selection-card"></div>
+
+            <div class="section-heading hierarchy-heading">
+              <div>
+                <span class="eyebrow">Outline</span>
+                <h2>Hierarchy</h2>
+              </div>
+              <button type="button" class="text-btn" id="btn-tree-collapse" title="Collapse all branches">Collapse</button>
+            </div>
+            <div class="hierarchy" id="hierarchy" role="tree" aria-label="Scene hierarchy"></div>
+            <div class="hierarchy-empty" id="hierarchy-empty" hidden>
+              <span class="empty-mark" data-icon="group"></span>
+              <p>No parts to inspect yet.</p>
+            </div>
+          </section>
+
+          <section class="panel" id="panel-review" role="tabpanel" aria-labelledby="tab-review" hidden>
+            <div id="review-content"></div>
+          </section>
+        </div>
+
+        <footer class="inspector-footer">
+          <span class="footer-version">Baku Kit Viewer <code id="viewer-version">0.1.0</code></span>
+          <button type="button" class="footer-link" id="btn-licenses">Licenses &amp; notices</button>
+        </footer>
+      </aside>
+    </main>
+
+    <div class="modal" id="license-modal" hidden>
+      <div class="modal-backdrop" data-action="close-licenses"></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="license-title" tabindex="-1">
+        <header class="modal-head">
+          <div>
+            <span class="eyebrow">Open-source licenses</span>
+            <h2 id="license-title">Bundled notices</h2>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-licenses" aria-label="Close license notices" data-icon="close"></button>
+        </header>
+        <div class="modal-body">
+          <p>This viewer is one self-contained HTML file. Its software and fonts are bundled locally under these licenses.</p>
+          <pre class="license-text" id="license-text" tabindex="0"></pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <div class="sr-only" id="sr-status" role="status" aria-live="polite"></div>
+  </div>
+
+  <noscript>
+    <div class="noscript-card">Baku Kit Viewer needs JavaScript enabled to read <code>manifest.json</code> and render the 3D scene.</div>
+  </noscript>
+
+  <script id="baku-license-data" type="application/json">__LICENSE_JSON__</script>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>
