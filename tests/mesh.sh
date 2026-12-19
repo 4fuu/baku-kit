@@ -163,6 +163,64 @@ squashed["bk_id"] = "enclosure/squashed";
 squashed.location = [0, 30, 0];
 squashed.scale = [1, 0.5, 1];
 
+function addQuadSheet(name, id, loc) {
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata(
+    [[0, 0, 0], [20, 0, 0], [40, 0, 0], [0, 0, 20], [20, 0, 20], [40, 0, 20]],
+    [],
+    [[0, 3, 4, 1], [1, 4, 5, 2]]
+  );
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  if (loc) ob.location = loc;
+  return ob;
+}
+addQuadSheet("OpenSheet", "probe/open-sheet", [0, 80, 0]);
+addQuadSheet("AdjacentRegion", "probe/adj-region", [0, 90, 0]);
+addQuadSheet("AdjacentIndividual", "probe/adj-ind", [0, 100, 0]);
+
+bpy.ops.mesh.primitive_cube_add({size: 100, location: [0, 60, 0]});
+const curvatureCube = C.active_object;
+curvatureCube.name = "CurvatureCube";
+curvatureCube["bk_id"] = "probe/curvature-cube";
+
+bpy.ops.mesh.primitive_cube_add({size: 50, location: [0, 70, 0]});
+const primitiveCube = C.active_object;
+primitiveCube.name = "PrimitiveCube";
+primitiveCube["bk_id"] = "probe/primitive-cube";
+primitiveCube.data["bk_marker"] = "untouched";
+
+function unitCubeData(name) {
+  const me = D.meshes.new(name);
+  me.from_pydata(
+    [[-25, -25, -25], [25, -25, -25], [25, 25, -25], [-25, 25, -25],
+     [-25, -25, 25], [25, -25, 25], [25, 25, 25], [-25, 25, 25]],
+    [],
+    [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+  );
+  me.update();
+  return me;
+}
+
+const zeroMesh = unitCubeData("ZeroScaleData");
+const zero = D.objects.new("ZeroScale", zeroMesh);
+C.scene.collection.objects.link(zero);
+zero["bk_id"] = "probe/zero-scale";
+zero.location = [0, 110, 0];
+zero.scale = [1, 0, 1];
+
+const sharedMesh = unitCubeData("SharedNoopData");
+const sharedA = D.objects.new("SharedNoopA", sharedMesh);
+C.scene.collection.objects.link(sharedA);
+sharedA["bk_id"] = "probe/shared-noop";
+sharedA.location = [0, 120, 0];
+const sharedB = D.objects.new("SharedNoopB", sharedMesh);
+C.scene.collection.objects.link(sharedB);
+sharedB["bk_id"] = "probe/shared-noop-mate";
+sharedB.location = [80, 120, 0];
+
 bpy.ops.object.select_all({action: "DESELECT"});
 bracket.select_set(true);
 C.view_layer.objects.active = bracket;
@@ -206,10 +264,28 @@ return {
 };
 JS
 
+cat > "$WORK/shared-state.js" <<'JS'
+const a = D.objects.get("SharedNoopA");
+const b = D.objects.get("SharedNoopB");
+const p = D.objects.get("PrimitiveCube");
+const pme = p.data;
+return {
+  shared: a.data === b.data,
+  aData: a.data.name,
+  bData: b.data.name,
+  users: a.data.users,
+  marker: pme["bk_marker"],
+  primitiveVertices: Array.from(pme.vertices, (v) => [v.co.x, v.co.y, v.co.z]),
+  primitiveFaces: Array.from(pme.polygons, (f) => Array.from(f.vertices)),
+  primitiveEdges: pme.edges.length,
+};
+JS
+
 "$BA" --runtime-dir "$RT" --session mesh-test session.reset --width 320 --height 240 >/dev/null
 "$BA" --runtime-dir "$RT" --session mesh-test script.run --path "$WORK/setup.js" >/dev/null
 snapshot_save mesh-test base
 run_script mesh-test "$WORK/state.js" '{}' "$WORK/state0.json"
+run_script mesh-test "$WORK/shared-state.js" '{}' "$WORK/shared0.json"
 run_inspect mesh-test "$WORK/inspect0.json"
 
 # ---------- material selection: name and slot on the asymmetric metric part ----------
@@ -253,6 +329,78 @@ check_two "material slot 0 matches material name" "$WORK/preview-steel-slot.json
   expect($name.summary == $slot.summary and $name.samples == $slot.samples; "name selection payload")
 '
 
+# ---------- boundary, curvature, length, area ----------
+run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":{"by":"boundary"}}' "$WORK/sel-boundary.json"
+check "boundary selects open edges and endpoints only" "$WORK/sel-boundary.json.res" '
+  expect(.ok == true and .selection == {by:"boundary"}; "envelope") |
+  expect(.summary.vertices == {selected:6,total:6}; "vertices") |
+  expect(.summary.edges == {selected:6,total:7}; "edges") |
+  expect(.summary.faces == {selected:0,total:2}; "faces") |
+  expect(boundsNear(.summary.bounds; [0,0.8,0]; [0.4,0.8,0.2]; 1e-5); "world bounds") |
+  expect(vnear(.summary.location; [0.2,0.8,0.1]; 1e-5); "centroid")
+'
+
+run_edit mesh-test '{"action":"preview","target":"probe/curvature-cube","selection":{"by":"curvature","min":1.5}}' "$WORK/sel-curvature.json"
+check "curvature selects closed high-curvature corners" "$WORK/sel-curvature.json.res" '
+  expect(.ok == true and .selection == {by:"curvature",min:1.5}; "envelope") |
+  expect(.summary.vertices == {selected:8,total:8}; "vertices") |
+  expect(.summary.edges == {selected:12,total:12}; "edges") |
+  expect(.summary.faces == {selected:6,total:6}; "faces")
+'
+
+run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":{"by":"length","min":0.19,"max":0.21}}' "$WORK/sel-length.json"
+check "length selects edges in world metres" "$WORK/sel-length.json.res" '
+  expect(.ok == true and .selection == {by:"length",min:0.19,max:0.21}; "envelope") |
+  expect(.summary.vertices == {selected:6,total:6}; "vertices") |
+  expect(.summary.edges == {selected:7,total:7}; "edges") |
+  expect(.summary.faces == {selected:0,total:2}; "faces") |
+  expect(boundsNear(.summary.bounds; [0,0.8,0]; [0.4,0.8,0.2]; 1e-5); "bounds")
+'
+
+run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":{"by":"area","min":0.03}}' "$WORK/sel-area.json"
+check "area selects faces by world square metres" "$WORK/sel-area.json.res" '
+  expect(.ok == true and .selection == {by:"area",min:0.03}; "envelope") |
+  expect(.summary.vertices == {selected:6,total:6}; "vertices") |
+  expect(.summary.edges == {selected:7,total:7}; "edges") |
+  expect(.summary.faces == {selected:2,total:2}; "faces") |
+  expect(boundsNear(.summary.bounds; [0,0.8,0]; [0.4,0.8,0.2]; 1e-5); "bounds")
+'
+
+# ---------- combine, invert and saved selections: algebra before deriving edges/vertices ----------
+run_edit mesh-test '{"action":"preview","target":"enclosure/bracket","selection":{"by":"invert","selection":{"by":"material","material":"Steel"}}}' "$WORK/sel-invert-steel.json"
+check_two "invert Steel equals Copper face closure exactly" "$WORK/preview-copper.json.res" "$WORK/sel-invert-steel.json.res" '
+  ($a[0]) as $copper | ($b[0]) as $inverted |
+  expect($inverted.ok == true; "ok") |
+  expect($inverted.summary == $copper.summary and $inverted.samples == $copper.samples; "inverted closure mismatch") |
+  expect($inverted.selection == {by:"invert",selection:{by:"material",material:"Steel"}}; "descriptor")
+'
+
+run_edit mesh-test '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"difference","selections":[{"by":"area","min":0.07},{"by":"material","material":"Copper"}]}}' "$WORK/sel-difference.json"
+check "difference removes face before deriving edges and vertices" "$WORK/sel-difference.json.res" '
+  expect(.ok == true and .selection.op == "difference"; "envelope") |
+  expect(.summary.vertices == {selected:6,total:12}; "vertices") |
+  expect(.summary.edges == {selected:6,total:18}; "edges") |
+  expect(.summary.faces == {selected:1,total:8}; "faces") |
+  expect(boundsNear(.summary.bounds; [0.05,-0.2,0.1]; [0.3,0.2,0.1]; 1e-5); "bottom face bounds")
+'
+
+run_edit mesh-test '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"intersect","selections":[{"by":"material","material":"Steel"},{"by":"area","min":0.07}]}}' "$WORK/sel-intersect.json"
+check "intersect face selectors before closure" "$WORK/sel-intersect.json.res" '
+  expect(.ok == true and .selection.op == "intersect"; "envelope") |
+  expect(.summary.vertices == {selected:6,total:12}; "vertices") |
+  expect(.summary.edges == {selected:6,total:18}; "edges") |
+  expect(.summary.faces == {selected:1,total:8}; "faces") |
+  expect(boundsNear(.summary.bounds; [0.05,-0.2,0.1]; [0.3,0.2,0.1]; 1e-5); "bottom face bounds")
+'
+
+run_edit mesh-test '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"union","selections":[{"by":"length","max":0.12},{"by":"length","min":0.3}]}}' "$WORK/sel-union-edges.json"
+check "union edge selectors" "$WORK/sel-union-edges.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.vertices == {selected:8,total:12}; "vertices") |
+  expect(.summary.edges == {selected:4,total:18}; "edges") |
+  expect(.summary.faces == {selected:0,total:8}; "faces")
+'
+
 # ---------- validation and guard failures do not mutate the scene ----------
 expect_error "inset missing thickness" INVALID_OPTION '{"action":"inset","target":"enclosure/bracket","selection":{"by":"material","material":"Copper"}}'
 expect_error "inset zero thickness" INVALID_OPTION '{"action":"inset","target":"enclosure/bracket","selection":{"by":"material","material":"Copper"},"thickness":0}'
@@ -269,12 +417,79 @@ expect_error "material unknown key" INVALID_PARAMS '{"action":"preview","target"
 expect_error "material missing name" EMPTY_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"material","material":"Brass"}}'
 expect_error "material missing slot" EMPTY_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"material","material":4}}'
 expect_error "inset needs faces" SELECTION_NOT_APPLICABLE '{"action":"inset","target":"enclosure/bracket","selection":{"by":"edge_angle","min_degrees":30},"thickness":0.01}'
-expect_error "inset rejects nonuniform transform" UNSUPPORTED_INSET_TRANSFORM '{"action":"inset","target":"enclosure/squashed","selection":{"by":"part"},"thickness":0.01}'
+expect_error "inset rejects nonuniform transform" UNSUPPORTED_INSET_TRANSFORM '{"action":"inset","target":"enclosure/squashed","selection":{"by":"part"},"thickness":0.01,"depth":-0.01}'
+expect_error "inset rejects closed zero-depth region" INVALID_OPTION '{"action":"inset","target":"probe/primitive-cube","thickness":0.02,"depth":0,"individual":false}'
+expect_error "inset rejects shared closed region before copy-on-write" INVALID_OPTION '{"action":"inset","target":"probe/shared-noop","thickness":0.02,"depth":0,"individual":false}'
+expect_error "boundary unknown key" INVALID_PARAMS '{"action":"preview","target":"probe/open-sheet","selection":{"by":"boundary","min":1}}'
+expect_error "curvature needs threshold" INVALID_SELECTION '{"action":"preview","target":"probe/curvature-cube","selection":{"by":"curvature"}}'
+expect_error "length negative threshold" INVALID_SELECTION '{"action":"preview","target":"probe/open-sheet","selection":{"by":"length","min":-0.1}}'
+expect_error "area min exceeds max" INVALID_SELECTION '{"action":"preview","target":"probe/open-sheet","selection":{"by":"area","min":0.5,"max":0.1}}'
+expect_error "combine bad op" INVALID_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"xor","selections":[{"by":"material","material":"Steel"},{"by":"material","material":"Copper"}]}}'
+expect_error "combine needs two selectors" INVALID_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"union","selections":[{"by":"material","material":"Steel"}]}}'
+expect_error "combine rejects mixed domains" INVALID_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"combine","op":"union","selections":[{"by":"material","material":"Steel"},{"by":"length","min":0.1}]}}'
+expect_error "invert missing child" INVALID_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"invert"}}'
+expect_error "saved empty name" INVALID_SELECTION '{"action":"preview","target":"enclosure/bracket","selection":{"by":"saved","name":""}}'
+expect_error "saved selection missing" SAVED_SELECTION_NOT_FOUND '{"action":"preview","target":"enclosure/bracket","selection":{"by":"saved","name":"missing"}}'
+expect_error "save_selection missing selection" INVALID_SELECTION '{"action":"save_selection","target":"enclosure/bracket","name":"x"}'
+expect_error "save_selection bad name" INVALID_OPTION '{"action":"save_selection","target":"enclosure/bracket","name":"","selection":{"by":"part"}}'
+expect_error "zero-scale preview rejected" INVALID_TARGET '{"action":"preview","target":"probe/zero-scale","selection":{"by":"part"}}'
+expect_error "zero-scale transform rejected" INVALID_TARGET '{"action":"transform","target":"probe/zero-scale","translate":[0,0,1]}'
+expect_error "zero-scale bevel rejected" INVALID_TARGET '{"action":"bevel","target":"probe/zero-scale","width":0.01}'
+expect_error "zero-scale inset rejected" INVALID_TARGET '{"action":"inset","target":"probe/zero-scale","thickness":0.01}'
+expect_error "zero-scale mirror rejected" INVALID_TARGET '{"action":"mirror","target":"probe/zero-scale","plane":{"normal":[1,0,0]}}'
+expect_error "zero-scale save_selection rejected" INVALID_TARGET '{"action":"save_selection","target":"probe/zero-scale","name":"x","selection":{"by":"part"}}'
+
+run_edit mesh-test '{"action":"preview","target":"probe/zero-scale","selection":{"by":"part"}}' "$WORK/zero-scale.json"
+check "zero-scale error is unified and actionable" "$WORK/zero-scale.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "INVALID_TARGET"; "envelope") |
+  expect(.error.details.zero_scale_axes == ["Y"]; "axis details") |
+  expect(.error.message | test("zero scale") and test("local axis Y"); "message names zero scale axis") |
+  expect(.error.hint | test("nonzero") and test("X, Y and Z"); "hint")
+'
 
 snapshot_unchanged mesh-test base "previews or rejected inputs changed the scene"
 run_script mesh-test "$WORK/state.js" '{}' "$WORK/state1.json"
 check_two "previews or rejected inputs changed object/selection state" "$WORK/state0.json.res" "$WORK/state1.json.res" '
   expect($b[0] == $a[0]; "state changed")
+'
+run_script mesh-test "$WORK/shared-state.js" '{}' "$WORK/shared1.json"
+check_two "rejected closed inset did not copy or modify mesh data" "$WORK/shared0.json.res" "$WORK/shared1.json.res" '
+  expect($b[0] == $a[0]; "shared mesh or primitive cube data changed") |
+  expect($b[0].shared == true and $b[0].users == 2; "shared mesh copied")
+'
+
+# ---------- adjacent quad inset: region vs individual stays explicit ----------
+run_edit mesh-test '{"action":"inset","target":"probe/adj-region","selection":{"by":"part"},"thickness":0.02,"depth":0,"individual":false}' "$WORK/adj-region-inset.json"
+check "adjacent quads inset as one region" "$WORK/adj-region-inset.json.res" '
+  expect(.ok == true and .result.individual == false; "envelope") |
+  expect(.result.after.vertices == 12 and .result.after.edges == 19 and .result.after.faces == 8; "region topology") |
+  expect(near(.result.after.bounds.min[1]; 0.9; 1e-5) and near(.result.after.bounds.max[1]; 0.9; 1e-5); "plane preserved")
+'
+run_edit mesh-test '{"action":"inset","target":"probe/adj-ind","selection":{"by":"part"},"thickness":0.02,"depth":0,"individual":true}' "$WORK/adj-ind-inset.json"
+check "adjacent quads inset per face" "$WORK/adj-ind-inset.json.res" '
+  expect(.ok == true and .result.individual == true; "envelope") |
+  expect(.result.after.vertices == 14 and .result.after.edges == 23 and .result.after.faces == 10; "individual topology") |
+  expect(near(.result.after.bounds.min[1]; 1.0; 1e-5) and near(.result.after.bounds.max[1]; 1.0; 1e-5); "plane preserved")
+'
+
+# ---------- saved selections persist selector definitions and resolve recursively ----------
+run_edit mesh-test '{"action":"save_selection","target":"enclosure/bracket","name":"non-steel","selection":{"by":"invert","selection":{"by":"material","material":"Steel"}}}' "$WORK/save-non-steel.json"
+check "save_selection stores normalized selector" "$WORK/save-non-steel.json.res" '
+  expect(.ok == true and .action == "save_selection" and .changed == true; "envelope") |
+  expect(.result.name == "non-steel" and .result.saved == ["non-steel"]; "stored name") |
+  expect(.result.selection == {by:"invert",selection:{by:"material",material:"Steel"}}; "stored selector") |
+  expect(.summary.vertices == {selected:6,total:12} and .summary.faces == {selected:1,total:8}; "resolved summary")
+'
+run_edit mesh-test '{"action":"preview","target":"enclosure/bracket","selection":{"by":"saved","name":"non-steel"}}' "$WORK/preview-saved.json"
+check_two "saved non-steel resolves exactly like Copper" "$WORK/preview-copper.json.res" "$WORK/preview-saved.json.res" '
+  ($a[0]) as $copper | ($b[0]) as $saved |
+  expect($saved.ok == true and $saved.selection == {by:"saved",name:"non-steel"}; "saved descriptor") |
+  expect($saved.summary == $copper.summary and $saved.samples == $copper.samples; "saved summary")
+'
+run_edit mesh-test '{"action":"save_selection","target":"enclosure/bracket","name":"steel-again","selection":{"by":"invert","selection":{"by":"saved","name":"non-steel"}}}' "$WORK/save-steel-again.json"
+check "nested saved selection resolves" "$WORK/save-steel-again.json.res" '
+  expect(.ok == true and .result.saved == ["non-steel","steel-again"]; "saved list") |
+  expect(.summary.vertices == {selected:12,total:12} and .summary.edges == {selected:18,total:18} and .summary.faces == {selected:7,total:8}; "Steel closure")
 '
 
 # ---------- inset on the material-selected face, verified in world metres ----------

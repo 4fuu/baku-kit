@@ -36,8 +36,9 @@
 // Previews and rejected inputs never mutate the scene or selection state.
 
 const MAX_SAMPLES = 8;
+const MAX_SELECTION_DEPTH = 32;
 const EPSILON = 1e-9;
-const ACTIONS = ["preview", "transform", "bevel", "extrude", "mirror", "boolean", "inset"];
+const ACTIONS = ["preview", "transform", "bevel", "extrude", "mirror", "boolean", "inset", "save_selection"];
 const ALLOWED_KEYS = {
   preview: ["action", "target", "selection"],
   transform: ["action", "target", "selection", "translate", "rotate", "scale", "pivot"],
@@ -46,6 +47,7 @@ const ALLOWED_KEYS = {
   mirror: ["action", "target", "selection", "plane", "duplicate"],
   boolean: ["action", "target", "selection", "operand", "operation"],
   inset: ["action", "target", "selection", "thickness", "depth", "individual"],
+  save_selection: ["action", "target", "name", "selection"],
 };
 
 const clean = (value) => (value === 0 ? 0 : value);
@@ -187,6 +189,31 @@ function readMatrixProperty(mw) {
 
 function readMatrix4(ob) {
   return readMatrixProperty(ob.matrix_world);
+}
+
+function zeroScaleAxes(rawM) {
+  const cols = [
+    [rawM[0], rawM[4], rawM[8]],
+    [rawM[1], rawM[5], rawM[9]],
+    [rawM[2], rawM[6], rawM[10]],
+  ];
+  const axes = [];
+  for (let i = 0; i < 3; i++) {
+    const len = Math.sqrt(cols[i][0] * cols[i][0] + cols[i][1] * cols[i][1] + cols[i][2] * cols[i][2]);
+    if (!(len > 1e-12)) axes.push("XYZ"[i]);
+  }
+  return axes;
+}
+
+function faceRegionHasBoundary(g, adjacency, faceIndices) {
+  const selected = new Uint8Array(g.nf);
+  for (const fi of faceIndices) selected[fi] = 1;
+  for (let ei = 0; ei < g.ne; ei++) {
+    let count = 0;
+    for (const fi of adjacency.edgeFaces[ei]) if (selected[fi]) count++;
+    if (count === 1) return true;
+  }
+  return false;
 }
 
 function isTrsLinear(m) {
@@ -418,13 +445,61 @@ function validateSpace(raw) {
   return { error: { code: "INVALID_SELECTION", message: "selection space must be 'world' or 'local'", hint: "Omit space for world coordinates in metres, or pass 'local'" } };
 }
 
-function validateSelection(raw) {
-  if (!isObj(raw)) {
-    return { error: { code: "INVALID_SELECTION", message: "selection must be an object with a string by field", hint: "Use {by:'part'}, region, normal, edge_angle, connectivity or material" } };
+function validateSelectionName(raw, label) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 64 || /[\u0000-\u001f]/.test(raw)) {
+    return {
+      error: {
+        code: "INVALID_SELECTION",
+        message: label + " must be a nonempty string of at most 64 characters without control characters",
+        hint: "Pass a short selection name such as 'non-steel'",
+      },
+    };
   }
+  return { name: raw };
+}
+
+function validateThresholdSelector(raw) {
+  const hasMin = raw.min !== undefined;
+  const hasMax = raw.max !== undefined;
+  if (!hasMin && !hasMax) {
+    return {
+      error: {
+        code: "INVALID_SELECTION",
+        message: raw.by + " selection requires min and/or max",
+        hint: "Pass a nonnegative min, max, or both",
+      },
+    };
+  }
+  if (hasMin && (!isNum(raw.min) || raw.min < 0)) {
+    return { error: { code: "INVALID_SELECTION", message: raw.by + " selection min must be a nonnegative finite number", hint: "Use world units for the threshold, or omit min" } };
+  }
+  if (hasMax && (!isNum(raw.max) || raw.max < 0)) {
+    return { error: { code: "INVALID_SELECTION", message: raw.by + " selection max must be a nonnegative finite number", hint: "Use world units for the threshold, or omit max" } };
+  }
+  if (hasMin && hasMax && raw.min > raw.max) {
+    return { error: { code: "INVALID_SELECTION", message: raw.by + " selection min exceeds max", hint: "Ensure min <= max" } };
+  }
+  const desc = { by: raw.by };
+  if (hasMin) desc.min = raw.min;
+  if (hasMax) desc.max = raw.max;
+  return { desc: desc };
+}
+
+function validateSelection(raw, depth) {
+  const level = depth === undefined ? 0 : depth;
+  if (level > MAX_SELECTION_DEPTH) {
+    return { error: { code: "INVALID_SELECTION", message: "selection nesting exceeds " + MAX_SELECTION_DEPTH + " levels", hint: "Flatten the combined or saved selections" } };
+  }
+  if (!isObj(raw)) {
+    return { error: { code: "INVALID_SELECTION", message: "selection must be an object with a string by field", hint: "Use {by:'part'}, region, normal, edge_angle, connectivity, material, boundary, curvature, length, area, edge_ring, combine, invert or saved" } };
+  }
+  const kinds = [
+    "part", "region", "normal", "edge_angle", "connectivity", "material",
+    "boundary", "curvature", "length", "area", "edge_ring", "combine", "invert", "saved",
+  ];
   const by = raw.by;
-  if (typeof by !== "string" || ["part", "region", "normal", "edge_angle", "connectivity", "material"].indexOf(by) === -1) {
-    return { error: { code: "INVALID_SELECTION", message: "unknown selection kind '" + String(by) + "'", hint: "Use by: part, region, normal, edge_angle, connectivity or material" } };
+  if (typeof by !== "string" || kinds.indexOf(by) === -1) {
+    return { error: { code: "INVALID_SELECTION", message: "unknown selection kind '" + String(by) + "'", hint: "Use by: part, region, normal, edge_angle, connectivity, material, boundary, curvature, length, area, edge_ring, combine, invert or saved" } };
   }
   const fields = {
     part: ["by"],
@@ -433,11 +508,19 @@ function validateSelection(raw) {
     edge_angle: ["by", "min_degrees"],
     connectivity: ["by", "seed", "space", "max_seed_distance"],
     material: ["by", "material"],
+    boundary: ["by"],
+    curvature: ["by", "min", "max"],
+    length: ["by", "min", "max"],
+    area: ["by", "min", "max"],
+    edge_ring: ["by", "seed", "space", "max_seed_distance"],
+    combine: ["by", "op", "selections"],
+    invert: ["by", "selection"],
+    saved: ["by", "name"],
   };
   const unknown = checkKeys(raw, fields[by], "selection", "for " + by + " selection");
   if (unknown) return { error: unknown };
 
-  if (by === "part") return { desc: { by: "part" } };
+  if (by === "part" || by === "boundary") return { desc: { by: by } };
 
   if (by === "region") {
     if (!isVec3(raw.min) || !isVec3(raw.max)) {
@@ -493,21 +576,53 @@ function validateSelection(raw) {
     return { error: { code: "INVALID_SELECTION", message: "material selection requires a nonempty material slot name or integer slot index", hint: "Pass material:'Copper' for a slot name or material:1 for a zero-based slot index" } };
   }
 
-  if (!isVec3(raw.seed)) {
-    return { error: { code: "INVALID_SELECTION", message: "connectivity selection requires a finite seed [x,y,z] vector", hint: "Pass a point near a vertex of the connected island to select" } };
+  if (by === "curvature" || by === "length" || by === "area") {
+    return validateThresholdSelector(raw);
   }
-  const sp = validateSpace(raw.space);
-  if (sp.error) return sp;
-  let maxSeedDistance = null;
-  if (raw.max_seed_distance !== undefined) {
-    if (!isNum(raw.max_seed_distance) || raw.max_seed_distance <= 0) {
-      return { error: { code: "INVALID_SELECTION", message: "connectivity max_seed_distance must be a positive number", hint: "Omit max_seed_distance or pass a positive distance in metres" } };
+
+  if (by === "connectivity" || by === "edge_ring") {
+    if (!isVec3(raw.seed)) {
+      return { error: { code: "INVALID_SELECTION", message: by + " selection requires a finite seed [x,y,z] vector", hint: "Pass a point near a vertex or edge of the selection to select" } };
     }
-    maxSeedDistance = raw.max_seed_distance;
+    const sp = validateSpace(raw.space);
+    if (sp.error) return sp;
+    let maxSeedDistance = null;
+    if (raw.max_seed_distance !== undefined) {
+      if (!isNum(raw.max_seed_distance) || raw.max_seed_distance <= 0) {
+        return { error: { code: "INVALID_SELECTION", message: by + " max_seed_distance must be a positive number", hint: "Omit max_seed_distance or pass a positive distance in metres" } };
+      }
+      maxSeedDistance = raw.max_seed_distance;
+    }
+    const desc = { by: by, seed: copyVec3(raw.seed), space: sp.space };
+    if (maxSeedDistance !== null) desc.max_seed_distance = maxSeedDistance;
+    return { desc: desc };
   }
-  const desc = { by: "connectivity", seed: copyVec3(raw.seed), space: sp.space };
-  if (maxSeedDistance !== null) desc.max_seed_distance = maxSeedDistance;
-  return { desc: desc };
+
+  if (by === "combine") {
+    if (raw.op !== "union" && raw.op !== "intersect" && raw.op !== "difference") {
+      return { error: { code: "INVALID_SELECTION", message: "combine op must be union, intersect or difference", hint: "Use difference for first-minus-rest or union/intersect" } };
+    }
+    if (!Array.isArray(raw.selections) || raw.selections.length < 2 || raw.selections.length > 32) {
+      return { error: { code: "INVALID_SELECTION", message: "combine selections must be an array of 2 to 32 selectors", hint: "Pass selectors of one explicit domain (faces, edges or vertices)" } };
+    }
+    const selections = [];
+    for (const item of raw.selections) {
+      const checked = validateSelection(item, level + 1);
+      if (checked.error) return checked;
+      selections.push(checked.desc);
+    }
+    return { desc: { by: "combine", op: raw.op, selections: selections } };
+  }
+
+  if (by === "invert") {
+    const checked = validateSelection(raw.selection, level + 1);
+    if (checked.error) return checked;
+    return { desc: { by: "invert", selection: checked.desc } };
+  }
+
+  const name = validateSelectionName(raw.name, "saved selection name");
+  if (name.error) return name;
+  return { desc: { by: "saved", name: name.name } };
 }
 
 function materialSlotNames(ob) {
@@ -527,113 +642,247 @@ function materialSlotNames(ob) {
   return names;
 }
 
-function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, slotNames, invRawM) {
-  const verts = [];
-  const edges = [];
-  const faces = [];
-  let note = null;
+function faceWorldArea(g, fi, worldPts) {
+  const start = g.polyStart[fi], total = g.polyTotal[fi];
+  if (start < 0 || total < 3 || start + total > g.nl) return 0;
+  const first = g.loopVert[start];
+  const ax = worldPts[3 * first], ay = worldPts[3 * first + 1], az = worldPts[3 * first + 2];
+  let area = 0;
+  for (let k = 1; k < total - 1; k++) {
+    const vi = g.loopVert[start + k], wi = g.loopVert[start + k + 1];
+    const ux = worldPts[3 * vi] - ax, uy = worldPts[3 * vi + 1] - ay, uz = worldPts[3 * vi + 2] - az;
+    const vx = worldPts[3 * wi] - ax, vy = worldPts[3 * wi + 1] - ay, vz = worldPts[3 * wi + 2] - az;
+    const cx = uy * vz - uz * vy;
+    const cy = uz * vx - ux * vz;
+    const cz = ux * vy - uy * vx;
+    area += 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
+  }
+  return area;
+}
+
+function edgeWorldLength(g, ei, worldPts) {
+  const a = g.edgeVerts[2 * ei], b = g.edgeVerts[2 * ei + 1];
+  const dx = worldPts[3 * b] - worldPts[3 * a];
+  const dy = worldPts[3 * b + 1] - worldPts[3 * a + 1];
+  const dz = worldPts[3 * b + 2] - worldPts[3 * a + 2];
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+function domainCount(g, domain) {
+  return domain === "faces" ? g.nf : domain === "edges" ? g.ne : g.nv;
+}
+
+function selectionInRange(value, desc) {
+  if (desc.min !== undefined && value < desc.min - EPSILON) return false;
+  if (desc.max !== undefined && value > desc.max + EPSILON) return false;
+  return true;
+}
+
+function vertexAdjacency(g) {
+  const adj = new Array(g.nv);
+  for (let i = 0; i < g.nv; i++) adj[i] = [];
+  for (let ei = 0; ei < g.ne; ei++) {
+    const a = g.edgeVerts[2 * ei], b = g.edgeVerts[2 * ei + 1];
+    adj[a].push(b);
+    adj[b].push(a);
+  }
+  return adj;
+}
+
+function vertexCurvatures(ctx) {
+  if (ctx.curvature !== null) return ctx.curvature;
+  const g = ctx.g, worldPts = ctx.worldPts, adjacency = ctx.adjacency;
+  const angleSum = new Float64Array(g.nv);
+  const areaWeighted = new Float64Array(g.nv);
+  const faceCount = new Int32Array(g.nv);
+  const ineligible = new Uint8Array(g.nv);
+  for (let fi = 0; fi < g.nf; fi++) {
+    const start = g.polyStart[fi], total = g.polyTotal[fi];
+    if (start < 0 || total < 3 || start + total > g.nl) continue;
+    const area = faceWorldArea(g, fi, worldPts);
+    if (!(area > 1e-18)) {
+      for (let k = 0; k < total; k++) ineligible[g.loopVert[start + k]] = 1;
+      continue;
+    }
+    for (let k = 0; k < total; k++) {
+      const vi = g.loopVert[start + k];
+      const pi = g.loopVert[start + ((k + total - 1) % total)];
+      const ni = g.loopVert[start + ((k + 1) % total)];
+      faceCount[vi]++;
+      const ax = worldPts[3 * pi] - worldPts[3 * vi];
+      const ay = worldPts[3 * pi + 1] - worldPts[3 * vi + 1];
+      const az = worldPts[3 * pi + 2] - worldPts[3 * vi + 2];
+      const bx = worldPts[3 * ni] - worldPts[3 * vi];
+      const by = worldPts[3 * ni + 1] - worldPts[3 * vi + 1];
+      const bz = worldPts[3 * ni + 2] - worldPts[3 * vi + 2];
+      const la = Math.sqrt(ax * ax + ay * ay + az * az);
+      const lb = Math.sqrt(bx * bx + by * by + bz * bz);
+      if (!(la > 1e-12) || !(lb > 1e-12)) {
+        ineligible[vi] = 1;
+        continue;
+      }
+      let cos = (ax * bx + ay * by + az * bz) / (la * lb);
+      if (cos > 1) cos = 1;
+      if (cos < -1) cos = -1;
+      const angle = Math.acos(cos);
+      angleSum[vi] += angle;
+      areaWeighted[vi] += (area * angle) / (2 * Math.PI);
+    }
+  }
+  for (let ei = 0; ei < g.ne; ei++) {
+    if (adjacency.edgeFaces[ei].length === 2) continue;
+    ineligible[g.edgeVerts[2 * ei]] = 1;
+    ineligible[g.edgeVerts[2 * ei + 1]] = 1;
+  }
+  const curvature = new Float64Array(g.nv);
+  for (let i = 0; i < g.nv; i++) {
+    if (ineligible[i] || faceCount[i] < 3 || !(areaWeighted[i] > 1e-18)) {
+      curvature[i] = -1;
+      continue;
+    }
+    curvature[i] = Math.abs(2 * Math.PI - angleSum[i]) / areaWeighted[i];
+  }
+  ctx.curvature = curvature;
+  return curvature;
+}
+
+function readSavedSelections(target) {
+  const raw = target["bk_selections"];
+  if (raw === undefined || raw === null || raw === "") return { selections: {} };
+  if (typeof raw !== "string") {
+    return { error: { code: "INVALID_TARGET", message: "saved selection data on target is not a JSON string", hint: "Re-save named selections on this part" } };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isObj(parsed)) throw new Error("not an object");
+    return { selections: parsed };
+  } catch (error) {
+    return { error: { code: "INVALID_TARGET", message: "saved selection data on target is not valid JSON", hint: "Re-save named selections on this part" } };
+  }
+}
+
+function faceOppositeEdge(g, adjacency, fi, ei) {
+  const start = g.polyStart[fi], total = g.polyTotal[fi];
+  if (start < 0 || total !== 4 || start + total > g.nl) return null;
+  for (let k = 0; k < 4; k++) {
+    const a = g.loopVert[start + k];
+    const b = g.loopVert[start + ((k + 1) % 4)];
+    if (adjacency.edgeMap.get(edgeKey(a, b)) !== ei) continue;
+    const c = g.loopVert[start + ((k + 2) % 4)];
+    const d = g.loopVert[start + ((k + 3) % 4)];
+    const opposite = adjacency.edgeMap.get(edgeKey(c, d));
+    return opposite === undefined ? null : opposite;
+  }
+  return null;
+}
+
+function nearestEdgeToSeed(ctx, desc) {
+  const g = ctx.g;
+  if (g.ne === 0) return { note: "target mesh has no edges" };
+  let best = -1, bestD2 = Infinity;
+  for (let ei = 0; ei < g.ne; ei++) {
+    const a = g.edgeVerts[2 * ei], b = g.edgeVerts[2 * ei + 1];
+    let ax, ay, az, bx, by, bz;
+    if (desc.space === "world") {
+      ax = ctx.worldPts[3 * a]; ay = ctx.worldPts[3 * a + 1]; az = ctx.worldPts[3 * a + 2];
+      bx = ctx.worldPts[3 * b]; by = ctx.worldPts[3 * b + 1]; bz = ctx.worldPts[3 * b + 2];
+    } else {
+      ax = g.co[3 * a] * ctx.scale; ay = g.co[3 * a + 1] * ctx.scale; az = g.co[3 * a + 2] * ctx.scale;
+      bx = g.co[3 * b] * ctx.scale; by = g.co[3 * b + 1] * ctx.scale; bz = g.co[3 * b + 2] * ctx.scale;
+    }
+    const dx = bx - ax, dy = by - ay, dz = bz - az;
+    const len2 = dx * dx + dy * dy + dz * dz;
+    let t = 0;
+    if (len2 > 1e-24) {
+      t = ((desc.seed[0] - ax) * dx + (desc.seed[1] - ay) * dy + (desc.seed[2] - az) * dz) / len2;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+    }
+    const px = ax + dx * t - desc.seed[0];
+    const py = ay + dy * t - desc.seed[1];
+    const pz = az + dz * t - desc.seed[2];
+    const d2 = px * px + py * py + pz * pz;
+    if (d2 < bestD2) { bestD2 = d2; best = ei; }
+  }
+  if (desc.max_seed_distance !== undefined && Math.sqrt(bestD2) > desc.max_seed_distance + EPSILON) {
+    return { note: "nearest edge " + best + " is " + Math.sqrt(bestD2) + " m from the seed" };
+  }
+  return { edge: best };
+}
+
+function resolveExplicitSelection(ctx, desc, stack) {
+  const g = ctx.g;
+  const empty = (domain, note) => ({ domain: domain, indices: [], note: note === undefined ? null : note });
+  let domain, indices, note;
 
   if (desc.by === "part") {
-    for (let i = 0; i < g.nv; i++) verts.push(i);
-    for (let i = 0; i < g.ne; i++) edges.push(i);
-    for (let i = 0; i < g.nf; i++) faces.push(i);
-    return { verts: verts, edges: edges, faces: faces, note: note };
+    domain = g.nf > 0 ? "faces" : g.ne > 0 ? "edges" : "verts";
+    indices = [];
+    for (let i = 0; i < domainCount(g, domain); i++) indices.push(i);
+    return { domain: domain, indices: indices, note: null };
   }
 
   if (desc.by === "region") {
-    const selected = new Uint8Array(g.nv);
+    indices = [];
     for (let i = 0; i < g.nv; i++) {
       let px, py, pz;
       if (desc.space === "world") {
-        px = worldPts[3 * i]; py = worldPts[3 * i + 1]; pz = worldPts[3 * i + 2];
+        px = ctx.worldPts[3 * i]; py = ctx.worldPts[3 * i + 1]; pz = ctx.worldPts[3 * i + 2];
       } else {
-        px = g.co[3 * i] * scale; py = g.co[3 * i + 1] * scale; pz = g.co[3 * i + 2] * scale;
+        px = g.co[3 * i] * ctx.scale; py = g.co[3 * i + 1] * ctx.scale; pz = g.co[3 * i + 2] * ctx.scale;
       }
       if (
         px >= desc.min[0] - EPSILON && px <= desc.max[0] + EPSILON &&
         py >= desc.min[1] - EPSILON && py <= desc.max[1] + EPSILON &&
         pz >= desc.min[2] - EPSILON && pz <= desc.max[2] + EPSILON
-      ) {
-        selected[i] = 1;
-        verts.push(i);
-      }
+      ) indices.push(i);
     }
-    for (let ei = 0; ei < g.ne; ei++) {
-      if (selected[g.edgeVerts[2 * ei]] && selected[g.edgeVerts[2 * ei + 1]]) edges.push(ei);
-    }
-    for (let fi = 0; fi < g.nf; fi++) {
-      const start = g.polyStart[fi], total = g.polyTotal[fi];
-      if (start < 0 || total <= 0 || start + total > g.nl) continue;
-      let ok = true;
-      for (let k = 0; k < total; k++) {
-        if (!selected[g.loopVert[start + k]]) { ok = false; break; }
-      }
-      if (ok) faces.push(fi);
-    }
-    return { verts: verts, edges: edges, faces: faces, note: note };
+    return { domain: "verts", indices: indices, note: null };
   }
 
   if (desc.by === "normal") {
-    const vset = new Uint8Array(g.nv);
-    const eset = new Uint8Array(g.ne);
+    indices = [];
     for (let fi = 0; fi < g.nf; fi++) {
-      const n = normals[fi];
+      const n = ctx.normals[fi];
       if (n === null) continue;
       let nx = n[0], ny = n[1], nz = n[2];
       if (desc.space === "world") {
-        if (invRawM === null) continue;
-        const tx = invRawM[0] * nx + invRawM[4] * ny + invRawM[8] * nz;
-        const ty = invRawM[1] * nx + invRawM[5] * ny + invRawM[9] * nz;
-        const tz = invRawM[2] * nx + invRawM[6] * ny + invRawM[10] * nz;
+        if (ctx.invRawM === null) continue;
+        const m = ctx.invRawM;
+        const tx = m[0] * nx + m[4] * ny + m[8] * nz;
+        const ty = m[1] * nx + m[5] * ny + m[9] * nz;
+        const tz = m[2] * nx + m[6] * ny + m[10] * nz;
         const len = Math.sqrt(tx * tx + ty * ty + tz * tz);
         if (!Number.isFinite(len) || len < 1e-12) continue;
         nx = tx / len; ny = ty / len; nz = tz / len;
       }
       const dot = nx * desc.normal[0] + ny * desc.normal[1] + nz * desc.normal[2];
-      if (dot < desc.min_dot - EPSILON) continue;
-      faces.push(fi);
-      const start = g.polyStart[fi], total = g.polyTotal[fi];
-      if (start < 0 || total <= 0 || start + total > g.nl) continue;
-      for (let k = 0; k < total; k++) {
-        const a = g.loopVert[start + k];
-        const b = g.loopVert[start + ((k + 1) % total)];
-        vset[a] = 1;
-        if (a !== b) {
-          const ei = adjacency.edgeMap.get(edgeKey(a, b));
-          if (ei !== undefined) eset[ei] = 1;
-        }
-      }
+      if (dot >= desc.min_dot - EPSILON) indices.push(fi);
     }
-    for (let i = 0; i < g.nv; i++) if (vset[i]) verts.push(i);
-    for (let i = 0; i < g.ne; i++) if (eset[i]) edges.push(i);
-    return { verts: verts, edges: edges, faces: faces, note: note };
+    return { domain: "faces", indices: indices, note: null };
   }
 
   if (desc.by === "edge_angle") {
-    const vset = new Uint8Array(g.nv);
+    indices = [];
     for (let ei = 0; ei < g.ne; ei++) {
-      const adj = adjacency.edgeFaces[ei];
+      const adj = ctx.adjacency.edgeFaces[ei];
       if (adj.length !== 2) continue;
-      const n1 = normals[adj[0]], n2 = normals[adj[1]];
+      const n1 = ctx.normals[adj[0]], n2 = ctx.normals[adj[1]];
       if (n1 === null || n2 === null) continue;
       let dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2];
       if (dot > 1) dot = 1;
       if (dot < -1) dot = -1;
       const angle = (Math.acos(dot) * 180) / Math.PI;
-      if (angle < desc.min_degrees - 1e-6) continue;
-      edges.push(ei);
-      vset[g.edgeVerts[2 * ei]] = 1;
-      vset[g.edgeVerts[2 * ei + 1]] = 1;
+      if (angle >= desc.min_degrees - 1e-6) indices.push(ei);
     }
-    for (let i = 0; i < g.nv; i++) if (vset[i]) verts.push(i);
-    return { verts: verts, edges: edges, faces: faces, note: note };
+    return { domain: "edges", indices: indices, note: null };
   }
 
   if (desc.by === "material") {
-    const matchedSlots = new Uint8Array(slotNames.length);
+    const matchedSlots = new Uint8Array(ctx.slotNames.length);
     let foundSlot = false;
-    for (let slot = 0; slot < slotNames.length; slot++) {
-      const name = slotNames[slot];
+    for (let slot = 0; slot < ctx.slotNames.length; slot++) {
+      const name = ctx.slotNames[slot];
       if (name === null) continue;
       if ((typeof desc.material === "number" && desc.material === slot) || (typeof desc.material === "string" && desc.material === name)) {
         matchedSlots[slot] = 1;
@@ -644,13 +893,202 @@ function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, sl
       note = typeof desc.material === "number"
         ? "material slot " + desc.material + " is missing or has no material"
         : "no material slot uses '" + desc.material + "'";
-      return { verts: verts, edges: edges, faces: faces, note: note };
+      return empty("faces", note);
     }
-    const vset = new Uint8Array(g.nv);
-    const eset = new Uint8Array(g.ne);
+    indices = [];
     for (let fi = 0; fi < g.nf; fi++) {
       const slot = g.materialIndex[fi];
-      if (slot < 0 || slot >= matchedSlots.length || matchedSlots[slot] === 0) continue;
+      if (slot >= 0 && slot < matchedSlots.length && matchedSlots[slot] !== 0) indices.push(fi);
+    }
+    return { domain: "faces", indices: indices, note: null };
+  }
+
+  if (desc.by === "boundary") {
+    indices = [];
+    for (let ei = 0; ei < g.ne; ei++) {
+      if (ctx.adjacency.edgeFaces[ei].length === 1) indices.push(ei);
+    }
+    return { domain: "edges", indices: indices, note: null };
+  }
+
+  if (desc.by === "length") {
+    indices = [];
+    for (let ei = 0; ei < g.ne; ei++) {
+      if (selectionInRange(edgeWorldLength(g, ei, ctx.worldPts), desc)) indices.push(ei);
+    }
+    return { domain: "edges", indices: indices, note: null };
+  }
+
+  if (desc.by === "area") {
+    indices = [];
+    for (let fi = 0; fi < g.nf; fi++) {
+      if (selectionInRange(faceWorldArea(g, fi, ctx.worldPts), desc)) indices.push(fi);
+    }
+    return { domain: "faces", indices: indices, note: null };
+  }
+
+  if (desc.by === "curvature") {
+    const curvature = vertexCurvatures(ctx);
+    indices = [];
+    for (let i = 0; i < g.nv; i++) {
+      if (curvature[i] < 0) continue;
+      if (selectionInRange(curvature[i], desc)) indices.push(i);
+    }
+    return { domain: "verts", indices: indices, note: null };
+  }
+
+  if (desc.by === "connectivity") {
+    if (g.nv === 0) return empty("verts", "target mesh has no vertices");
+    let best = 0, bestD2 = Infinity;
+    for (let i = 0; i < g.nv; i++) {
+      let px, py, pz;
+      if (desc.space === "world") {
+        px = ctx.worldPts[3 * i]; py = ctx.worldPts[3 * i + 1]; pz = ctx.worldPts[3 * i + 2];
+      } else {
+        px = g.co[3 * i] * ctx.scale; py = g.co[3 * i + 1] * ctx.scale; pz = g.co[3 * i + 2] * ctx.scale;
+      }
+      const dx = px - desc.seed[0], dy = py - desc.seed[1], dz = pz - desc.seed[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) { bestD2 = d2; best = i; }
+    }
+    if (desc.max_seed_distance !== undefined && Math.sqrt(bestD2) > desc.max_seed_distance + EPSILON) {
+      return empty("verts", "nearest vertex " + best + " is " + Math.sqrt(bestD2) + " m from the seed");
+    }
+    if (ctx.vertexAdj === null) ctx.vertexAdj = vertexAdjacency(g);
+    const adj = ctx.vertexAdj;
+    const visited = new Uint8Array(g.nv);
+    const queue = new Int32Array(g.nv);
+    let head = 0, tail = 0;
+    queue[tail++] = best;
+    visited[best] = 1;
+    while (head < tail) {
+      const cur = queue[head++];
+      for (const next of adj[cur]) {
+        if (!visited[next]) {
+          visited[next] = 1;
+          queue[tail++] = next;
+        }
+      }
+    }
+    indices = [];
+    for (let i = 0; i < g.nv; i++) if (visited[i]) indices.push(i);
+    return { domain: "verts", indices: indices, note: null };
+  }
+
+  if (desc.by === "edge_ring") {
+    const seedFound = nearestEdgeToSeed(ctx, desc);
+    if (seedFound.note) return empty("edges", seedFound.note);
+    const visited = new Uint8Array(g.ne);
+    const queue = new Int32Array(g.ne);
+    let head = 0, tail = 0;
+    queue[tail++] = seedFound.edge;
+    visited[seedFound.edge] = 1;
+    while (head < tail) {
+      const ei = queue[head++];
+      for (const fi of ctx.adjacency.edgeFaces[ei]) {
+        const opposite = faceOppositeEdge(g, ctx.adjacency, fi, ei);
+        if (opposite !== null && !visited[opposite]) {
+          visited[opposite] = 1;
+          queue[tail++] = opposite;
+        }
+      }
+    }
+    indices = [];
+    for (let ei = 0; ei < g.ne; ei++) if (visited[ei]) indices.push(ei);
+    return { domain: "edges", indices: indices, note: null };
+  }
+
+  if (desc.by === "combine") {
+    const parts = [];
+    let common = null;
+    for (const child of desc.selections) {
+      const resolved = resolveExplicitSelection(ctx, child, stack);
+      if (resolved.error) return resolved;
+      if (common === null) common = resolved.domain;
+      else if (resolved.domain !== common) {
+        return {
+          error: {
+            code: "INVALID_SELECTION",
+            message: "combine " + desc.op + " requires all selections to share one explicit domain; got " + common + " and " + resolved.domain,
+            hint: "Combine faces with faces, edges with edges, or vertices with vertices before deriving lower-dimensional geometry",
+          },
+        };
+      }
+      parts.push(resolved.indices);
+    }
+    const bits = new Uint8Array(domainCount(g, common));
+    const first = parts[0];
+    if (desc.op === "union") {
+      for (const part of parts) for (const index of part) bits[index] = 1;
+    } else if (desc.op === "intersect") {
+      for (const index of first) bits[index] = 1;
+      for (let p = 1; p < parts.length; p++) {
+        const keep = new Uint8Array(bits.length);
+        for (const index of parts[p]) if (bits[index]) keep[index] = 1;
+        bits.set(keep);
+      }
+    } else {
+      for (const index of first) bits[index] = 1;
+      for (let p = 1; p < parts.length; p++) for (const index of parts[p]) bits[index] = 0;
+    }
+    indices = [];
+    for (let i = 0; i < bits.length; i++) if (bits[i]) indices.push(i);
+    return { domain: common, indices: indices, note: null };
+  }
+
+  if (desc.by === "invert") {
+    const child = resolveExplicitSelection(ctx, desc.selection, stack);
+    if (child.error) return child;
+    const bits = new Uint8Array(domainCount(g, child.domain));
+    bits.fill(1);
+    for (const index of child.indices) bits[index] = 0;
+    indices = [];
+    for (let i = 0; i < bits.length; i++) if (bits[i]) indices.push(i);
+    return { domain: child.domain, indices: indices, note: null };
+  }
+
+  if (desc.by === "saved") {
+    const saved = readSavedSelections(ctx.target);
+    if (saved.error) return saved;
+    if (!Object.prototype.hasOwnProperty.call(saved.selections, desc.name)) {
+      return {
+        error: {
+          code: "SAVED_SELECTION_NOT_FOUND",
+          message: "saved selection '" + desc.name + "' does not exist on target '" + ctx.target.name + "'",
+          hint: "Save it with action save_selection or use another name",
+        },
+      };
+    }
+    if (stack.indexOf(desc.name) !== -1) {
+      return {
+        error: {
+          code: "INVALID_SELECTION",
+          message: "saved selection cycle detected at '" + desc.name + "'",
+          hint: "Re-save the selection without referring back to itself",
+        },
+      };
+    }
+    const checked = validateSelection(saved.selections[desc.name]);
+    if (checked.error) {
+      return {
+        error: {
+          code: "INVALID_SELECTION",
+          message: "saved selection '" + desc.name + "' is invalid: " + checked.error.message,
+          hint: "Re-save '" + desc.name + "' with a valid selection",
+        },
+      };
+    }
+    return resolveExplicitSelection(ctx, checked.desc, stack.concat([desc.name]));
+  }
+
+  return { error: { code: "INVALID_SELECTION", message: "unhandled selection kind", hint: "Use a supported selection" } };
+}
+
+function expandExplicitSelection(g, domain, indices, adjacency) {
+  const verts = [], edges = [], faces = [];
+  if (domain === "faces") {
+    const vset = new Uint8Array(g.nv), eset = new Uint8Array(g.ne);
+    for (const fi of indices) {
       faces.push(fi);
       const start = g.polyStart[fi], total = g.polyTotal[fi];
       if (start < 0 || total <= 0 || start + total > g.nl) continue;
@@ -666,70 +1104,67 @@ function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, sl
     }
     for (let i = 0; i < g.nv; i++) if (vset[i]) verts.push(i);
     for (let i = 0; i < g.ne; i++) if (eset[i]) edges.push(i);
-    return { verts: verts, edges: edges, faces: faces, note: note };
+    return { verts: verts, edges: edges, faces: faces };
   }
-
-  if (g.nv === 0) {
-    note = "target mesh has no vertices";
-    return { verts: verts, edges: edges, faces: faces, note: note };
-  }
-  let best = 0;
-  let bestD2 = Infinity;
-  for (let i = 0; i < g.nv; i++) {
-    let px, py, pz;
-    if (desc.space === "world") {
-      px = worldPts[3 * i]; py = worldPts[3 * i + 1]; pz = worldPts[3 * i + 2];
-    } else {
-      px = g.co[3 * i] * scale; py = g.co[3 * i + 1] * scale; pz = g.co[3 * i + 2] * scale;
+  if (domain === "edges") {
+    const vset = new Uint8Array(g.nv);
+    for (const ei of indices) {
+      edges.push(ei);
+      vset[g.edgeVerts[2 * ei]] = 1;
+      vset[g.edgeVerts[2 * ei + 1]] = 1;
     }
-    const dx = px - desc.seed[0], dy = py - desc.seed[1], dz = pz - desc.seed[2];
-    const d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 < bestD2) { bestD2 = d2; best = i; }
+    for (let i = 0; i < g.nv; i++) if (vset[i]) verts.push(i);
+    return { verts: verts, edges: edges, faces: faces };
   }
-  if (desc.max_seed_distance !== undefined && Math.sqrt(bestD2) > desc.max_seed_distance + EPSILON) {
-    note = "nearest vertex " + best + " is " + Math.sqrt(bestD2) + " m from the seed";
-    return { verts: verts, edges: edges, faces: faces, note: note };
+  const vset = new Uint8Array(g.nv);
+  for (const vi of indices) {
+    verts.push(vi);
+    vset[vi] = 1;
   }
-  const adj = new Array(g.nv);
-  for (let i = 0; i < g.nv; i++) adj[i] = [];
   for (let ei = 0; ei < g.ne; ei++) {
-    const a = g.edgeVerts[2 * ei], b = g.edgeVerts[2 * ei + 1];
-    adj[a].push(b);
-    adj[b].push(a);
-  }
-  const visited = new Uint8Array(g.nv);
-  const queue = new Int32Array(g.nv);
-  let head = 0, tail = 0;
-  queue[tail++] = best;
-  visited[best] = 1;
-  while (head < tail) {
-    const cur = queue[head++];
-    for (const next of adj[cur]) {
-      if (!visited[next]) {
-        visited[next] = 1;
-        queue[tail++] = next;
-      }
-    }
-  }
-  for (let i = 0; i < g.nv; i++) if (visited[i]) verts.push(i);
-  for (let ei = 0; ei < g.ne; ei++) {
-    if (visited[g.edgeVerts[2 * ei]] && visited[g.edgeVerts[2 * ei + 1]]) edges.push(ei);
+    if (vset[g.edgeVerts[2 * ei]] && vset[g.edgeVerts[2 * ei + 1]]) edges.push(ei);
   }
   for (let fi = 0; fi < g.nf; fi++) {
     const start = g.polyStart[fi], total = g.polyTotal[fi];
     if (start < 0 || total <= 0 || start + total > g.nl) continue;
     let ok = true;
     for (let k = 0; k < total; k++) {
-      if (!visited[g.loopVert[start + k]]) { ok = false; break; }
+      if (!vset[g.loopVert[start + k]]) { ok = false; break; }
     }
     if (ok) faces.push(fi);
   }
-  return { verts: verts, edges: edges, faces: faces, note: note };
+  return { verts: verts, edges: edges, faces: faces };
+}
+
+function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, slotNames, invRawM, target) {
+  const ctx = {
+    g: g,
+    rawM: rawM,
+    scale: scale,
+    worldPts: worldPts,
+    normals: normals,
+    adjacency: adjacency,
+    slotNames: slotNames,
+    invRawM: invRawM,
+    target: target,
+    vertexAdj: null,
+    curvature: null,
+  };
+  const explicit = resolveExplicitSelection(ctx, desc, []);
+  if (explicit.error) return explicit;
+  const expanded = expandExplicitSelection(g, explicit.domain, explicit.indices, adjacency);
+  return {
+    verts: expanded.verts,
+    edges: expanded.edges,
+    faces: expanded.faces,
+    domain: explicit.domain,
+    note: explicit.note === undefined ? null : explicit.note,
+  };
 }
 
 function emptySelectionHint(desc, note) {
   if (note) {
-    if (desc.by === "connectivity") return note + "; move the seed closer or increase max_seed_distance";
+    if (desc.by === "connectivity" || desc.by === "edge_ring") return note + "; move the seed closer or increase max_seed_distance";
     if (desc.by === "material") return note + "; check the part's material slot names or zero-based slot indices";
     return note;
   }
@@ -737,7 +1172,15 @@ function emptySelectionHint(desc, note) {
   if (desc.by === "normal") return "Lower min_dot, adjust normal/space, or check that faces have valid normals";
   if (desc.by === "edge_angle") return "Lower min_degrees or choose a mesh with two-face edges at that angle";
   if (desc.by === "material") return "Check the part's material slot names or zero-based slot indices and ensure matching faces use that slot";
+  if (desc.by === "boundary") return "Mesh has no open boundary edges; boundary matches edges used by exactly one face";
+  if (desc.by === "length") return "Adjust min/max edge length thresholds in world metres or choose a mesh with longer edges";
+  if (desc.by === "area") return "Adjust min/max face area thresholds in world square metres or choose a mesh with larger faces";
+  if (desc.by === "curvature") return "Adjust min/max curvature thresholds in 1/m^2; boundary and non-manifold vertices are excluded";
+  if (desc.by === "edge_ring") return "Move the seed nearer an edge on a quad mesh, or increase max_seed_distance";
   if (desc.by === "connectivity") return "Move seed nearer a vertex of the island to select";
+  if (desc.by === "combine") return "Check each operand and the combine op; intersection or difference can produce an empty set";
+  if (desc.by === "invert") return "The inverted selection contains every element of its explicit domain";
+  if (desc.by === "saved") return "Check the saved selector and the current mesh";
   return "Target mesh is empty; choose a mesh with vertices";
 }
 
@@ -1200,7 +1643,7 @@ async function run() {
   }
   const action = input.action;
   if (typeof action !== "string" || ACTIONS.indexOf(action) === -1) {
-    return fail(typeof action === "string" ? action : null, "INVALID_PARAMS", "unknown or missing action '" + String(action) + "'", "Use action: preview, transform, bevel, extrude, mirror, boolean or inset");
+    return fail(typeof action === "string" ? action : null, "INVALID_PARAMS", "unknown or missing action '" + String(action) + "'", "Use action: preview, transform, bevel, extrude, mirror, boolean, inset or save_selection");
   }
   const unknown = checkKeys(input, ALLOWED_KEYS[action], "top-level", "for action " + action);
   if (unknown) return fail(action, unknown.code, unknown.message, unknown.hint);
@@ -1213,11 +1656,23 @@ async function run() {
   if (targetFound.error) return fail(action, targetFound.error.code, targetFound.error.message, targetFound.error.hint, targetFound.error.details);
   const target = targetFound.ob;
   const meta = targetInfo(target);
+  const rawM = readMatrix4(target);
+  const zeroAxes = zeroScaleAxes(rawM);
+  if (zeroAxes.length > 0) {
+    return fail(
+      action,
+      "INVALID_TARGET",
+      "target world transform has zero scale on local axis " + zeroAxes.join(", ") + "; selections and edits require nonzero scale on every local axis",
+      "Restore nonzero object and parent scale on X, Y and Z before selecting or editing",
+      { zero_scale_axes: zeroAxes },
+      meta
+    );
+  }
 
   let selDesc;
   const selectionProvided = input.selection !== undefined;
-  if (action === "extrude" && !selectionProvided) {
-    return fail(action, "INVALID_SELECTION", "extrude requires an explicit face selection", "Pass selection with by region, normal or connectivity covering at least one face", undefined, meta);
+  if ((action === "extrude" || action === "save_selection") && !selectionProvided) {
+    return fail(action, "INVALID_SELECTION", action + " requires an explicit selection", "Pass selection with a selector such as material, normal, region or part", undefined, meta);
   }
   if (action === "boolean") {
     if (selectionProvided) {
@@ -1268,15 +1723,19 @@ async function run() {
     const v = validateInset(input);
     if (v.error) return fail(action, v.error.code, v.error.message, v.error.hint, undefined, meta);
     options = v.options;
+  } else if (action === "save_selection") {
+    const v = validateSelectionName(input.name, "save_selection name");
+    if (v.error) return fail(action, "INVALID_OPTION", v.error.message, v.error.hint, undefined, meta);
+    options = { name: v.name };
   }
 
-  const rawM = readMatrix4(target);
   const invRawM = invertAffine(rawM);
   const g = readGeometry(target.data);
   const pts = worldPoints(g, rawM, scale);
   const adj = buildEdgeMapAndAdjacency(g);
   const normals = faceNormals(g);
-  const resolved = resolveSelection(g, rawM, scale, selDesc, pts, normals, adj, materialSlotNames(target), invRawM);
+  const resolved = resolveSelection(g, rawM, scale, selDesc, pts, normals, adj, materialSlotNames(target), invRawM, target);
+  if (resolved.error) return fail(action, resolved.error.code, resolved.error.message, resolved.error.hint, undefined, meta);
   const selectedTotal = resolved.verts.length + resolved.edges.length + resolved.faces.length;
   if (selectedTotal === 0) {
     return fail(action, "EMPTY_SELECTION", "selection " + selDesc.by + " matched no geometry on target '" + input.target + "'", emptySelectionHint(selDesc, resolved.note), undefined, meta);
@@ -1287,6 +1746,21 @@ async function run() {
 
   if (action === "preview") {
     return success(action, target, selDesc, summary, samples, undefined);
+  }
+
+  if (action === "save_selection") {
+    const saved = readSavedSelections(target);
+    if (saved.error) return fail(action, saved.error.code, saved.error.message, saved.error.hint, undefined, meta);
+    const next = {};
+    for (const key of Object.keys(saved.selections)) next[key] = saved.selections[key];
+    next[options.name] = selDesc;
+    target["bk_selections"] = JSON.stringify(next);
+    C.view_layer.update();
+    return success(action, target, selDesc, summary, samples, {
+      name: options.name,
+      selection: selDesc,
+      saved: Object.keys(next).sort(),
+    });
   }
 
   if (action === "transform") {
@@ -1547,6 +2021,16 @@ async function run() {
         "SELECTION_NOT_APPLICABLE",
         "inset selection matched " + resolved.verts.length + " vertices, " + resolved.edges.length + " edges and 0 faces on target '" + input.target + "'",
         "Choose a face-producing selection such as material, normal, connectivity or region",
+        undefined,
+        meta
+      );
+    }
+    if (!options.individual && options.depth === 0 && !faceRegionHasBoundary(g, adj, resolved.faces)) {
+      return fail(
+        action,
+        "INVALID_OPTION",
+        "inset with individual:false and depth 0 cannot change a face region with no boundary edges",
+        "Set individual:true to inset each face separately, or pass a nonzero depth; the target was not modified",
         undefined,
         meta
       );
