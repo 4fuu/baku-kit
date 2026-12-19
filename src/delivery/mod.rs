@@ -43,8 +43,9 @@ pub use freeze::{freeze_scene, FreezePackage, FreezeRequest, FreezeSource, FREEZ
 pub use pipeline::{deliver, DeliverRequest, DELIVERY_SCHEMA};
 #[allow(unused_imports)]
 pub use profiles::{
-    output_formats, profile_json, required_rules, DeliveryProfile, PrintValidationRequest,
-    PrintWallEvidence, PROFILE_SCHEMA,
+    output_formats, print_wall_effective_threshold_mm, profile_json, required_rules,
+    DeliveryProfile, PrintValidationRequest, PRINT_WALL_EFFECTIVE_MIN_MM,
+    PRINT_WALL_NOMINAL_MIN_MM, PRINT_WALL_NUMERIC_TOLERANCE_MM, PROFILE_SCHEMA,
 };
 
 use crate::runtime::commands::with_session;

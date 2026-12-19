@@ -10,18 +10,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::checks::{
     evaluate_checks, gate_json, CheckComparison, CheckContext, CheckMeasurement, CheckPlan,
     CheckRecord, CheckScope, CheckStatus, PlannedCheck, CHECK_PLAN_SCHEMA, POLICY_VERSION,
+    PRINT_WALL_VALIDATION_RULE,
 };
 use super::common::{
     delivery_action, now_unix_ms, open_blend, run_script, scene_inspection, start_fresh,
-    with_isolated, write_json, GLB_SCRIPT,
+    validation_action, with_isolated, write_json, GLB_SCRIPT,
 };
 use super::formats::{
     bounds_from_json, bounds_match, parse_glb, parse_stl, Bounds, GlbReport, StlReport,
 };
 use super::freeze::{freeze_scene, FreezeRequest, FreezeSource};
 use super::profiles::{
-    output_formats, profile_json, required_rules, DeliveryProfile, PrintValidationRequest,
-    PrintWallEvidence, MIB,
+    output_formats, print_wall_effective_threshold_mm, profile_json, required_rules,
+    DeliveryProfile, PrintValidationRequest, MIB, PRINT_WALL_NOMINAL_MIN_MM,
+    PRINT_WALL_NUMERIC_TOLERANCE_MM,
 };
 use super::sha256;
 
@@ -2126,7 +2128,7 @@ fn build_check_plan(
                     Some(0),
                     CheckScope::Artifact,
                     "mm",
-                    json!(1.0),
+                    json!(print_wall_effective_threshold_mm()),
                     CheckComparison::GreaterOrEqual,
                     Some("freeze"),
                     "stl_export"
@@ -2726,111 +2728,766 @@ fn add_realtime_budget_checks(
     Ok(())
 }
 
-fn collect_print_wall_evidence(request: &PrintValidationRequest) -> Option<PrintWallEvidence> {
-    // Integration point for the validation owner. The staged STL path and its
-    // independently verified digest are in `request`; no validator is linked in
-    // this crate yet, so wall thickness remains explicitly unmeasured.
-    let _ = request;
-    None
+fn run_print_wall_validation(
+    adapter_path: &Path,
+    staging: &Path,
+    request: &PrintValidationRequest,
+) -> Result<Value, BkError> {
+    let params = json!({
+        "op": "print_wall_thickness",
+        "path": request.stl_path,
+        "sha256": request.stl_sha256,
+        "threshold_mm": request.min_wall_mm,
+        "coverage_required": request.min_coverage_ratio,
+        "tolerance_mm": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+    });
+    let validation = with_isolated(adapter_path, |isolated| {
+        start_fresh(isolated)?;
+        validation_action(isolated, "x", staging, params)
+    })?;
+    if !validation.is_object() {
+        return Err(BkError::state(
+            "PRINT_VALIDATION_INVALID",
+            "validation.js print_wall_thickness returned a non-object result",
+        )
+        .details(json!({ "result": validation })));
+    }
+    Ok(validation)
+}
+
+fn validation_str(errors: &mut Vec<String>, value: &Value, expected: &str, label: &str) {
+    if value.as_str() != Some(expected) {
+        errors.push(format!("{label}: expected '{expected}', got {value}"));
+    }
+}
+
+fn validation_bool(errors: &mut Vec<String>, value: &Value, expected: bool, label: &str) {
+    if value.as_bool() != Some(expected) {
+        errors.push(format!("{label}: expected {expected}, got {value}"));
+    }
+}
+
+fn validation_u64(errors: &mut Vec<String>, value: &Value, label: &str) -> u64 {
+    match value.as_u64() {
+        Some(number) => number,
+        None => {
+            errors.push(format!("{label}: expected unsigned integer, got {value}"));
+            0
+        }
+    }
+}
+
+fn validation_f64(errors: &mut Vec<String>, value: &Value, label: &str) -> Option<f64> {
+    match value.as_f64() {
+        Some(number) if number.is_finite() => Some(number),
+        _ => {
+            errors.push(format!("{label}: expected finite number, got {value}"));
+            None
+        }
+    }
+}
+
+struct PrintWallAssessment {
+    passed: bool,
+    min_value: Value,
+    coverage_value: Value,
+    evidence: Value,
+    identity_errors: Vec<String>,
+    vetoes: Vec<String>,
+}
+
+fn assess_print_wall_validation(
+    request: &PrintValidationRequest,
+    raw_stl: &StlReport,
+    validation: &Value,
+    tolerance_mm: f64,
+) -> PrintWallAssessment {
+    let nominal = request.min_wall_mm;
+    let effective = print_wall_effective_threshold_mm();
+    let mut errors = Vec::new();
+    let mut vetoes = Vec::new();
+    if !validation.is_object() {
+        errors.push("validation result is not an object".into());
+    }
+    validation_str(
+        &mut errors,
+        &validation["schema"],
+        "baku-kit/validation/1",
+        "validation.schema",
+    );
+    validation_bool(&mut errors, &validation["ok"], true, "validation.ok");
+    validation_str(
+        &mut errors,
+        &validation["op"],
+        "print_wall_thickness",
+        "validation.op",
+    );
+    validation_bool(
+        &mut errors,
+        &validation["read_only"],
+        true,
+        "validation.read_only",
+    );
+    validation_bool(
+        &mut errors,
+        &validation["changed"],
+        false,
+        "validation.changed",
+    );
+    validation_str(
+        &mut errors,
+        &validation["rule"],
+        PRINT_WALL_VALIDATION_RULE,
+        "validation.rule",
+    );
+    validation_str(
+        &mut errors,
+        &validation["units"],
+        "millimeters",
+        "validation.units",
+    );
+    let js_passed_value = validation["passed"].as_bool();
+    if js_passed_value.is_none() {
+        errors.push("validation.passed: expected boolean".into());
+    }
+    let js_passed = js_passed_value.unwrap_or(false);
+    let scope = &validation["scope"];
+    validation_str(
+        &mut errors,
+        &scope["kind"],
+        "stl_file",
+        "validation.scope.kind",
+    );
+    validation_str(
+        &mut errors,
+        &scope["path"],
+        &request.stl_path,
+        "validation.scope.path",
+    );
+    validation_str(
+        &mut errors,
+        &scope["format"],
+        "binary_stl",
+        "validation.scope.format",
+    );
+    validation_str(
+        &mut errors,
+        &scope["units"],
+        "millimeters",
+        "validation.scope.units",
+    );
+    validation_str(&mut errors, &scope["axes"], "Z-up", "validation.scope.axes");
+    validation_str(
+        &mut errors,
+        &scope["stl_sha256"],
+        &request.stl_sha256,
+        "validation.scope.stl_sha256",
+    );
+    validation_u64(
+        &mut errors,
+        &scope["stl_bytes"],
+        "validation.scope.stl_bytes",
+    );
+    if scope["stl_bytes"].as_u64() != Some(request.stl_bytes) {
+        errors.push(format!(
+            "validation.scope.stl_bytes mismatch: expected {}",
+            request.stl_bytes
+        ));
+    }
+    let check = match validation["checks"].as_array() {
+        Some(checks) if checks.len() == 1 => &checks[0],
+        Some(checks) => {
+            errors.push(format!(
+                "validation.checks must contain exactly one record, got {}",
+                checks.len()
+            ));
+            checks.first().unwrap_or(&Value::Null)
+        }
+        None => {
+            errors.push("validation.checks is missing or not an array".into());
+            &Value::Null
+        }
+    };
+    validation_str(
+        &mut errors,
+        &check["rule"],
+        PRINT_WALL_VALIDATION_RULE,
+        "validation check.rule",
+    );
+    validation_str(
+        &mut errors,
+        &check["stage"],
+        "print-stl",
+        "validation check.stage",
+    );
+    if check.get("part").is_none_or(|part| !part.is_null()) {
+        errors.push("validation check.part must be null".into());
+    }
+    validation_str(&mut errors, &check["unit"], "mm", "validation check.unit");
+    validation_str(
+        &mut errors,
+        &check["severity"],
+        "required",
+        "validation check.severity",
+    );
+    if check["threshold"].as_f64() != Some(nominal) {
+        errors.push(format!(
+            "validation check.threshold mismatch: expected {nominal}"
+        ));
+    }
+    let check_status = check["status"].as_str().unwrap_or("");
+    if !matches!(check_status, "pass" | "fail") {
+        errors.push(format!(
+            "validation check.status must be pass or fail, got {check_status:?}"
+        ));
+    }
+    if (check_status == "pass") != js_passed {
+        errors.push("validation.passed disagrees with check.status".into());
+    }
+    let evidence = &check["evidence"];
+    validation_str(
+        &mut errors,
+        &evidence["schema"],
+        "bk.checks/1",
+        "validation evidence.schema",
+    );
+    validation_str(
+        &mut errors,
+        &evidence["rule"],
+        PRINT_WALL_VALIDATION_RULE,
+        "validation evidence.rule",
+    );
+    validation_str(
+        &mut errors,
+        &evidence["method"],
+        "deterministic_near_edge_adaptive_grid_inward_ray_v1",
+        "validation evidence.method",
+    );
+    validation_bool(
+        &mut errors,
+        &evidence["deterministic"],
+        true,
+        "validation evidence.deterministic",
+    );
+    if evidence["seed"].as_u64() != Some(0) {
+        errors.push("validation evidence.seed must be 0".into());
+    }
+    validation_str(
+        &mut errors,
+        &evidence["units"],
+        "millimeters",
+        "validation evidence.units",
+    );
+    validation_str(
+        &mut errors,
+        &evidence["axes"],
+        "Z-up",
+        "validation evidence.axes",
+    );
+    validation_str(
+        &mut errors,
+        &evidence["format"],
+        "binary_stl",
+        "validation evidence.format",
+    );
+    validation_str(
+        &mut errors,
+        &evidence["stl_sha256"],
+        &request.stl_sha256,
+        "validation evidence.stl_sha256",
+    );
+    if evidence["stl_bytes"].as_u64() != Some(request.stl_bytes) {
+        errors.push(format!(
+            "validation evidence.stl_bytes mismatch: expected {}",
+            request.stl_bytes
+        ));
+    }
+    validation_str(
+        &mut errors,
+        &evidence["stl_path"],
+        &request.stl_path,
+        "validation evidence.stl_path",
+    );
+    validation_bool(
+        &mut errors,
+        &evidence["input_sha256_match"],
+        true,
+        "validation evidence.input_sha256_match",
+    );
+    if evidence["threshold_mm"].as_f64() != Some(nominal)
+        || evidence["threshold"].as_f64() != Some(nominal)
+    {
+        errors.push(format!(
+            "validation evidence threshold mismatch: expected nominal {nominal}"
+        ));
+    }
+    if evidence["tolerance_mm"].as_f64() != Some(tolerance_mm)
+        || evidence["tolerance"].as_f64() != Some(tolerance_mm)
+    {
+        errors.push(format!(
+            "validation evidence tolerance mismatch: expected {tolerance_mm}"
+        ));
+    }
+    if evidence["coverage_required"].as_f64() != Some(request.min_coverage_ratio) {
+        errors.push(format!(
+            "validation evidence.coverage_required mismatch: expected {}",
+            request.min_coverage_ratio
+        ));
+    }
+    validation_bool(
+        &mut errors,
+        &evidence["global_lower_bound"],
+        false,
+        "validation evidence.global_lower_bound",
+    );
+
+    let total = validation_u64(
+        &mut errors,
+        &evidence["total_triangles"],
+        "validation evidence.total_triangles",
+    );
+    let sampled = validation_u64(
+        &mut errors,
+        &evidence["sampled_triangles"],
+        "validation evidence.sampled_triangles",
+    );
+    let unresolved = validation_u64(
+        &mut errors,
+        &evidence["unresolved_triangles"],
+        "validation evidence.unresolved_triangles",
+    );
+    let degenerate = validation_u64(
+        &mut errors,
+        &evidence["degenerate_triangles"],
+        "validation evidence.degenerate_triangles",
+    );
+    let no_hit = validation_u64(
+        &mut errors,
+        &evidence["no_hit_triangles"],
+        "validation evidence.no_hit_triangles",
+    );
+    let missing_count = validation_u64(
+        &mut errors,
+        &evidence["missing_count"],
+        "validation evidence.missing_count",
+    );
+    let boundary = validation_u64(
+        &mut errors,
+        &evidence["boundary_edges"],
+        "validation evidence.boundary_edges",
+    );
+    let non_manifold = validation_u64(
+        &mut errors,
+        &evidence["non_manifold_edges"],
+        "validation evidence.non_manifold_edges",
+    );
+    let inconsistent = validation_u64(
+        &mut errors,
+        &evidence["inconsistent_edges"],
+        "validation evidence.inconsistent_edges",
+    );
+    let self_intersections = validation_u64(
+        &mut errors,
+        &evidence["self_intersections"],
+        "validation evidence.self_intersections",
+    );
+    let self_complete = evidence["self_intersection_check_complete"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            errors
+                .push("validation evidence.self_intersection_check_complete is not boolean".into());
+            false
+        });
+    let topology_ok = evidence["closed_manifold"].as_bool().unwrap_or_else(|| {
+        errors.push("validation evidence.closed_manifold is not boolean".into());
+        false
+    });
+    let watertight = evidence["watertight_topology"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            errors.push("validation evidence.watertight_topology is not boolean".into());
+            false
+        });
+    let coverage_met = evidence["coverage_requirement_met"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            errors.push("validation evidence.coverage_requirement_met is not boolean".into());
+            false
+        });
+    let threshold_met = evidence["threshold_met"].as_bool().unwrap_or_else(|| {
+        errors.push("validation evidence.threshold_met is not boolean".into());
+        false
+    });
+    let signed_volume = validation_f64(
+        &mut errors,
+        &evidence["signed_volume_mm3"],
+        "validation evidence.signed_volume_mm3",
+    );
+    let orientation = evidence["orientation"].as_str().unwrap_or("");
+    if orientation.is_empty() {
+        errors.push("validation evidence.orientation is missing".into());
+    }
+    let min_value = evidence
+        .get("min_sampled_wall_mm")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let min = match &min_value {
+        Value::Null => None,
+        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
+        _ => None,
+    };
+    if !min_value.is_null() && min.is_none() {
+        errors.push(format!(
+            "validation evidence.min_sampled_wall_mm is not a finite number or null: {min_value}"
+        ));
+    }
+    let coverage_value = evidence
+        .get("coverage_ratio")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let coverage = match &coverage_value {
+        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
+        _ => None,
+    };
+    if coverage.is_none() {
+        errors.push(format!(
+            "validation evidence.coverage_ratio is not a finite number: {coverage_value}"
+        ));
+    }
+    if check["measured"] != min_value {
+        errors.push(format!(
+            "validation check.measured {} does not equal evidence.min_sampled_wall_mm {}",
+            check["measured"], min_value
+        ));
+    }
+    if total != request.total_triangles {
+        errors.push(format!(
+            "total_triangles mismatch: JS {total}, request {}",
+            request.total_triangles
+        ));
+    }
+    if total != raw_stl.triangles {
+        errors.push(format!(
+            "total_triangles mismatch: JS {total}, Rust STL parser {}",
+            raw_stl.triangles
+        ));
+    }
+    if degenerate != request.degenerate_triangles {
+        errors.push(format!(
+            "degenerate_triangles mismatch: JS {degenerate}, request {}",
+            request.degenerate_triangles
+        ));
+    }
+    if degenerate != raw_stl.degenerate_triangles {
+        errors.push(format!(
+            "degenerate_triangles mismatch: JS {degenerate}, Rust STL parser {}",
+            raw_stl.degenerate_triangles
+        ));
+    }
+    if request.stl_bytes != raw_stl.bytes {
+        errors.push(format!(
+            "request bytes {}, Rust STL parser {}",
+            request.stl_bytes, raw_stl.bytes
+        ));
+    }
+    if sampled > total {
+        errors.push(format!("sampled_triangles {sampled} exceeds total {total}"));
+    }
+    if unresolved != total.saturating_sub(sampled) {
+        errors.push(format!(
+            "unresolved_triangles {unresolved} does not equal total - sampled ({})",
+            total.saturating_sub(sampled)
+        ));
+    }
+    if missing_count != degenerate.saturating_add(no_hit) {
+        errors.push(format!(
+            "missing_count {missing_count} does not equal degenerate + no_hit ({})",
+            degenerate.saturating_add(no_hit)
+        ));
+    }
+    let expected_coverage_ratio = if total > 0 {
+        sampled as f64 / total as f64
+    } else {
+        0.0
+    };
+    if let Some(coverage) = coverage {
+        if (coverage - expected_coverage_ratio).abs() > 1e-12 {
+            errors.push(format!(
+                "coverage_ratio {coverage} does not match sampled/total {expected_coverage_ratio}"
+            ));
+        }
+    }
+    let expected_coverage_met = total > 0
+        && if request.min_coverage_ratio == 1.0 {
+            sampled == total
+        } else {
+            coverage.is_some_and(|ratio| ratio >= request.min_coverage_ratio)
+        };
+    if coverage_met != expected_coverage_met {
+        errors.push(format!(
+            "coverage_requirement_met {coverage_met} disagrees with counts/ratio ({expected_coverage_met})"
+        ));
+    }
+    let expected_threshold_met = min.is_some_and(|value| value + tolerance_mm >= nominal);
+    if threshold_met != expected_threshold_met {
+        errors.push(format!(
+            "threshold_met {threshold_met} disagrees with min + tolerance >= nominal ({expected_threshold_met})"
+        ));
+    }
+    let expected_watertight = boundary == 0 && non_manifold == 0 && inconsistent == 0;
+    if watertight != expected_watertight {
+        errors.push(format!(
+            "watertight_topology {watertight} disagrees with edge counts"
+        ));
+    }
+    let expected_closed = expected_watertight && signed_volume.is_some_and(|volume| volume > 0.0);
+    if topology_ok != expected_closed {
+        errors.push(format!(
+            "closed_manifold {topology_ok} disagrees with topology and signed volume"
+        ));
+    }
+    let expected_orientation = match signed_volume {
+        Some(volume) if volume > 0.0 => "outward",
+        Some(volume) if volume < 0.0 => "inward",
+        Some(_) => "zero",
+        None => "",
+    };
+    if orientation != expected_orientation {
+        errors.push(format!(
+            "orientation '{orientation}' disagrees with signed volume ({expected_orientation})"
+        ));
+    }
+    let rust_watertight = raw_stl.open_edges == 0
+        && raw_stl.non_manifold_edges == 0
+        && raw_stl.orientation_consistent;
+    let rust_closed = rust_watertight && raw_stl.signed_volume_mm3 > 0.0;
+    if topology_ok != rust_closed {
+        errors.push(format!(
+            "closed_manifold {topology_ok} disagrees with Rust STL parser ({rust_closed})"
+        ));
+    }
+    if !self_complete {
+        vetoes.push(
+            "self-intersection check incomplete; self_intersections=0 cannot prove absence".into(),
+        );
+    }
+    if self_intersections > 0 {
+        vetoes.push(format!("self-intersections found: {self_intersections}"));
+    }
+    if !topology_ok {
+        vetoes.push("STL is not a closed outward manifold".into());
+    }
+    if degenerate > 0 {
+        vetoes.push(format!("degenerate triangles: {degenerate}"));
+    }
+    if no_hit > 0 || unresolved > 0 || missing_count > 0 {
+        vetoes.push(format!(
+            "wall-thickness measurement incomplete: no_hit={no_hit}, unresolved={unresolved}, missing={missing_count}"
+        ));
+    }
+    if !expected_threshold_met {
+        vetoes.push(format!(
+            "sampled wall thickness does not meet nominal {nominal} mm within tolerance {tolerance_mm} mm (effective {effective} mm)"
+        ));
+    }
+    if !expected_coverage_met {
+        vetoes.push(format!(
+            "coverage incomplete: sampled {sampled}/{total} triangles (ratio {expected_coverage_ratio})"
+        ));
+    }
+    if !js_passed {
+        vetoes.push("JS validation passed=false".into());
+    }
+    let expected_passed = total > 0
+        && degenerate == 0
+        && no_hit == 0
+        && unresolved == 0
+        && missing_count == 0
+        && expected_closed
+        && self_complete
+        && self_intersections == 0
+        && expected_threshold_met
+        && expected_coverage_met;
+    if js_passed != expected_passed {
+        errors.push(format!(
+            "validation.passed {js_passed} disagrees with independent veto conditions ({expected_passed})"
+        ));
+    }
+    let passed = errors.is_empty() && vetoes.is_empty() && js_passed && expected_passed;
+    let self_verdict = if !self_complete {
+        "incomplete_not_clear"
+    } else if self_intersections == 0 {
+        "clear"
+    } else {
+        "self_intersections_found"
+    };
+    let rust_independent = json!({
+        "stl_sha256": request.stl_sha256,
+        "stl_bytes": request.stl_bytes,
+        "raw_parser_bytes": raw_stl.bytes,
+        "total_triangles": request.total_triangles,
+        "raw_parser_triangles": raw_stl.triangles,
+        "degenerate_triangles": request.degenerate_triangles,
+        "raw_parser_degenerate_triangles": raw_stl.degenerate_triangles,
+        "raw_parser_open_edges": raw_stl.open_edges,
+        "raw_parser_non_manifold_edges": raw_stl.non_manifold_edges,
+        "raw_parser_orientation_consistent": raw_stl.orientation_consistent,
+        "raw_parser_signed_volume_mm3": raw_stl.signed_volume_mm3,
+        "raw_parser_closed_manifold": rust_closed,
+    });
+    let mut summary = json!({
+        "available": true,
+        "request": request,
+        "validation": validation,
+        "validation_passed": js_passed,
+        "passed": passed,
+        "identity_errors": errors,
+        "vetoes": vetoes,
+        "units": "millimeters",
+        "axes": "Z-up",
+        "format": "binary_stl",
+        "method": evidence["method"],
+        "stl_sha256": evidence["stl_sha256"],
+        "stl_bytes": evidence["stl_bytes"],
+        "stl_path": evidence["stl_path"],
+        "min_sampled_wall_mm": min_value,
+        "total_triangles": total,
+        "sampled_triangles": sampled,
+        "unresolved_triangles": unresolved,
+        "degenerate_triangles": degenerate,
+        "no_hit_triangles": no_hit,
+        "missing_count": missing_count,
+        "coverage_ratio": coverage_value,
+        "coverage_requirement_met": coverage_met,
+    });
+    let rest = json!({
+        "coverage_required": request.min_coverage_ratio,
+        "threshold_mm": nominal,
+        "nominal_threshold_mm": nominal,
+        "tolerance_mm": tolerance_mm,
+        "effective_threshold_mm": effective,
+        "threshold_met": threshold_met,
+        "comparison": "min_sampled_wall_mm + tolerance_mm >= threshold_mm",
+        "closed_manifold": topology_ok,
+        "topology_ok": topology_ok,
+        "watertight_topology": watertight,
+        "orientation": orientation,
+        "signed_volume_mm3": signed_volume,
+        "boundary_edges": boundary,
+        "non_manifold_edges": non_manifold,
+        "inconsistent_edges": inconsistent,
+        "self_intersections": self_intersections,
+        "self_intersection_check_complete": self_complete,
+        "self_intersection_verdict": self_verdict,
+        "rust_independent": rust_independent,
+        "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
+        "coverage_note": "triangle-level sampled coverage is not a global minimum-wall guarantee",
+        "validator": "scripts/validation.js print_wall_thickness",
+    });
+    if let (Some(target), Some(extra)) = (summary.as_object_mut(), rest.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    PrintWallAssessment {
+        passed,
+        min_value,
+        coverage_value,
+        evidence: summary,
+        identity_errors: errors,
+        vetoes,
+    }
 }
 
 fn add_print_wall_checks(
     records: &mut Vec<CheckRecord>,
     plan: &CheckPlan,
     request: &PrintValidationRequest,
-    evidence: Option<PrintWallEvidence>,
+    raw_stl: &StlReport,
+    validation: Option<&Value>,
 ) -> Result<(), BkError> {
-    match evidence {
-        None => {
-            let unavailable = json!({
-                "available": false,
-                "reason": "No sampled wall-thickness validator is integrated; STL triangle geometry alone is not accepted as wall evidence.",
-                "request": request,
-                "digest_independently_verified": true,
-                "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
-                "coverage_note": "triangle-level sample coverage is not a global minimum-wall guarantee",
-                "min_samples_per_non_degenerate_triangle": request.min_samples_per_non_degenerate_triangle,
-                "degenerate_triangles_allowed": 0,
-            });
-            add_skipped_check(
-                records,
-                plan,
-                "print.wall_thickness_min",
-                unavailable.clone(),
-                "sampled wall thickness is unmeasured until validation evidence is supplied",
-            )?;
-            add_skipped_check(
-                records,
-                plan,
-                "print.wall_thickness_coverage",
-                unavailable,
-                "sampled wall-thickness coverage is unmeasured until validation evidence is supplied",
-            )?;
-        }
-        Some(evidence) => {
-            let digest_ok = evidence.stl_sha256 == request.stl_sha256;
-            let totals_ok = evidence.total_triangles == request.total_triangles;
-            let degenerate_ok =
-                evidence.degenerate_triangles == 0 && request.degenerate_triangles == 0;
-            let samples_ok = evidence.min_samples_per_triangle
-                >= request.min_samples_per_non_degenerate_triangle;
-            let coverage = if request.total_triangles == 0 {
-                0.0
-            } else {
-                evidence.valid_triangles as f64 / request.total_triangles as f64
-            };
-            let coverage_counts_ok = evidence.valid_triangles <= request.total_triangles;
-            let min_ok = digest_ok
-                && totals_ok
-                && degenerate_ok
-                && samples_ok
-                && evidence.min_wall_mm.is_finite()
-                && evidence.min_wall_mm >= request.min_wall_mm
-                && coverage_counts_ok
-                && coverage >= request.min_coverage_ratio;
-            let detail = json!({
-                "available": true,
-                "request": request,
-                "stl_sha256": evidence.stl_sha256,
-                "method": evidence.method,
-                "valid_triangles": evidence.valid_triangles,
-                "total_triangles": evidence.total_triangles,
-                "degenerate_triangles": evidence.degenerate_triangles,
-                "min_samples_per_triangle": evidence.min_samples_per_triangle,
-                "coverage_ratio": coverage,
-                "min_wall_mm": evidence.min_wall_mm,
-                "digest_match": digest_ok,
-                "totals_match": totals_ok,
-                "samples_match": samples_ok,
-                "degenerate_clear": degenerate_ok,
-                "coverage_note": "triangle-level sample coverage is not a global minimum-wall guarantee",
-            });
-            add_check(
-                records,
-                plan,
-                "print.wall_thickness_min",
-                json!(evidence.min_wall_mm),
-                detail.clone(),
-                min_ok,
-                "sampled wall thickness meets the print threshold with complete triangle coverage",
-            )?;
-            let coverage_ok = digest_ok
-                && totals_ok
-                && degenerate_ok
-                && samples_ok
-                && coverage_counts_ok
-                && coverage >= request.min_coverage_ratio;
-            add_check(
-                records,
-                plan,
-                "print.wall_thickness_coverage",
-                json!(coverage),
-                detail,
-                coverage_ok,
-                "every non-degenerate STL triangle has the required valid wall-thickness samples",
-            )?;
-        }
-    }
+    let Some(validation) = validation else {
+        let unavailable = json!({
+            "available": false,
+            "reason": "Print wall validation result is unavailable; no thickness measurement or self-intersection clearance was produced.",
+            "request": request,
+            "self_intersection_checked": false,
+            "self_intersection_check_complete": null,
+            "self_intersections": null,
+            "self_intersection_verdict": "not_checked",
+            "digest_independently_verified": true,
+            "nominal_threshold_mm": PRINT_WALL_NOMINAL_MIN_MM,
+            "tolerance_mm": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+            "effective_threshold_mm": print_wall_effective_threshold_mm(),
+            "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
+            "coverage_note": "triangle-level sample coverage is not a global minimum-wall guarantee",
+            "min_samples_per_non_degenerate_triangle": request.min_samples_per_non_degenerate_triangle,
+            "degenerate_triangles_allowed": 0,
+        });
+        add_skipped_check(
+            records,
+            plan,
+            "print.wall_thickness_min",
+            unavailable.clone(),
+            "sampled wall thickness is unavailable because print validation did not produce a result",
+        )?;
+        add_skipped_check(
+            records,
+            plan,
+            "print.wall_thickness_coverage",
+            unavailable,
+            "sampled wall-thickness coverage is unavailable because print validation did not produce a result",
+        )?;
+        return Ok(());
+    };
+    let assessment = assess_print_wall_validation(
+        request,
+        raw_stl,
+        validation,
+        PRINT_WALL_NUMERIC_TOLERANCE_MM,
+    );
+    let failed_summary = if assessment.identity_errors.is_empty() {
+        assessment.vetoes.join("; ")
+    } else if assessment.vetoes.is_empty() {
+        assessment.identity_errors.join("; ")
+    } else {
+        format!(
+            "{}; {}",
+            assessment.identity_errors.join("; "),
+            assessment.vetoes.join("; ")
+        )
+    };
+    let message_min = if assessment.passed {
+        "sampled wall thickness meets the nominal print threshold within the explicit numeric tolerance and every veto condition is clear".into()
+    } else {
+        format!("print wall thickness validation failed: {}", failed_summary)
+    };
+    let message_coverage = if assessment.passed {
+        "every non-degenerate STL triangle has a valid wall-thickness measurement and every veto condition is clear".into()
+    } else {
+        format!(
+            "print wall-thickness coverage validation failed: {}",
+            failed_summary
+        )
+    };
+    add_check(
+        records,
+        plan,
+        "print.wall_thickness_min",
+        assessment.min_value.clone(),
+        assessment.evidence.clone(),
+        assessment.passed,
+        &message_min,
+    )?;
+    add_check(
+        records,
+        plan,
+        "print.wall_thickness_coverage",
+        assessment.coverage_value.clone(),
+        assessment.evidence,
+        assessment.passed,
+        &message_coverage,
+    )?;
     Ok(())
 }
 
@@ -3586,18 +4243,40 @@ fn deliver_stage(
                         "Staged STL changed before wall-thickness validation handoff",
                     ));
                 }
+                let relative_stl = stl
+                    .path
+                    .strip_prefix(staging)
+                    .map_err(|_| {
+                        BkError::state(
+                            "DELIVERY_BINDING_MISMATCH",
+                            "Staged STL path is outside the staging root",
+                        )
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 let request = PrintValidationRequest {
-                    stl_path: stl.path.display().to_string(),
+                    stl_path: relative_stl,
                     stl_sha256: verified_sha,
                     stl_bytes: verified_bytes,
                     total_triangles: stl.raw.triangles,
                     degenerate_triangles: stl.raw.degenerate_triangles,
-                    min_wall_mm: 1.0,
+                    min_wall_mm: PRINT_WALL_NOMINAL_MIN_MM,
                     min_samples_per_non_degenerate_triangle: 1,
                     min_coverage_ratio: 1.0,
                 };
-                let evidence = collect_print_wall_evidence(&request);
-                add_print_wall_checks(&mut records, &plan, &request, evidence)?;
+                let validation = run_print_wall_validation(&adapter.path, staging, &request)?;
+                let (sha_after, bytes_after) = sha256::hash_file(&stl.path).map_err(|err| {
+                    io_error(format!(
+                        "Could not reverify STL after wall validation: {err}"
+                    ))
+                })?;
+                if sha_after != request.stl_sha256 || bytes_after != request.stl_bytes {
+                    return Err(BkError::state(
+                        "DELIVERY_BINDING_MISMATCH",
+                        "Staged STL changed during print wall-validation measurement",
+                    ));
+                }
+                add_print_wall_checks(&mut records, &plan, &request, &stl.raw, Some(&validation))?;
             }
             DeliveryProfile::Product => {
                 let glb = glb_stage.as_ref().ok_or_else(|| {
@@ -3917,9 +4596,14 @@ fn deliver_stage(
         }),
         Some(DeliveryProfile::Print) => json!({
             "wall_thickness": {
-                "status": "skipped_unmeasured",
-                "rule": "print.wall_thickness_min",
-                "reason": "No sampled wall-thickness validator is integrated; checks.json records required skipped checks.",
+                "status": "measured",
+                "rule": crate::delivery::checks::PRINT_WALL_VALIDATION_RULE,
+                "validation_script": "scripts/validation.js",
+                "validation_op": "print_wall_thickness",
+                "nominal_min_wall_mm": PRINT_WALL_NOMINAL_MIN_MM,
+                "numeric_tolerance_mm": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+                "effective_min_wall_mm": print_wall_effective_threshold_mm(),
+                "coverage_note": "triangle-level sampled coverage is not a global minimum-wall guarantee",
             }
         }),
         Some(DeliveryProfile::Film) => json!({
@@ -4213,7 +4897,7 @@ mod tests {
                     lod: Some(0),
                     scope: CheckScope::Artifact,
                     unit: "mm".into(),
-                    threshold: json!(1.0),
+                    threshold: json!(print_wall_effective_threshold_mm()),
                     comparison: CheckComparison::GreaterOrEqual,
                     parent_role: Some("freeze".into()),
                     transform_kind: "stl_export".into(),
@@ -4236,71 +4920,271 @@ mod tests {
 
     fn wall_request() -> PrintValidationRequest {
         PrintValidationRequest {
-            stl_path: "/tmp/stage/print/asset.stl".into(),
+            stl_path: "print/asset.stl".into(),
             stl_sha256: "a".repeat(64),
             stl_bytes: 100,
             total_triangles: 12,
             degenerate_triangles: 0,
-            min_wall_mm: 1.0,
+            min_wall_mm: PRINT_WALL_NOMINAL_MIN_MM,
             min_samples_per_non_degenerate_triangle: 1,
             min_coverage_ratio: 1.0,
         }
     }
 
+    fn raw_stl_fixture(triangles: u64, degenerate: u64) -> StlReport {
+        StlReport {
+            format: "binary_stl".into(),
+            bytes: 100,
+            triangles,
+            bounds_mm: None,
+            dimensions_mm: None,
+            unique_vertices: 8,
+            shells: 1,
+            shell_details: Vec::new(),
+            open_edges: 0,
+            non_manifold_edges: 0,
+            degenerate_triangles: degenerate,
+            orientation_consistent: true,
+            signed_volume_mm3: 192000.0,
+            weld_tolerance_mm: 0.001,
+        }
+    }
+
+    fn print_validation_fixture(
+        request: &PrintValidationRequest,
+        min_mm: Option<f64>,
+        sampled: u64,
+        degenerate: u64,
+        no_hit: u64,
+        self_intersections: u64,
+        self_complete: bool,
+    ) -> Value {
+        let total = request.total_triangles;
+        let unresolved = total.saturating_sub(sampled);
+        let missing = degenerate.saturating_add(no_hit);
+        let coverage = if total > 0 {
+            sampled as f64 / total as f64
+        } else {
+            0.0
+        };
+        let threshold_met = min_mm
+            .is_some_and(|value| value + PRINT_WALL_NUMERIC_TOLERANCE_MM >= request.min_wall_mm);
+        let coverage_met = total > 0 && sampled == total;
+        let closed = true;
+        let passed = total > 0
+            && coverage_met
+            && threshold_met
+            && degenerate == 0
+            && no_hit == 0
+            && unresolved == 0
+            && missing == 0
+            && closed
+            && self_intersections == 0
+            && self_complete;
+        let status = if passed { "pass" } else { "fail" };
+        let min_value = min_mm.map(Value::from).unwrap_or(Value::Null);
+        let evidence = json!({
+            "schema": "bk.checks/1",
+            "rule": "print.wall_thickness",
+            "method": "deterministic_near_edge_adaptive_grid_inward_ray_v1",
+            "deterministic": true,
+            "seed": 0,
+            "units": "millimeters",
+            "axes": "Z-up",
+            "format": "binary_stl",
+            "stl_sha256": request.stl_sha256,
+            "stl_bytes": request.stl_bytes,
+            "stl_path": request.stl_path,
+            "input_sha256_match": true,
+            "min_sampled_wall_mm": min_value,
+            "threshold_mm": request.min_wall_mm,
+            "threshold": request.min_wall_mm,
+            "tolerance_mm": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+            "tolerance": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+            "coverage_ratio": coverage,
+            "coverage_required": request.min_coverage_ratio,
+            "coverage_requirement_met": coverage_met,
+            "threshold_met": threshold_met,
+            "sampled_triangles": sampled,
+            "total_triangles": total,
+            "unresolved_triangles": unresolved,
+            "degenerate_triangles": degenerate,
+            "no_hit_triangles": no_hit,
+            "missing_count": missing,
+            "boundary_edges": 0,
+            "non_manifold_edges": 0,
+            "inconsistent_edges": 0,
+            "signed_volume_mm3": 192000.0,
+            "orientation": "outward",
+            "watertight_topology": true,
+            "closed_manifold": closed,
+            "self_intersections": self_intersections,
+            "self_intersection_check_complete": self_complete,
+            "global_lower_bound": false,
+            "missing": [],
+            "skipped": [],
+            "warnings": [],
+        });
+        json!({
+            "schema": "baku-kit/validation/1",
+            "ok": true,
+            "op": "print_wall_thickness",
+            "read_only": true,
+            "changed": false,
+            "rule": "print.wall_thickness",
+            "units": "millimeters",
+            "scope": {
+                "kind": "stl_file",
+                "path": request.stl_path,
+                "format": "binary_stl",
+                "units": "millimeters",
+                "axes": "Z-up",
+                "stl_sha256": request.stl_sha256,
+                "stl_bytes": request.stl_bytes,
+            },
+            "checks": [{
+                "schema": "bk.checks/1",
+                "rule": "print.wall_thickness",
+                "stage": "print-stl",
+                "part": null,
+                "measured": min_value,
+                "unit": "mm",
+                "threshold": request.min_wall_mm,
+                "severity": "required",
+                "status": status,
+                "evidence": evidence,
+                "message": "fixture",
+            }],
+            "passed": passed,
+            "result": evidence,
+            "coverage": {},
+            "missing": [],
+            "skipped": [],
+            "warnings": [],
+        })
+    }
+
     #[test]
-    fn print_wall_evidence_requires_full_coverage_digest_and_no_degenerates() {
+    fn print_wall_validation_preserves_raw_values_and_veto_conditions() {
         let plan = print_wall_plan();
         let request = wall_request();
-        let evidence = PrintWallEvidence {
-            min_wall_mm: 1.2,
-            valid_triangles: 12,
-            total_triangles: 12,
-            degenerate_triangles: 0,
-            min_samples_per_triangle: 1,
-            stl_sha256: request.stl_sha256.clone(),
-            method: "test samples".into(),
-        };
+        let raw = raw_stl_fixture(12, 0);
+        let validation = print_validation_fixture(&request, Some(1.2), 12, 0, 0, 0, true);
         let mut records = Vec::new();
-        add_print_wall_checks(&mut records, &plan, &request, Some(evidence.clone()))
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&validation))
             .expect("print wall checks");
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|r| r.status == CheckStatus::Pass));
+        assert_eq!(records[0].measured, Some(json!(1.2)));
         assert_eq!(records[1].measured, Some(json!(1.0)));
+        assert_eq!(records[0].evidence["validation_passed"], json!(true));
+        assert_eq!(records[0].evidence["validation"], validation);
+        assert_eq!(records[0].evidence["tolerance_mm"], json!(0.0001));
+        assert_eq!(records[0].evidence["effective_threshold_mm"], json!(0.9999));
+        assert_eq!(
+            records[0].evidence["self_intersection_verdict"],
+            json!("clear")
+        );
 
-        let missed = PrintWallEvidence {
-            valid_triangles: 11,
-            ..evidence.clone()
-        };
+        let tolerance_plate = print_validation_fixture(&request, Some(0.99995), 12, 0, 0, 0, true);
         let mut records = Vec::new();
-        add_print_wall_checks(&mut records, &plan, &request, Some(missed))
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&tolerance_plate))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Pass));
+        assert_eq!(records[0].measured, Some(json!(0.99995)));
+
+        let below_tolerance = print_validation_fixture(&request, Some(0.9998), 12, 0, 0, 0, true);
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&below_tolerance))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+
+        let missed = print_validation_fixture(&request, Some(1.2), 11, 0, 1, 0, true);
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&missed))
             .expect("print wall checks");
         assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
         let coverage = records[1].measured.as_ref().unwrap().as_f64().unwrap();
         assert!((coverage - 11.0 / 12.0).abs() < 1e-12);
+        assert_eq!(
+            records[0].evidence["self_intersection_verdict"],
+            json!("clear")
+        );
 
-        let degenerate = PrintWallEvidence {
-            degenerate_triangles: 1,
-            ..evidence.clone()
-        };
+        let degenerate = print_validation_fixture(&request, Some(1.2), 12, 1, 0, 0, true);
         let mut records = Vec::new();
-        add_print_wall_checks(&mut records, &plan, &request, Some(degenerate))
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&degenerate))
             .expect("print wall checks");
         assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
 
-        let wrong_digest = PrintWallEvidence {
-            stl_sha256: "b".repeat(64),
-            ..evidence
-        };
+        let mut wrong_digest = print_validation_fixture(&request, Some(1.2), 12, 0, 0, 0, true);
+        wrong_digest["checks"][0]["evidence"]["stl_sha256"] = json!("b".repeat(64));
         let mut records = Vec::new();
-        add_print_wall_checks(&mut records, &plan, &request, Some(wrong_digest))
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&wrong_digest))
             .expect("print wall checks");
         assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+        assert!(records[0].evidence["identity_errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty()));
 
         let mut skipped = Vec::new();
-        add_print_wall_checks(&mut skipped, &plan, &request, None).expect("print wall checks");
+        add_print_wall_checks(&mut skipped, &plan, &request, &raw, None)
+            .expect("print wall checks");
         assert!(skipped
             .iter()
             .all(|r| r.status == CheckStatus::Skipped && r.measured.is_none()));
+        assert_eq!(
+            skipped[0].evidence["self_intersection_verdict"],
+            json!("not_checked")
+        );
+        assert!(skipped[0].evidence["self_intersections"].is_null());
+    }
+
+    #[test]
+    fn incomplete_self_intersection_and_tampered_pass_are_vetoed() {
+        let plan = print_wall_plan();
+        let mut request = wall_request();
+        request.total_triangles = 3200;
+        let raw = raw_stl_fixture(3200, 0);
+        let incomplete = print_validation_fixture(&request, Some(5.0), 3200, 0, 0, 0, false);
+        assert_eq!(incomplete["passed"], json!(false));
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&incomplete))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+        assert_eq!(records[0].evidence["self_intersections"], json!(0));
+        assert_eq!(
+            records[0].evidence["self_intersection_check_complete"],
+            json!(false)
+        );
+        assert_eq!(
+            records[0].evidence["self_intersection_verdict"],
+            json!("incomplete_not_clear")
+        );
+        assert!(records[0].evidence["vetoes"]
+            .as_array()
+            .is_some_and(|vetoes| vetoes.iter().any(|value| value
+                .as_str()
+                .is_some_and(|text| text.contains("incomplete")))));
+
+        let mut tampered = incomplete;
+        tampered["passed"] = json!(true);
+        tampered["checks"][0]["status"] = json!("pass");
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&tampered))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+        assert!(records[0].evidence["identity_errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty()));
+
+        let mut wrong_triangles =
+            print_validation_fixture(&request, Some(5.0), 3200, 0, 0, 0, true);
+        wrong_triangles["checks"][0]["evidence"]["total_triangles"] = json!(3199);
+        let mut records = Vec::new();
+        add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&wrong_triangles))
+            .expect("print wall checks");
+        assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
     }
 
     #[test]

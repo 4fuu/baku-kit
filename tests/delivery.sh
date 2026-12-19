@@ -12,6 +12,9 @@
 # closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
 # explicit mobile/web/game/print/film/product profiles with separated outputs,
 # budget checks and required skipped evidence for missing capabilities;
+# print wall-thickness validation measurements, explicit 0.0001 mm tolerance
+# without rounding, rotated/thin plate passes and incomplete self-intersection
+# veto blocking publication;
 # external cache detection blocking MESH_CACHE, point-cache and unreadable
 # cache inventory; product isometric policy and actual film modifier counts;
 # independent raw parsing and fresh-session readback; preservation/loss
@@ -64,7 +67,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printdisc"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -855,47 +858,247 @@ set -e
 [[ ! -e "$PRINT_TWO" ]] || fail "blocked print profile created output"
 jq -e '
   .ok == false and .error.code == "CHECKS_BLOCKED" and
-  (.data.blocking | map(.rule) | sort) == ["print.single_shell", "print.wall_thickness_coverage", "print.wall_thickness_min"]
+  (.data.blocking | map(.rule) | sort) == ["print.single_shell"]
 ' "$WORK/deliver-print-two.json" >/dev/null || fail "print profile two-shell blocking wrong"
 PRINT_TWO_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-two.json")
 jq -e '
   .profile.name == "print" and .profile.outputs == ["stl"] and
   .profile.config.min_wall_mm == 1.0 and .profile.config.min_coverage_ratio == 1.0 and
+  .profile.config.wall_numeric_tolerance_mm == 0.0001 and
+  .profile.config.effective_min_wall_mm == 0.9999 and
   .profile.config.min_samples_per_non_degenerate_triangle == 1 and
   (.outputs | has("stl") and (has("glb") | not)) and
   (.binding.outputs | has("stl") and (has("glb") | not)) and
+  .unmeasured.wall_thickness.status == "measured" and
   all(.checks.records[]; (.rule | startswith("web.") | not)) and
   any(.checks.records[]; .rule == "print.single_shell" and .status == "fail") and
   all(.checks.records[] | select(.rule == "print.wall_thickness_min" or .rule == "print.wall_thickness_coverage");
-    .status == "skipped" and .measured == null and .severity == "required")
+    .status == "pass" and .severity == "required" and
+    .evidence.validation_passed == true and
+    .evidence.validation.rule == "print.wall_thickness" and
+    .evidence.self_intersection_check_complete == true and
+    .evidence.self_intersection_verdict == "clear" and
+    .evidence.tolerance_mm == 0.0001 and
+    .evidence.effective_threshold_mm == 0.9999 and
+    .evidence.request.stl_path == "print/asset.stl")
 ' "$PRINT_TWO_DIAG/manifest.json" >/dev/null || fail "print two-shell diagnostics wrong"
 [[ -f "$PRINT_TWO_DIAG/print/asset.stl" && ! -e "$PRINT_TWO_DIAG/web" ]] \
   || fail "print diagnostics should contain STL only"
 assert_manifest_files "$PRINT_TWO_DIAG"
 
 PRINT_SINGLE="$WORK/out/print-single"
-set +e
-"$BK" --session live --json deliver "$PRINT_SINGLE" --profile print > "$WORK/deliver-print-single.json"
-PRINT_SINGLE_CODE=$?
-set -e
-[[ $PRINT_SINGLE_CODE -eq 5 ]] || fail "print profile without wall evidence exit code $PRINT_SINGLE_CODE"
-[[ ! -e "$PRINT_SINGLE" ]] || fail "print profile missing evidence created output"
+"$BK" --session live --json deliver "$PRINT_SINGLE" --profile print > "$WORK/deliver-print-single.json" \
+  || fail "print profile failed on single closed shell"
 jq -e '
-  (.data.blocking | map(.rule) | sort) == ["print.wall_thickness_coverage", "print.wall_thickness_min"]
-' "$WORK/deliver-print-single.json" >/dev/null || fail "print profile did not block only on missing wall evidence"
-PRINT_SINGLE_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-single.json")
-PRINT_STL_SHA=$(sha_of "$PRINT_SINGLE_DIAG/print/asset.stl")
+  .ok == true and .data.published == true and .data.profile.name == "print" and
+  .data.profile.outputs == ["stl"] and
+  .data.checks.total == 13 and .data.checks.fail == 0 and .data.checks.skipped == 0 and
+  .data.checks.blocking == 0 and .data.unmeasured.wall_thickness.status == "measured"
+' "$WORK/deliver-print-single.json" >/dev/null || fail "print profile result wrong"
+PRINT_STL_SHA=$(jq -r '.binding.outputs.stl.sha256' "$PRINT_SINGLE/manifest.json")
 jq -e --arg sha "$PRINT_STL_SHA" '
+  . as $m |
+  (.outputs | has("stl") and (has("glb") | not)) and
+  (.binding.outputs | has("stl") and (has("glb") | not)) and
+  .unmeasured.wall_thickness.status == "measured" and
+  .unmeasured.wall_thickness.numeric_tolerance_mm == 0.0001 and
+  .unmeasured.wall_thickness.effective_min_wall_mm == 0.9999 and
   any(.checks.records[]; .rule == "print.wall_thickness_min" and
-    .evidence.available == false and .evidence.digest_independently_verified == true and
-    .evidence.request.stl_sha256 == $sha and
-    (.evidence.request.stl_path | endswith("/print/asset.stl")) and
-    .evidence.request.min_wall_mm == 1.0 and .evidence.request.min_coverage_ratio == 1.0 and
-    .evidence.request.min_samples_per_non_degenerate_triangle == 1 and
-    .evidence.coverage_definition == "valid_measured_non_degenerate_triangles / total_triangles")
-' "$PRINT_SINGLE_DIAG/manifest.json" >/dev/null || fail "print wall handoff evidence wrong"
-[[ ! -e "$PRINT_SINGLE_DIAG/web" ]] || fail "print diagnostics created web output"
-assert_manifest_files "$PRINT_SINGLE_DIAG"
+    .status == "pass" and .unit == "mm" and .threshold == 0.9999 and
+    (.measured | type) == "number" and
+    .evidence.available == true and .evidence.validation_passed == true and
+    .evidence.passed == true and
+    .evidence.request.min_wall_mm == 1.0 and
+    .evidence.request.stl_path == "print/asset.stl" and
+    .evidence.nominal_threshold_mm == 1.0 and
+    .evidence.tolerance_mm == 0.0001 and
+    .evidence.effective_threshold_mm == 0.9999 and
+    .evidence.comparison == "min_sampled_wall_mm + tolerance_mm >= threshold_mm" and
+    .evidence.self_intersection_check_complete == true and
+    .evidence.self_intersection_verdict == "clear" and
+    .evidence.validation.schema == "baku-kit/validation/1" and
+    .evidence.validation.ok == true and
+    .evidence.validation.op == "print_wall_thickness" and
+    .evidence.validation.passed == true and
+    .evidence.validation.units == "millimeters" and
+    .evidence.validation.scope.path == "print/asset.stl" and
+    .evidence.validation.scope.stl_sha256 == $sha and
+    .evidence.validation.checks[0].rule == "print.wall_thickness" and
+    .evidence.validation.checks[0].status == "pass" and
+    .evidence.validation.checks[0].evidence.stl_sha256 == $sha and
+    .evidence.validation.checks[0].evidence.total_triangles == $m.outputs.stl.raw.triangles and
+    .evidence.rust_independent.stl_sha256 == $sha and
+    .evidence.rust_independent.total_triangles == $m.outputs.stl.raw.triangles) and
+  any(.checks.records[]; .rule == "print.wall_thickness_coverage" and
+    .status == "pass" and .unit == "coverage ratio" and .threshold == 1.0 and
+    .measured == 1.0 and .evidence.validation_passed == true)
+' "$PRINT_SINGLE/manifest.json" >/dev/null || fail "print wall validation evidence wrong"
+[[ -f "$PRINT_SINGLE/print/asset.stl" && ! -e "$PRINT_SINGLE/web" ]] \
+  || fail "print package should contain STL only"
+assert_manifest_files "$PRINT_SINGLE"
+
+# Real print validation measurements: a rotated 1 mm plate and a 0.99995 mm
+# plate pass with unrounded raw values inside the explicit 0.0001 mm numeric
+# tolerance; an 800-segment disc triggers an incomplete self-intersection check
+# and must fail rather than treat self_intersections=0 as clear.
+bk_session printplate session reset --width 64 --height 64 >/dev/null
+bk_session printplate script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.001;
+const me = D.meshes.new("RotatedPlateMesh");
+me.from_pydata([[-5,-5,-0.5],[5,-5,-0.5],[5,5,-0.5],[-5,5,-0.5],[-5,-5,0.5],[5,-5,0.5],[5,5,0.5],[-5,5,0.5]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("RotatedPlate", me);
+C.scene.collection.objects.link(ob);
+ob.rotation_euler = [Math.PI / 6, 0, 0];
+ob["bk_id"] = "rotated-plate";
+C.view_layer.update();
+return true;
+JS
+PRINT_PLATE="$WORK/out/print-rotated-plate"
+"$BK" --session printplate --json deliver "$PRINT_PLATE" --profile print > "$WORK/deliver-print-plate.json" \
+  || fail "print profile failed on rotated 1 mm plate"
+PRINT_PLATE_SHA=$(jq -r '.binding.outputs.stl.sha256' "$PRINT_PLATE/manifest.json")
+jq -e --arg sha "$PRINT_PLATE_SHA" '
+  .unmeasured.wall_thickness.status == "measured" and
+  .outputs.stl.raw.triangles == 12 and .outputs.stl.raw.shells == 1 and
+  (.outputs.stl.raw.dimensions_mm[2] > 5.8 and .outputs.stl.raw.dimensions_mm[2] < 5.9) and
+  any(.checks.records[]; .rule == "print.wall_thickness_min" and
+    .status == "pass" and .threshold == 0.9999 and
+    .measured > 0.999999 and .measured < 1.000001 and .measured != 1 and
+    .evidence.validation_passed == true and .evidence.passed == true and
+    .evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].measured == .measured and
+    .evidence.validation.checks[0].evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].evidence.stl_sha256 == $sha and
+    .evidence.tolerance_mm == 0.0001 and .evidence.effective_threshold_mm == 0.9999 and
+    .evidence.self_intersection_check_complete == true and
+    .evidence.self_intersection_verdict == "clear" and
+    .evidence.rust_independent.total_triangles == 12 and
+    .evidence.rust_independent.stl_sha256 == $sha)
+' "$PRINT_PLATE/manifest.json" >/dev/null || fail "rotated plate wall evidence wrong"
+assert_manifest_files "$PRINT_PLATE"
+
+bk_session printthin session reset --width 64 --height 64 >/dev/null
+bk_session printthin script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.001;
+const me = D.meshes.new("ThinPlateMesh");
+me.from_pydata([[-5,-5,0],[5,-5,0],[5,5,0],[-5,5,0],[-5,-5,0.99995],[5,-5,0.99995],[5,5,0.99995],[-5,5,0.99995]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("ThinPlate", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "thin-plate";
+C.view_layer.update();
+return true;
+JS
+PRINT_THIN="$WORK/out/print-thin-plate"
+"$BK" --session printthin --json deliver "$PRINT_THIN" --profile print > "$WORK/deliver-print-thin.json" \
+  || fail "print profile failed on 0.99995 mm plate inside explicit tolerance"
+PRINT_THIN_SHA=$(jq -r '.binding.outputs.stl.sha256' "$PRINT_THIN/manifest.json")
+jq -e --arg sha "$PRINT_THIN_SHA" '
+  .unmeasured.wall_thickness.numeric_tolerance_mm == 0.0001 and
+  .unmeasured.wall_thickness.effective_min_wall_mm == 0.9999 and
+  .outputs.stl.raw.triangles == 12 and
+  any(.checks.records[]; .rule == "print.wall_thickness_min" and
+    .status == "pass" and .threshold == 0.9999 and
+    .measured > 0.9999 and .measured < 0.99996 and
+    .evidence.threshold_met == true and
+    .evidence.nominal_threshold_mm == 1.0 and
+    .evidence.tolerance_mm == 0.0001 and
+    .evidence.effective_threshold_mm == 0.9999 and
+    .evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].measured == .measured and
+    .evidence.validation.checks[0].evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].evidence.stl_sha256 == $sha and
+    .evidence.validation_passed == true and .evidence.passed == true and
+    .evidence.self_intersection_verdict == "clear")
+' "$PRINT_THIN/manifest.json" >/dev/null || fail "sub-micron tolerance wall evidence wrong"
+assert_manifest_files "$PRINT_THIN"
+
+bk_session printdisc session reset --width 64 --height 64 >/dev/null
+bk_session printdisc script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.001;
+const n = 800;
+const radius = 20;
+const height = 5;
+const verts = [];
+for (let i = 0; i < n; i++) {
+  const a = (i / n) * Math.PI * 2;
+  verts.push([radius * Math.cos(a), radius * Math.sin(a), 0]);
+}
+for (let i = 0; i < n; i++) {
+  const a = (i / n) * Math.PI * 2;
+  verts.push([radius * Math.cos(a), radius * Math.sin(a), height]);
+}
+const bottomCenter = verts.length;
+verts.push([0, 0, 0]);
+const topCenter = verts.length;
+verts.push([0, 0, height]);
+const faces = [];
+for (let i = 0; i < n; i++) {
+  const next = (i + 1) % n;
+  faces.push([bottomCenter, next, i]);
+  faces.push([topCenter, n + i, n + next]);
+  faces.push([i, next, n + next, n + i]);
+}
+const me = D.meshes.new("Disc800Mesh");
+me.from_pydata(verts, [], faces);
+me.update();
+const ob = D.objects.new("Disc800", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "disc-800";
+C.view_layer.update();
+return true;
+JS
+PRINT_DISC="$WORK/out/print-disc-800"
+set +e
+"$BK" --session printdisc --json deliver "$PRINT_DISC" --profile print > "$WORK/deliver-print-disc.json"
+PRINT_DISC_CODE=$?
+set -e
+[[ $PRINT_DISC_CODE -eq 5 ]] || fail "incomplete self-intersection disc exit code $PRINT_DISC_CODE"
+[[ ! -e "$PRINT_DISC" ]] || fail "print disc with incomplete validation created output"
+jq -e '
+  .ok == false and .error.code == "CHECKS_BLOCKED" and
+  (.data.blocking | map(.rule) | sort) == ["print.wall_thickness_coverage", "print.wall_thickness_min"]
+' "$WORK/deliver-print-disc.json" >/dev/null || fail "print disc blocking rules wrong"
+PRINT_DISC_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-disc.json")
+jq -e '
+  .profile.name == "print" and .profile.outputs == ["stl"] and
+  .outputs.stl.raw.triangles == 3200 and .outputs.stl.raw.shells == 1 and
+  .unmeasured.wall_thickness.status == "measured" and
+  any(.checks.records[]; .rule == "print.wall_thickness_min" and
+    .status == "fail" and .severity == "required" and
+    (.message | contains("incomplete")) and
+    .evidence.available == true and .evidence.identity_errors == [] and
+    .evidence.validation_passed == false and .evidence.passed == false and
+    .evidence.validation.passed == false and
+    .evidence.validation.checks[0].status == "fail" and
+    .evidence.validation.checks[0].evidence.total_triangles == 3200 and
+    .evidence.validation.checks[0].evidence.self_intersections == 0 and
+    .evidence.validation.checks[0].evidence.self_intersection_check_complete == false and
+    .evidence.validation.checks[0].evidence.closed_manifold == true and
+    .evidence.validation.checks[0].evidence.coverage_requirement_met == true and
+    .evidence.validation.checks[0].evidence.threshold_met == true and
+    (.evidence.validation.checks[0].evidence.skipped | any(.reason == "self_intersection_check_truncated")) and
+    .evidence.total_triangles == 3200 and .evidence.sampled_triangles == 3200 and
+    .evidence.closed_manifold == true and .evidence.coverage_requirement_met == true and
+    .evidence.threshold_met == true and
+    .evidence.self_intersections == 0 and
+    .evidence.self_intersection_check_complete == false and
+    .evidence.self_intersection_verdict == "incomplete_not_clear" and
+    (.evidence.vetoes | any(. == "self-intersection check incomplete; self_intersections=0 cannot prove absence")) and
+    (.evidence.vetoes | any(. == "JS validation passed=false"))) and
+  all(.checks.records[] | select(.rule == "print.wall_thickness_min" or .rule == "print.wall_thickness_coverage");
+    .status == "fail" and .evidence.identity_errors == [] and
+    .evidence.self_intersections == 0 and
+    .evidence.self_intersection_check_complete == false and
+    .evidence.self_intersection_verdict == "incomplete_not_clear")
+' "$PRINT_DISC_DIAG/manifest.json" >/dev/null || fail "print disc incomplete self-intersection veto wrong"
+[[ -f "$PRINT_DISC_DIAG/print/asset.stl" && ! -e "$PRINT_DISC_DIAG/web" ]] \
+  || fail "print disc diagnostics should contain STL only"
+assert_manifest_files "$PRINT_DISC_DIAG"
 
 GAME_PKG="$WORK/out/game-profile"
 set +e

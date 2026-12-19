@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
 pub const CHECK_PLAN_SCHEMA: &str = "bk.check-plan/1";
 pub const POLICY_VERSION: &str = "bk.delivery.policy/1";
+pub const PRINT_WALL_VALIDATION_RULE: &str = "print.wall_thickness";
 
 pub const REQUIRED_RULES: &[&str] = &[
     "freeze.source_integrity",

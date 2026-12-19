@@ -6,6 +6,13 @@ use super::checks::REQUIRED_RULES;
 
 pub const PROFILE_SCHEMA: &str = "bk.delivery.profile/1";
 pub const MIB: u64 = 1024 * 1024;
+pub const PRINT_WALL_NOMINAL_MIN_MM: f64 = 1.0;
+pub const PRINT_WALL_NUMERIC_TOLERANCE_MM: f64 = 0.0001;
+pub const PRINT_WALL_EFFECTIVE_MIN_MM: f64 = 0.9999;
+
+pub fn print_wall_effective_threshold_mm() -> f64 {
+    PRINT_WALL_NOMINAL_MIN_MM - PRINT_WALL_NUMERIC_TOLERANCE_MM
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -57,12 +64,15 @@ impl DeliveryProfile {
                 "collision_required": true,
             }),
             Self::Print => json!({
-                "min_wall_mm": 1.0,
+                "min_wall_mm": PRINT_WALL_NOMINAL_MIN_MM,
+                "wall_numeric_tolerance_mm": PRINT_WALL_NUMERIC_TOLERANCE_MM,
+                "effective_min_wall_mm": PRINT_WALL_EFFECTIVE_MIN_MM,
                 "min_samples_per_non_degenerate_triangle": 1u32,
                 "min_coverage_ratio": 1.0,
                 "coverage_definition": "valid_measured_non_degenerate_triangles / total_triangles",
                 "coverage_note": "triangle-level sample coverage, not a full surface guarantee",
                 "degenerate_triangles_allowed": 0u64,
+                "threshold_comparison": "min_sampled_wall_mm + tolerance_mm >= nominal_min_wall_mm",
             }),
             Self::Film => json!({
                 "editable_source": true,
@@ -204,17 +214,6 @@ pub struct PrintValidationRequest {
     pub min_coverage_ratio: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PrintWallEvidence {
-    pub min_wall_mm: f64,
-    pub valid_triangles: u64,
-    pub total_triangles: u64,
-    pub degenerate_triangles: u64,
-    pub min_samples_per_triangle: u32,
-    pub stl_sha256: String,
-    pub method: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +257,15 @@ mod tests {
             DeliveryProfile::Print.config_json()["min_samples_per_non_degenerate_triangle"],
             1
         );
+        assert_eq!(
+            DeliveryProfile::Print.config_json()["wall_numeric_tolerance_mm"],
+            PRINT_WALL_NUMERIC_TOLERANCE_MM
+        );
+        assert_eq!(
+            DeliveryProfile::Print.config_json()["effective_min_wall_mm"],
+            PRINT_WALL_EFFECTIVE_MIN_MM
+        );
+        assert!((print_wall_effective_threshold_mm() - PRINT_WALL_EFFECTIVE_MIN_MM).abs() < 1e-15);
         assert_eq!(
             DeliveryProfile::Product.config_json()["material_required"],
             true

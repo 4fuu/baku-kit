@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const GLB_SCRIPT: &str = include_str!("../../scripts/glb.js");
 pub const DELIVERY_SCRIPT: &str = include_str!("../../scripts/delivery.js");
+pub const VALIDATION_SCRIPT: &str = include_str!("../../scripts/validation.js");
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -38,6 +39,21 @@ pub fn delivery_action(
     mutation: bool,
 ) -> Result<Value, BkError> {
     run_script(adapter, session, DELIVERY_SCRIPT, params, mutation)
+}
+
+pub fn validation_action(
+    adapter: &BaAdapter,
+    session: &str,
+    root: &Path,
+    params: Value,
+) -> Result<Value, BkError> {
+    let payload = json!({
+        "code": VALIDATION_SCRIPT,
+        "params": params,
+        "root": root.display().to_string(),
+    });
+    let reply = sync_read(adapter, session, "script.run", payload)?;
+    script_result(reply)
 }
 
 pub fn scene_inspection(adapter: &BaAdapter, session: &str) -> Result<Value, BkError> {
