@@ -764,6 +764,7 @@ const LIT_SETUP: &str = r#"
 bpy.ops.mesh.primitive_cube_add({location:[0,0,0]});
 const ob = D.objects["Cube"];
 ob.name = "Seat_01";
+ob["bk_id"] = "seat";
 ob.dimensions = [1.5, 0.8, 0.25];
 C.view_layer.update();
 const mat = D.materials.new("SeatMat");
@@ -1013,6 +1014,20 @@ fn release_gate_real_cpu_workflow_reconnect_snapshots_render_and_symlink_save() 
     approx(&reopened["data"]["result"]["location"], &[2.0, 0.0, 0.0]);
     assert_eq!(reopened["data"]["result"]["light_energy"], 5.0);
     assert_eq!(reopened["data"]["result"]["names"], names);
+    let report = real_session(&home, "flow", &["inspect"]);
+    assert_eq!(report["commit"]["state"], "none");
+    let scene = &report["data"];
+    assert_eq!(scene["complete"], true);
+    assert_eq!(scene["triangles"], 12);
+    approx(&scene["dimensions"], &[1.5, 0.8, 0.25]);
+    let seat = scene["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "seat")
+        .unwrap();
+    approx(&seat["dimensions"], &[1.5, 0.8, 0.25]);
+    approx(&seat["bounds"]["min"], &[1.25, -0.4, -0.125]);
     real_session(&home, "flow", &["session", "close"]);
 }
 

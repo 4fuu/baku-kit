@@ -51,6 +51,8 @@ struct Cli {
 enum Command {
     /// Report executable discovery, version verification, devices, disk and capabilities
     Doctor,
+    /// Report part IDs, evaluated geometry, bounds and dimensions in meters
+    Inspect,
     /// List, switch, open, save, reset, close and inspect named sessions
     Session {
         #[command(subcommand)]
@@ -187,6 +189,7 @@ enum JobAction {
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Doctor => "doctor",
+        Command::Inspect => "inspect",
         Command::Session { action } => match action {
             SessionAction::List => "session.list",
             SessionAction::Use { .. } => "session.use",
@@ -448,6 +451,7 @@ fn emit(result: CommandResult, json_mode: bool) -> i32 {
 fn dispatch(config: &Config, command: Command) -> CommandResult {
     match command {
         Command::Doctor => commands::doctor(config),
+        Command::Inspect => commands::inspect(config),
         Command::Session { action } => match action {
             SessionAction::List => commands::session_list(config),
             SessionAction::Use { name } => commands::session_use(config, name),

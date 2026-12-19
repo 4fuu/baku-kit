@@ -621,6 +621,56 @@ fn preview_post_error(body: &Value, requested: bool, failed: &str, error: &Value
     }
 }
 
+pub fn inspect_scene(adapter: &BaAdapter, session: &str) -> Result<Value, BkError> {
+    let mut reply = sync_read(
+        adapter,
+        session,
+        "script.run",
+        json!({"code": include_str!("../../scripts/inspect.js")}),
+    )?;
+    let mut scene = if let Some(path) = reply["result_file"].as_str() {
+        let file = fs::File::open(path)
+            .map_err(|err| io_error(format!("Could not read inspection {path}: {err}")))?;
+        serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|err| io_error(format!("Invalid inspection {path}: {err}")))?
+    } else {
+        reply["result"].take()
+    };
+    let invalid = || BkError::state("INVALID_INSPECTION", "Missing scene geometry report");
+    scene["complete"].as_bool().ok_or_else(invalid)?;
+    let parts = scene
+        .get_mut("parts")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(invalid)?;
+    for part in parts {
+        part["dimensions"] = dimensions(part.get("bounds").ok_or_else(invalid)?)?;
+    }
+    scene["dimensions"] = dimensions(&scene["bounds"])?;
+    Ok(scene)
+}
+
+fn dimensions(bounds: &Value) -> Result<Value, BkError> {
+    if bounds.is_null() {
+        return Ok(Value::Null);
+    }
+    let vector = |key: &str| {
+        serde_json::from_value::<[f64; 3]>(bounds[key].clone()).map_err(|_| {
+            BkError::state("INVALID_INSPECTION", "Expected three coordinates per bound")
+        })
+    };
+    let min = vector("min")?;
+    let max = vector("max")?;
+    Ok(json!([0, 1, 2].map(|axis| max[axis] - min[axis])))
+}
+
+pub fn inspect(config: &Config) -> CommandResult {
+    with_session(config, "inspect", |adapter, session, meta| {
+        let _lock = acquire_writer_lock(config, session, None)?;
+        let scene = inspect_scene(adapter, session)?;
+        Ok(CommandResult::success(meta, scene))
+    })
+}
+
 pub fn script(config: &Config, command: ScriptCmd) -> CommandResult {
     with_session(config, "script", move |adapter, session, meta| {
         let mut request = Map::new();
