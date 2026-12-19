@@ -25,6 +25,8 @@ mkdir -p "$RT"
 cleanup() {
   "$BA" --runtime-dir "$RT" --session mesh-test session.shutdown >/dev/null 2>&1 || true
   "$BA" --runtime-dir "$RT" --session mesh-reopen session.shutdown >/dev/null 2>&1 || true
+  "$BA" --runtime-dir "$RT" --session core-test session.shutdown >/dev/null 2>&1 || true
+  "$BA" --runtime-dir "$RT" --session adv-test session.shutdown >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -110,10 +112,10 @@ snapshot_unchanged() {
 
 ERRS=0
 expect_error() {
-  local msg="$1" code="$2" params="$3"
+  local msg="$1" code="$2" params="$3" session="${4:-mesh-test}"
   ERRS=$((ERRS + 1))
   local out="$WORK/err-$ERRS.json"
-  run_edit mesh-test "$params" "$out"
+  run_edit "$session" "$params" "$out"
   if ! jq -e --arg code "$code" "$(cat "$WORK/lib.jq")"$'\n''isError($code)' "$out.res" >"$WORK/jq.out" 2>&1; then
     echo "FAIL: $msg" >&2
     cat "$out.res" >&2
@@ -221,6 +223,27 @@ C.scene.collection.objects.link(sharedB);
 sharedB["bk_id"] = "probe/shared-noop-mate";
 sharedB.location = [80, 120, 0];
 
+const uFoot = [[0, 0], [300, 0], [300, 300], [200, 300], [200, 100], [100, 100], [100, 300], [0, 300]];
+const uFaceMesh = D.meshes.new("UFaceData");
+uFaceMesh.from_pydata(uFoot.map((p) => [p[0], p[1], 0]), [], [[0, 1, 2, 3, 4, 5, 6, 7]]);
+uFaceMesh.update();
+const uFace = D.objects.new("UFace", uFaceMesh);
+C.scene.collection.objects.link(uFace);
+uFace["bk_id"] = "probe/u-face";
+uFace.location = [0, 130, 0];
+
+const uPrismVerts = [];
+for (const z of [0, 100]) for (const p of uFoot) uPrismVerts.push([p[0], p[1], z]);
+const uPrismFaces = [[7, 6, 5, 4, 3, 2, 1, 0], [8, 9, 10, 11, 12, 13, 14, 15]];
+for (let i = 0; i < 8; i++) uPrismFaces.push([i, (i + 1) % 8, (i + 1) % 8 + 8, i + 8]);
+const uPrismMesh = D.meshes.new("UPrismData");
+uPrismMesh.from_pydata(uPrismVerts, [], uPrismFaces);
+uPrismMesh.update();
+const uPrism = D.objects.new("UPrism", uPrismMesh);
+C.scene.collection.objects.link(uPrism);
+uPrism["bk_id"] = "probe/u-prism";
+uPrism.location = [0, 140, 0];
+
 bpy.ops.object.select_all({action: "DESELECT"});
 bracket.select_set(true);
 C.view_layer.objects.active = bracket;
@@ -279,6 +302,11 @@ return {
   primitiveFaces: Array.from(pme.polygons, (f) => Array.from(f.vertices)),
   primitiveEdges: pme.edges.length,
 };
+JS
+
+cat > "$WORK/saved-state.js" <<'JS'
+const ob = D.objects.get("OpenSheet");
+return { raw: ob["bk_selections"] || "" };
 JS
 
 "$BA" --runtime-dir "$RT" --session mesh-test session.reset --width 320 --height 240 >/dev/null
@@ -364,6 +392,23 @@ check "area selects faces by world square metres" "$WORK/sel-area.json.res" '
   expect(.summary.edges == {selected:7,total:7}; "edges") |
   expect(.summary.faces == {selected:2,total:2}; "faces") |
   expect(boundsNear(.summary.bounds; [0,0.8,0]; [0.4,0.8,0.2]; 1e-5); "bounds")
+'
+
+run_edit mesh-test '{"action":"preview","target":"probe/u-face","selection":{"by":"area","min":6.99,"max":7.01}}' "$WORK/sel-area-u.json"
+check "area triangulates concave faces" "$WORK/sel-area-u.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.faces == {selected:1,total:1}; "concave face selected at area 7") |
+  expect(.summary.edges.selected == 8 and .summary.vertices.selected == 8; "face closure")
+'
+expect_error "concave face is not counted as 11 square metres" EMPTY_SELECTION '{"action":"preview","target":"probe/u-face","selection":{"by":"area","min":10,"max":12}}'
+
+run_edit mesh-test '{"action":"preview","target":"probe/u-prism","selection":{"by":"curvature","min":0.2,"max":0.3}}' "$WORK/sel-curvature-reflex.json"
+check "curvature uses reflex interior angles" "$WORK/sel-curvature-reflex.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.vertices == {selected:4,total:16}; "reflex vertices") |
+  expect(.summary.edges == {selected:4,total:24}; "derived edges") |
+  expect(.summary.faces == {selected:1,total:10}; "derived notch face") |
+  expect(boundsNear(.summary.bounds; [1,2.4,0]; [2,2.4,1]; 1e-5); "reflex bounds")
 '
 
 # ---------- combine, invert and saved selections: algebra before deriving edges/vertices ----------
@@ -492,6 +537,47 @@ check "nested saved selection resolves" "$WORK/save-steel-again.json.res" '
   expect(.summary.vertices == {selected:12,total:12} and .summary.edges == {selected:18,total:18} and .summary.faces == {selected:7,total:8}; "Steel closure")
 '
 
+# ---------- saved selection overwrite rejects cycles and keeps previous values ----------
+run_edit mesh-test '{"action":"save_selection","target":"probe/open-sheet","name":"A","selection":{"by":"area","min":0.03}}' "$WORK/save-A.json"
+run_edit mesh-test '{"action":"save_selection","target":"probe/open-sheet","name":"B","selection":{"by":"length","min":0.19}}' "$WORK/save-B.json"
+run_script mesh-test "$WORK/saved-state.js" '{}' "$WORK/saved0.json"
+run_edit mesh-test '{"action":"save_selection","target":"probe/open-sheet","name":"A","selection":{"by":"saved","name":"A"}}' "$WORK/save-cycle-self.json"
+check "self-referential saved overwrite is rejected" "$WORK/save-cycle-self.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "INVALID_SELECTION"; "envelope") |
+  expect(.error.message | test("A -> A"); "cycle path") |
+  expect(.error.hint | test("kept"); "preservation hint")
+'
+run_script mesh-test "$WORK/saved-state.js" '{}' "$WORK/saved1.json"
+check_two "rejected self cycle keeps saved values" "$WORK/saved0.json.res" "$WORK/saved1.json.res" '
+  expect($b[0] == $a[0]; "saved selections changed after self cycle rejection")
+'
+run_edit mesh-test '{"action":"save_selection","target":"probe/open-sheet","name":"A","selection":{"by":"saved","name":"B"}}' "$WORK/save-A-to-B.json"
+check "valid saved overwrite A to B succeeds" "$WORK/save-A-to-B.json.res" '
+  expect(.ok == true and .result.saved == ["A","B"]; "overwrite") |
+  expect(.result.selection == {by:"saved",name:"B"}; "stored reference")
+'
+run_script mesh-test "$WORK/saved-state.js" '{}' "$WORK/saved2.json"
+run_edit mesh-test '{"action":"save_selection","target":"probe/open-sheet","name":"B","selection":{"by":"saved","name":"A"}}' "$WORK/save-cycle-two.json"
+check "two-name saved cycle is rejected" "$WORK/save-cycle-two.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "INVALID_SELECTION"; "envelope") |
+  expect(.error.message | test("B -> A -> B"); "cycle path") |
+  expect(.error.hint | test("kept"); "preservation hint")
+'
+run_script mesh-test "$WORK/saved-state.js" '{}' "$WORK/saved3.json"
+check_two "rejected two-name cycle keeps saved values" "$WORK/saved2.json.res" "$WORK/saved3.json.res" '
+  expect($b[0] == $a[0]; "saved selections changed after two-name cycle rejection")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":{"by":"saved","name":"A"}}' "$WORK/preview-saved-A.json"
+check "saved A still resolves through B after rejected overwrite" "$WORK/preview-saved-A.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.edges == {selected:7,total:7} and .summary.faces == {selected:0,total:2}; "edge selection")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":{"by":"saved","name":"B"}}' "$WORK/preview-saved-B.json"
+check "saved B retains its previous value" "$WORK/preview-saved-B.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.edges == {selected:7,total:7} and .summary.faces == {selected:0,total:2}; "old B selection")
+'
+
 # ---------- inset on the material-selected face, verified in world metres ----------
 run_edit mesh-test '{"action":"inset","target":"enclosure/bracket","selection":{"by":"material","material":"Copper"},"thickness":0.06,"depth":-0.04}' "$WORK/inset.json"
 check "inset result and metric geometry" "$WORK/inset.json.res" '
@@ -564,5 +650,313 @@ check_two "saved geometry and material selection survive reopen" "$WORK/after-co
   expect($after.ok == true; "reopened preview") |
   expect($after.summary == $before.summary and $after.selection == $before.selection; "reopened selection")
 '
+run_edit mesh-reopen '{"action":"preview","target":"enclosure/bracket","selection":{"by":"saved","name":"non-steel"}}' "$WORK/reopen-saved.json"
+check_two "saved selection definitions survive reopen" "$WORK/after-copper.json.res" "$WORK/reopen-saved.json.res" '
+  ($a[0]) as $copper | ($b[0]) as $saved |
+  expect($saved.ok == true and $saved.selection == {by:"saved",name:"non-steel"}; "saved descriptor") |
+  expect($saved.summary == $copper.summary and $saved.samples == $copper.samples; "saved definition")
+'
 
-echo "ok: mesh Phase 2 sample checks passed"
+# ---------- core deform/edit actions on metric fixtures ----------
+cat > "$WORK/core-setup.js" <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const U = 100;
+const raw = (p) => [p[0] * U, p[1] * U, p[2] * U];
+function addMesh(name, id, verts, faces) {
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata(verts.map(raw), [], faces);
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  return ob;
+}
+const cubeVerts = [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]];
+const cubeFaces = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+
+addMesh("BendRibbon", "core/bend", [[-1,0,-0.1],[-1,0,0.1],[0,0,-0.1],[0,0,0.1],[1,0,-0.1],[1,0,0.1]], [[0,2,3,1],[2,4,5,3]]);
+const ringVerts = [[-0.2,-0.2,-1],[0.2,-0.2,-1],[0.2,0.2,-1],[-0.2,0.2,-1],[-0.2,-0.2,1],[0.2,-0.2,1],[0.2,0.2,1],[-0.2,0.2,1]];
+const ringFaces = [[3,2,1,0],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+addMesh("TwistBar", "core/twist", ringVerts, ringFaces);
+addMesh("TaperBar", "core/taper", ringVerts, ringFaces);
+addMesh("LatticeCube", "core/lattice", cubeVerts, cubeFaces);
+addMesh("SubdivideCube", "core/subdivide", cubeVerts, cubeFaces);
+addMesh("SmoothCube", "core/smooth", cubeVerts, cubeFaces);
+
+addMesh("WeldMesh", "core/weld",
+  [[-0.5,0,0],[0.5,0,0],[0,0.5,0],[0.5,0.01,0],[0,0.5,0.01]],
+  [[0,1,2],[1,3,4]]);
+
+const bridgeVerts = [];
+for (const z0 of [0, 0.6]) {
+  const z1 = z0 + 0.3;
+  for (const z of [z0, z1]) for (const [x, y] of [[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]) bridgeVerts.push([x,y,z]);
+}
+const bridgeFaces = [[0,3,2,1]];
+for (let i = 0; i < 4; i++) bridgeFaces.push([i, (i + 1) % 4, (i + 1) % 4 + 4, i + 4]);
+bridgeFaces.push([12, 13, 14, 15]);
+for (let i = 0; i < 4; i++) bridgeFaces.push([8 + i, 8 + (i + 1) % 4, 8 + (i + 1) % 4 + 4, 8 + i + 4]);
+const bridgeOb = addMesh("BridgeMesh", "core/bridge", bridgeVerts, bridgeFaces);
+const bridgeMat = D.materials.new("BridgePaint");
+bridgeOb.data.materials.append(bridgeMat);
+
+const loopOb = addMesh("LoopCube", "core/loopcube", cubeVerts, cubeFaces);
+const matA = D.materials.new("LoopBase"), matB = D.materials.new("LoopCutSide");
+loopOb.data.materials.append(matA); loopOb.data.materials.append(matB);
+const loopMats = [0, 0, 1, 1, 1, 1];
+for (let i = 0; i < loopOb.data.polygons.length; i++) loopOb.data.polygons[i].material_index = loopMats[i];
+const uv = loopOb.data.uv_layers.new({name: "UVMap"});
+for (let i = 0; i < uv.data.length; i++) { uv.data[i].uv.x = i * 0.125; uv.data[i].uv.y = i * 0.0625; }
+
+addMesh("ConformSurface", "core/surface", [[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], [[0,1,2,3]]);
+addMesh("ConformTarget", "core/conform", [[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0,0.5,0.7]], [[0,1,2]]);
+
+bpy.ops.object.select_all({action: "DESELECT"});
+return { objects: Array.from(C.scene.objects).length };
+JS
+
+cat > "$WORK/core-state.js" <<'JS'
+const out = {};
+for (const name of ["BendRibbon","TwistBar","TaperBar","LatticeCube","LoopCube"]) {
+  const ob = D.objects.get(name);
+  out[name] = {
+    points: Array.from(ob.data.vertices, (v) => [v.co.x * 0.01 + ob.location.x * 0.01, v.co.y * 0.01 + ob.location.y * 0.01, v.co.z * 0.01 + ob.location.z * 0.01]),
+    vertices: ob.data.vertices.length,
+    edges: ob.data.edges.length,
+    faces: ob.data.polygons.length,
+    mats: Array.from(ob.data.materials).map((m) => m ? m.name : null),
+    faceMats: Array.from(ob.data.polygons).map((p) => p.material_index),
+    uvLayers: Array.from(ob.data.uv_layers).map((l) => l.name),
+    uvValues: ob.data.uv_layers.length ? Array.from(ob.data.uv_layers[0].data).slice(0, 8).map((d) => [d.uv.x, d.uv.y]) : [],
+    props: Array.from(ob.data.keys()).map(String).sort(),
+  };
+}
+return out;
+JS
+
+"$BA" --runtime-dir "$RT" --session core-test session.reset --width 320 --height 240 >/dev/null
+"$BA" --runtime-dir "$RT" --session core-test script.run --path "$WORK/core-setup.js" >/dev/null
+
+run_edit core-test '{"action":"bend","target":"core/bend","selection":{"by":"part"},"axis":[1,0,0],"around":[0,0,1],"angle_deg":90}' "$WORK/core-bend.json"
+check "bend forms an exact circular arc" "$WORK/core-bend.json.res" '
+  expect(.ok == true and .result.angle_deg == 90 and .result.moved_vertices == 4; "envelope") |
+  expect(near(.result.radius; 1.2732395; 1e-5); "radius") |
+  expect(near(.result.after.bounds.min[0]; -0.9003163; 1e-4) and near(.result.after.bounds.max[0]; 0.9003163; 1e-4); "x bounds") |
+  expect(near(.result.after.bounds.min[1]; 0; 1e-5) and near(.result.after.bounds.max[1]; 0.3729232; 1e-4); "y bounds") |
+  expect(near(.result.after.bounds.min[2]; -0.1; 1e-5) and near(.result.after.bounds.max[2]; 0.1; 1e-5); "z bounds")
+'
+run_script core-test "$WORK/core-state.js" '{}' "$WORK/core1.json"
+check "bend keeps center section and arc radius in world metres" "$WORK/core1.json.res" '
+  (.BendRibbon.points) as $p |
+  expect(vnear($p[2]; [0,0,-0.1]; 1e-5) and vnear($p[3]; [0,0,0.1]; 1e-5); "center unchanged") |
+  expect(all($p[]; near((((.[0] * .[0]) + ((.[1] - 1.2732395) * (.[1] - 1.2732395))) | sqrt); 1.2732395; 1e-4)); "arc radius")
+'
+
+run_edit core-test '{"action":"twist","target":"core/twist","selection":{"by":"part"},"axis":[0,0,1],"angle_deg":90}' "$WORK/core-twist.json"
+check "twist rotates selected span around axis" "$WORK/core-twist.json.res" '
+  expect(.ok == true and .result.moved_vertices == 8 and near(.result.length; 2; 1e-6); "envelope")
+'
+run_script core-test "$WORK/core-state.js" '{}' "$WORK/core2.json"
+check "twist end angles match total twist" "$WORK/core2.json.res" '
+  (.TwistBar.points) as $p |
+  expect(vnear($p[0]; [-0.2828427,0,-1]; 1e-4); "bottom corner") |
+  expect(vnear($p[4]; [0,-0.2828427,1]; 1e-4); "top corner")
+'
+
+run_edit core-test '{"action":"taper","target":"core/taper","selection":{"by":"part"},"axis":[0,0,1],"start_scale":1,"end_scale":0.5}' "$WORK/core-taper.json"
+check "taper scales cross-sections linearly" "$WORK/core-taper.json.res" '
+  expect(.ok == true and .result.moved_vertices == 4 and .result.start_scale == 1 and .result.end_scale == 0.5; "envelope")
+'
+run_script core-test "$WORK/core-state.js" '{}' "$WORK/core3.json"
+check "taper keeps near ring and halves far ring" "$WORK/core3.json.res" '
+  (.TaperBar.points) as $p |
+  expect(vnear($p[0]; [-0.2,-0.2,-1]; 1e-5); "near corner unchanged") |
+  expect(vnear($p[4]; [-0.1,-0.1,1]; 1e-5); "far corner halved")
+'
+
+run_edit core-test '{"action":"lattice","target":"core/lattice","selection":{"by":"part"},"divisions":[2,2,2],"offsets":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0.2,0,0]]}' "$WORK/core-lattice.json"
+check "lattice interpolates control offsets" "$WORK/core-lattice.json.res" '
+  expect(.ok == true and .result.moved_vertices == 1; "only max corner moved") |
+  expect(near(.result.after.bounds.max[0]; 0.7; 1e-5) and near(.result.max_move_metres; 0.2; 1e-5); "bounds")
+'
+run_script core-test "$WORK/core-state.js" '{}' "$WORK/core4.json"
+check "lattice leaves unweighted corners fixed" "$WORK/core4.json.res" '
+  (.LatticeCube.points) as $p |
+  expect(vnear($p[6]; [0.7,0.5,0.5]; 1e-5); "moved corner") |
+  expect(vnear($p[0]; [-0.5,-0.5,-0.5]; 1e-5) and vnear($p[5]; [0.5,-0.5,0.5]; 1e-5); "fixed corners")
+'
+
+run_edit core-test '{"action":"subdivide","target":"core/subdivide","selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"cuts":1,"use_grid_fill":true}' "$WORK/core-subdivide.json"
+check "local subdivide splits only selected face edges" "$WORK/core-subdivide.json.res" '
+  expect(.ok == true and .result.selected_edges == 4 and .result.cuts == 1; "envelope") |
+  expect(.result.after.vertices == 13 and .result.after.edges == 20 and .result.after.faces == 9; "topology") |
+  expect(boundsNear(.result.after.bounds; [-0.5,-0.5,-0.5]; [0.5,0.5,0.5]; 1e-5); "bounds")
+'
+
+run_edit core-test '{"action":"smooth","target":"core/smooth","selection":{"by":"part"},"iterations":1,"factor":0.5}' "$WORK/core-smooth.json"
+check "smooth relaxes selected vertices" "$WORK/core-smooth.json.res" '
+  expect(.ok == true and .result.selected_vertices == 8 and .result.iterations == 1; "envelope") |
+  expect(boundsNear(.result.after.bounds; [-0.3333333,-0.3333333,-0.3333333]; [0.3333333,0.3333333,0.3333333]; 1e-4); "smoothed bounds")
+'
+
+run_edit core-test '{"action":"weld","target":"core/weld","selection":{"by":"part"},"distance":0.02}' "$WORK/core-weld.json"
+check "weld merges selected vertices within world distance" "$WORK/core-weld.json.res" '
+  expect(.ok == true and .result.welded_vertices == 2 and .result.distance == 0.02; "envelope") |
+  expect(.result.after.vertices == 3 and .result.after.edges == 3 and .result.after.faces == 1; "welded topology") |
+  expect(boundsNear(.result.after.bounds; [-0.5,0,0]; [0.5,0.5,0]; 1e-5); "bounds")
+'
+
+run_edit core-test '{"action":"conform","target":"core/conform","selection":{"by":"part"},"surface":"core/surface","mode":"axis","axis":[0,0,-1],"offset":0.02}' "$WORK/core-conform-axis.json"
+check "conform axis ray projects to surface plus normal offset" "$WORK/core-conform-axis.json.res" '
+  expect(.ok == true and .result.mode == "axis" and .result.moved_vertices == 3 and .result.skipped_vertices == 0; "envelope") |
+  expect(near(.result.after.bounds.min[2]; 0.02; 1e-5) and near(.result.after.bounds.max[2]; 0.02; 1e-5); "projected z")
+'
+run_edit core-test '{"action":"conform","target":"core/conform","selection":{"by":"part"},"surface":"core/surface","mode":"nearest"}' "$WORK/core-conform-nearest.json"
+check "conform nearest projects to closest surface point" "$WORK/core-conform-nearest.json.res" '
+  expect(.ok == true and .result.mode == "nearest" and .result.moved_vertices == 3; "envelope") |
+  expect(near(.result.after.bounds.min[2]; 0; 1e-5) and near(.result.after.bounds.max[2]; 0; 1e-5); "nearest z")
+'
+
+run_edit core-test '{"action":"bridge","target":"core/bridge","selection":{"by":"boundary"}}' "$WORK/core-bridge.json"
+check "bridge joins two boundary loops" "$WORK/core-bridge.json.res" '
+  expect(.ok == true and .result.loops == 2 and .result.loop_vertices == 4 and .result.bridged_faces == 4; "envelope") |
+  expect(.result.after.vertices == 16 and .result.after.edges == 28 and .result.after.faces == 14; "topology") |
+  expect(boundsNear(.result.after.bounds; [-0.5,-0.5,0]; [0.5,0.5,0.9]; 1e-5); "bounds")
+'
+run_inspect core-test "$WORK/core-bridge-inspect.json"
+check "bridged mesh is closed and manifold" "$WORK/core-bridge-inspect.json.res" '
+  ([.parts[] | select(.name == "BridgeMesh")][0]) as $p |
+  expect($p.issues | zeroIssues; "bridge issues")
+'
+expect_error "bridged mesh has no remaining boundary" EMPTY_SELECTION '{"action":"preview","target":"core/bridge","selection":{"by":"boundary"}}' core-test
+
+run_edit core-test '{"action":"loop_cut","target":"core/loopcube","selection":{"by":"edge_ring","seed":[0.5,0.5,0]},"cuts":1,"slide":0}' "$WORK/core-loopcut.json"
+check "loop_cut inserts a centered quad loop" "$WORK/core-loopcut.json.res" '
+  expect(.ok == true and .result.cuts == 1 and .result.selected_edges == 4 and .result.split_faces == 4; "envelope") |
+  expect(.result.after.vertices == 12 and .result.after.edges == 20 and .result.after.faces == 10; "topology") |
+  expect(boundsNear(.result.after.bounds; [-0.5,-0.5,-0.5]; [0.5,0.5,0.5]; 1e-5); "bounds")
+'
+run_script core-test "$WORK/core-state.js" '{}' "$WORK/core5.json"
+check "loop_cut preserves materials, UVs and inserts mid-height vertices" "$WORK/core5.json.res" '
+  (.LoopCube) as $l |
+  expect($l.mats == ["LoopBase","LoopCutSide"]; "material slots") |
+  expect($l.uvLayers == ["UVMap"]; "uv layer") |
+  expect(any($l.points[]; vnear(.; [0.5,0.5,0]; 1e-5)); "new mid vertex") |
+  expect(($l.points | map(select((.[2] | abs) < 1e-5)) | length) == 4; "four cut vertices")
+'
+run_inspect core-test "$WORK/core-loopcut-inspect.json"
+check "loop-cut mesh remains closed and manifold" "$WORK/core-loopcut-inspect.json.res" '
+  ([.parts[] | select(.name == "LoopCube")][0]) as $p |
+  expect($p.issues | zeroIssues; "loop_cut issues")
+'
+
+# ---------- core validation and no-op guards ----------
+expect_error "bend rejects parallel axis and around" INVALID_OPTION '{"action":"bend","target":"core/bend","selection":{"by":"part"},"axis":[0,0,1],"around":[0,0,2],"angle_deg":30}' core-test
+expect_error "twist rejects zero angle" INVALID_OPTION '{"action":"twist","target":"core/twist","selection":{"by":"part"},"angle_deg":0}' core-test
+expect_error "taper rejects no-op scales" INVALID_OPTION '{"action":"taper","target":"core/taper","selection":{"by":"part"},"start_scale":1,"end_scale":1}' core-test
+expect_error "lattice rejects wrong control count" INVALID_OPTION '{"action":"lattice","target":"core/lattice","selection":{"by":"part"},"divisions":[2,2,2],"offsets":[[0,0,0]]}' core-test
+expect_error "lattice rejects zero offsets" INVALID_OPTION '{"action":"lattice","target":"core/lattice","selection":{"by":"part"},"divisions":[2,2,2],"offsets":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]]}' core-test
+expect_error "conform rejects same target surface" INVALID_OPTION '{"action":"conform","target":"core/conform","surface":"core/conform"}' core-test
+expect_error "conform axis option requires axis mode" INVALID_OPTION '{"action":"conform","target":"core/conform","surface":"core/surface","axis":[0,0,1]}' core-test
+expect_error "weld rejects distance with no nearby pair" INVALID_OPTION '{"action":"weld","target":"core/smooth","selection":{"by":"part"},"distance":0.0001}' core-test
+expect_error "bridge needs boundary edges" SELECTION_NOT_APPLICABLE '{"action":"bridge","target":"core/loopcube","selection":{"by":"edge_angle","min_degrees":30}}' core-test
+expect_error "loop_cut needs an edge ring" SELECTION_NOT_APPLICABLE '{"action":"loop_cut","target":"core/lattice","selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9}}' core-test
+expect_error "subdivide rejects cut count" INVALID_OPTION '{"action":"subdivide","target":"core/subdivide","cuts":0}' core-test
+expect_error "smooth rejects zero factor" INVALID_OPTION '{"action":"smooth","target":"core/smooth","factor":0}' core-test
+
+# ---------- remesh and sculpt on transformed metric fixtures ----------
+cat > "$WORK/adv-setup.js" <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const U = 100;
+const raw = (p) => [p[0] * U, p[1] * U, p[2] * U];
+function addMesh(name, id, verts, faces) {
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata(verts.map(raw), [], faces);
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  return ob;
+}
+const cubeVerts = [[-0.25,-0.25,-0.25],[0.25,-0.25,-0.25],[0.25,0.25,-0.25],[-0.25,0.25,-0.25],[-0.25,-0.25,0.25],[0.25,-0.25,0.25],[0.25,0.25,0.25],[-0.25,0.25,0.25]];
+const cubeFaces = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+const remesh = addMesh("RemeshCube", "adv/remesh", cubeVerts, cubeFaces);
+const remeshMat = D.materials.new("RemeshMat");
+remesh.data.materials.append(remeshMat);
+const sculpt = addMesh("SculptMesh", "adv/sculpt",
+  [[-0.25,-0.25,0],[0.25,-0.25,0],[0.25,0.25,0],[-0.25,0.25,0],[0,0,0.5]],
+  [[0,1,4],[1,2,4],[2,3,4],[3,0,4],[3,2,1,0]]);
+sculpt.location = [100, 200, 0];
+sculpt.rotation_euler = [0, 0, Math.PI / 2];
+const sculptMat = D.materials.new("SculptPaint");
+sculpt.data.materials.append(sculptMat);
+bpy.ops.object.select_all({action: "DESELECT"});
+C.view_layer.update();
+return { objects: Array.from(C.scene.objects).length };
+JS
+
+cat > "$WORK/adv-state.js" <<'JS'
+const out = {};
+for (const name of ["RemeshCube", "SculptMesh"]) {
+  const ob = D.objects.get(name);
+  out[name] = {
+    mats: Array.from(ob.data.materials).map((m) => m ? m.name : null),
+    vertices: ob.data.vertices.length,
+    edges: ob.data.edges.length,
+    faces: ob.data.polygons.length,
+    location: Array.from(ob.location),
+    rotation: Array.from(ob.rotation_euler),
+  };
+}
+return out;
+JS
+
+"$BA" --runtime-dir "$RT" --session adv-test session.reset --width 320 --height 240 >/dev/null
+"$BA" --runtime-dir "$RT" --session adv-test script.run --path "$WORK/adv-setup.js" >/dev/null
+
+run_edit adv-test '{"action":"remesh","target":"adv/remesh","voxel_size":0.1}' "$WORK/adv-remesh.json"
+check "remesh voxel size uses world metres" "$WORK/adv-remesh.json.res" '
+  expect(.ok == true and .result.voxel_size == 0.1 and .result.mode == "dual_contour"; "envelope") |
+  expect(.result.remeshed_vertices == 152 and .result.remeshed_triangles == 300; "voxel grid result") |
+  expect(.result.after.vertices == 152 and .result.after.faces == 300; "after topology") |
+  expect(boundsNear(.result.after.bounds; [-0.25,-0.25,-0.25]; [0.25,0.25,0.25]; 1e-4); "remesh bounds")
+'
+run_script adv-test "$WORK/adv-state.js" '{}' "$WORK/adv1.json"
+check "remesh preserves material slot and object transform" "$WORK/adv1.json.res" '
+  (.RemeshCube) as $r |
+  expect($r.mats == ["RemeshMat"]; "remesh material slot") |
+  expect($r.vertices == 152 and $r.faces == 300; "remesh topology")
+'
+run_inspect adv-test "$WORK/adv-remesh-inspect.json"
+check "remeshed surface is manifold" "$WORK/adv-remesh-inspect.json.res" '
+  ([.parts[] | select(.name == "RemeshCube")][0]) as $p |
+  expect($p.issues | zeroIssues; "remesh issues")
+'
+
+run_edit adv-test '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.5],"radius":0.4,"strength":0.1}]}' "$WORK/adv-sculpt.json"
+check "sculpt world-space inflate moves apex in metric transformed part" "$WORK/adv-sculpt.json.res" '
+  expect(.ok == true and .result.strokes == 1 and .result.strokes_applied == 1 and .result.vertices_affected == 1; "envelope") |
+  expect(near(.result.max_move_metres; 0.1; 1e-4); "metric displacement") |
+  expect(boundsNear(.result.after.bounds; [0.75,1.75,0]; [1.25,2.25,0.6]; 1e-4); "sculpt world bounds")
+'
+run_script adv-test "$WORK/adv-state.js" '{}' "$WORK/adv2.json"
+check "sculpt preserves topology, material and transform" "$WORK/adv2.json.res" '
+  (.SculptMesh) as $s |
+  expect($s.mats == ["SculptPaint"]; "material slot") |
+  expect($s.vertices == 5 and $s.edges == 8 and $s.faces == 5; "topology") |
+  expect(vnear($s.location; [100,200,0]; 1e-6) and near($s.rotation[2]; 1.5707963; 1e-6); "transform")
+'
+
+expect_error "remesh rejects zero voxel size" INVALID_OPTION '{"action":"remesh","target":"adv/remesh","voxel_size":0}' adv-test
+expect_error "remesh rejects bad mode" INVALID_OPTION '{"action":"remesh","target":"adv/remesh","voxel_size":0.1,"mode":"fast"}' adv-test
+expect_error "remesh rejects partial selection" SELECTION_NOT_APPLICABLE '{"action":"remesh","target":"adv/remesh","selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"voxel_size":0.1}' adv-test
+expect_error "sculpt rejects empty strokes" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[]}' adv-test
+expect_error "sculpt rejects zero radius" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.6],"radius":0,"strength":0.1}]}' adv-test
+expect_error "sculpt grab requires delta" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"grab","at":[1,2,0.6],"radius":0.4}]}' adv-test
+expect_error "sculpt rejects delta on inflate" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.6],"radius":0.4,"strength":0.1,"delta":[0,0,0.1]}]}' adv-test
+expect_error "sculpt rejects missing brush contact" SELECTION_NOT_APPLICABLE '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[10,10,10],"radius":0.1,"strength":0.1}]}' adv-test
+expect_error "sculpt rejects zero-strength no-op" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.6],"radius":0.4,"strength":0}]}' adv-test
+
+echo "ok: mesh Phase 2 checks passed"
