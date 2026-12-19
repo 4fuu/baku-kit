@@ -44,11 +44,9 @@ const BK_EPSILON = 1e-12;
 const BK_WORLD_EPSILON = 1e-12;
 const BK_UV_BOUNDS_EPS = 1e-6;
 const BK_UV_AREA_EPS = 1e-14;
-const BK_OVERLAP_AREA_FLOOR = 1e-14;
-const BK_OVERLAP_REL_EPS = 1e-4;
-const BK_OVERLAP_MAX_TOL_PX = 64;
 const BK_ISLAND_UV_TOL = 1e-5;
 const bkFloat32Scratch = new Float32Array(1);
+const bkFloat32BitScratch = new Uint32Array(bkFloat32Scratch.buffer);
 
 // ---------------------------------------------------------------------------
 // Errors, coercion and option validation
@@ -93,6 +91,36 @@ function bkClean(value) {
 function bkFloat32(value) {
   bkFloat32Scratch[0] = value;
   return bkFloat32Scratch[0];
+}
+
+function bkFloat32Parts(value) {
+  bkFloat32Scratch[0] = value;
+  const bits = bkFloat32BitScratch[0];
+  const exponent = (bits >>> 23) & 0xff;
+  const fraction = bits & 0x7fffff;
+  if (exponent === 0) {
+    if (fraction === 0) return [0, 0];
+    return [(bits >>> 31) ? -fraction : fraction, -149];
+  }
+  if (exponent === 0xff) return [0, 0];
+  const mantissa = 0x800000 | fraction;
+  return [(bits >>> 31) ? -mantissa : mantissa, exponent - 150];
+}
+
+function bkExactUvScale(uvData) {
+  let minExp = Infinity;
+  for (let i = 0; i < uvData.length; i++) {
+    if (uvData[i] === 0) continue;
+    const parts = bkFloat32Parts(uvData[i]);
+    if (parts[0] !== 0 && parts[1] < minExp) minExp = parts[1];
+  }
+  return Number.isFinite(minExp) && minExp < 0 ? -minExp : 0;
+}
+
+function bkExactUvInt(value, scale) {
+  if (value === 0) return 0n;
+  const parts = bkFloat32Parts(value);
+  return BigInt(parts[0]) << BigInt(parts[1] + scale);
 }
 
 function bkFormatValue(value) {
@@ -976,14 +1004,142 @@ function bkTriangleOverlapArea(ta, tb) {
     }
   }
   if (poly.length < 3) return 0;
+  const ox = poly[0][0], oy = poly[0][1];
   let sum = 0;
   for (let i = 0; i < poly.length; i++) {
     const p0 = poly[i];
     const p1 = poly[(i + 1) % poly.length];
-    sum += p0[0] * p1[1] - p1[0] * p0[1];
+    const x0 = p0[0] - ox, y0 = p0[1] - oy;
+    const x1 = p1[0] - ox, y1 = p1[1] - oy;
+    sum += x0 * y1 - x1 * y0;
   }
   const area = Math.abs(sum) * 0.5;
-  return bkIsFiniteNumber(area) && area > BK_OVERLAP_AREA_FLOOR ? area : 0;
+  return bkIsFiniteNumber(area) && area > 0 ? area : 0;
+}
+
+// Exact SAT for two non-degenerate float32 UV triangles. Projection intervals
+// are compared as BigInts, so shared edges, shared vertices and touching
+// islands are distinguished from any positive-area intersection without a
+// tolerance. Same-island and same-side folded pairs are not skipped.
+function bkExactAxesSeparateOrTouch(xa, ya, xb, yb) {
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const dx = xa[ej] - xa[ei];
+    const dy = ya[ej] - ya[ei];
+    if (dx === 0n && dy === 0n) return true;
+    let a0 = dx * ya[0] - dy * xa[0];
+    let a1 = dx * ya[1] - dy * xa[1];
+    let a2 = dx * ya[2] - dy * xa[2];
+    let amin = a0 < a1 ? a0 : a1;
+    if (a2 < amin) amin = a2;
+    let amax = a0 > a1 ? a0 : a1;
+    if (a2 > amax) amax = a2;
+    let b0 = dx * yb[0] - dy * xb[0];
+    let b1 = dx * yb[1] - dy * xb[1];
+    let b2 = dx * yb[2] - dy * xb[2];
+    let bmin = b0 < b1 ? b0 : b1;
+    if (b2 < bmin) bmin = b2;
+    let bmax = b0 > b1 ? b0 : b1;
+    if (b2 > bmax) bmax = b2;
+    const lo = amin > bmin ? amin : bmin;
+    const hi = amax < bmax ? amax : bmax;
+    if (lo >= hi) return true;
+  }
+  return false;
+}
+
+function bkExactPositiveArea(ta, tb) {
+  if (bkExactAxesSeparateOrTouch(ta.exX, ta.exY, tb.exX, tb.exY)) return false;
+  if (bkExactAxesSeparateOrTouch(tb.exX, tb.exY, ta.exX, ta.exY)) return false;
+  return true;
+}
+
+function bkCcwUvVerts(ta) {
+  const v = [ta.u0, ta.v0, ta.u1, ta.v1, ta.u2, ta.v2];
+  if (ta.exSign < 0) {
+    const tu = v[2], tv = v[3];
+    v[2] = v[4]; v[3] = v[5];
+    v[4] = tu; v[5] = tv;
+  }
+  return v;
+}
+
+function bkRowInterval(verts, y) {
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const ax = verts[2 * ei], ay = verts[2 * ei + 1];
+    const bx = verts[2 * ej], by = verts[2 * ej + 1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const c = dx * (y - ay) + dy * ax;
+    if (dy === 0) {
+      if (!(c > 0)) return null;
+    } else {
+      const bound = c / dy;
+      if (dy > 0) {
+        if (bound < hi) hi = bound;
+      } else {
+        if (bound > lo) lo = bound;
+      }
+    }
+  }
+  return lo < hi ? [lo, hi] : null;
+}
+
+function bkExactPointStrictInTri(exX, exY, exSign, i, j, resolution, scale) {
+  const twoScale = 1n << BigInt(scale);
+  const twoRes = BigInt(2 * resolution);
+  const px = BigInt(2 * i + 1) * twoScale;
+  const py = BigInt(2 * j + 1) * twoScale;
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const dx = exX[ej] - exX[ei];
+    const dy = exY[ej] - exY[ei];
+    const nx = px - twoRes * exX[ei];
+    const ny = py - twoRes * exY[ei];
+    const cross = dx * ny - dy * nx;
+    if (exSign > 0) {
+      if (cross <= 0n) return false;
+    } else if (cross >= 0n) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function bkIntersectionCenterHit(ta, tb, resolution, scale) {
+  const a = bkCcwUvVerts(ta);
+  const b = bkCcwUvVerts(tb);
+  const minY = Math.max(Math.min(a[1], a[3], a[5]), Math.min(b[1], b[3], b[5]));
+  const maxY = Math.min(Math.max(a[1], a[3], a[5]), Math.max(b[1], b[3], b[5]));
+  if (!(minY < maxY)) return { hit: false, pixel: null, uv: null };
+  let j0 = Math.floor(minY * resolution - 0.5) - 1;
+  let j1 = Math.ceil(maxY * resolution - 0.5) + 1;
+  if (j0 < 0) j0 = 0;
+  if (j1 >= resolution) j1 = resolution - 1;
+  const padPx = 1e-6;
+  for (let j = j0; j <= j1; j++) {
+    const y = (j + 0.5) / resolution;
+    const ia = bkRowInterval(a, y);
+    if (ia === null) continue;
+    const ib = bkRowInterval(b, y);
+    if (ib === null) continue;
+    const L = ia[0] > ib[0] ? ia[0] : ib[0];
+    const U = ia[1] < ib[1] ? ia[1] : ib[1];
+    if (L > U + 1e-12) continue;
+    let i0 = Math.floor(L * resolution - 0.5 - padPx) + 1;
+    if (i0 < 0) i0 = 0;
+    let i1 = Math.ceil(U * resolution - 0.5 + padPx) - 1;
+    if (i1 >= resolution) i1 = resolution - 1;
+    for (let i = i0; i <= i1; i++) {
+      if (!bkExactPointStrictInTri(ta.exX, ta.exY, ta.exSign, i, j, resolution, scale)) continue;
+      if (!bkExactPointStrictInTri(tb.exX, tb.exY, tb.exSign, i, j, resolution, scale)) continue;
+      return { hit: true, pixel: [i, j], uv: [(i + 0.5) / resolution, (j + 0.5) / resolution] };
+    }
+  }
+  return { hit: false, pixel: null, uv: null };
 }
 
 function bkOrient2D(ax, ay, bx, by, cx, cy) {
@@ -1055,6 +1211,7 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
   }
   const uvData = bkReadUvLayerData(me, layerIndex);
   bkAssertFiniteUv(uvData, layerName);
+  const exactScale = bkExactUvScale(uvData);
   const R = resolution;
 
   const wco = new Float64Array(topo.nv * 3);
@@ -1128,10 +1285,14 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       throw bkFail("INVALID_GEOMETRY", "target triangle world area is not finite",
         "Repair vertex coordinates or object scale", { triangle: ti });
     }
+    const exX = [bkExactUvInt(u0, exactScale), bkExactUvInt(u1, exactScale), bkExactUvInt(u2, exactScale)];
+    const exY = [bkExactUvInt(v0, exactScale), bkExactUvInt(v1, exactScale), bkExactUvInt(v2, exactScale)];
+    const exArea = (exX[1] - exX[0]) * (exY[2] - exY[0]) - (exY[1] - exY[0]) * (exX[2] - exX[0]);
     const rec = {
       l0: l0, l1: l1, l2: l2, poly: poly,
       u0: u0, v0: v0, u1: u1, v1: v1, u2: u2, v2: v2,
       signedArea: signedUv, ua: uvA, wa: wA,
+      exX: exX, exY: exY, exSign: exArea > 0n ? 1 : (exArea < 0n ? -1 : 0),
       minU: Math.min(u0, u1, u2), maxU: Math.max(u0, u1, u2),
       minV: Math.min(v0, v1, v2), maxV: Math.max(v0, v1, v2)
     };
@@ -1346,9 +1507,10 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
     }
   }
 
-  // Triangle-pair overlap using convex clipping; positive area only, so shared
-  // edges, vertices and touching islands are not flagged.
-  const overlapCapAreaUv = BK_OVERLAP_MAX_TOL_PX / (R * R);
+  // Triangle-pair overlap: every exact positive-area intersection is reported
+  // and blocks by default, with no area or tolerance exemption. Shared edges,
+  // vertices and touching islands are excluded by exact SAT. Strict common pixel
+  // centers at the declared resolution are recorded as sampling evidence only.
   const candidates = [];
   for (let ti = 0; ti < ntri; ti++) {
     const tr = tris[ti];
@@ -1356,6 +1518,7 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
   }
   candidates.sort((a, b) => (tris[a].minU - tris[b].minU) || (a - b));
   let overlapPairs = 0;
+  let centerHitPairs = 0;
   let overlapTotalArea = 0;
   let maxOverlapArea = 0;
   const overlapFaces = new Set();
@@ -1365,41 +1528,41 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
     const ta = tris[candidates[i]];
     for (let j = i + 1; j < candidates.length; j++) {
       const tb = tris[candidates[j]];
-      if (tb.minU >= ta.maxU - 1e-12) break;
-      if (tb.maxU <= ta.minU + 1e-12) continue;
-      if (tb.minV >= ta.maxV - 1e-12 || tb.maxV <= ta.minV + 1e-12) continue;
-      const overlapThreshold = Math.max(
-        BK_OVERLAP_AREA_FLOOR,
-        Math.min(BK_OVERLAP_REL_EPS * Math.min(ta.ua, tb.ua), overlapCapAreaUv)
-      );
+      if (tb.minU >= ta.maxU) break;
+      if (tb.maxU <= ta.minU) continue;
+      if (tb.minV >= ta.maxV || tb.maxV <= ta.minV) continue;
+      if (!bkExactPositiveArea(ta, tb)) continue;
       const area = bkTriangleOverlapArea(ta, tb);
-      if (area > overlapThreshold) {
-        overlapPairs++;
-        overlapTotalArea += area;
-        if (area > maxOverlapArea) maxOverlapArea = area;
-        const polyA = ta.poly;
-        const polyB = tb.poly;
-        if (polyA >= 0) overlapFaces.add(polyA);
-        if (polyB >= 0) overlapFaces.add(polyB);
-        const ia = (polyA >= 0 && polyA < topo.nf) ? islandOfFace[polyA] : -1;
-        const ib = (polyB >= 0 && polyB < topo.nf) ? islandOfFace[polyB] : -1;
-        if (ia >= 0 && ib >= 0) {
-          const lo = ia < ib ? ia : ib;
-          const hi = ia < ib ? ib : ia;
-          overlapIslandPairs.add(lo + ":" + hi);
-        }
-        if (overlapSamples.length < BK_MAX_REPORT_SAMPLES) {
-          overlapSamples.push({
-            triangle_a: candidates[i],
-            triangle_b: candidates[j],
-            face_a: polyA,
-            face_b: polyB,
-            island_a: ia,
-            island_b: ib,
-            area_uv: bkClean(area),
-            area_px: bkClean(area * R * R)
-          });
-        }
+      const center = bkIntersectionCenterHit(ta, tb, R, exactScale);
+      overlapPairs++;
+      if (center.hit) centerHitPairs++;
+      overlapTotalArea += area;
+      if (area > maxOverlapArea) maxOverlapArea = area;
+      const polyA = ta.poly;
+      const polyB = tb.poly;
+      if (polyA >= 0) overlapFaces.add(polyA);
+      if (polyB >= 0) overlapFaces.add(polyB);
+      const ia = (polyA >= 0 && polyA < topo.nf) ? islandOfFace[polyA] : -1;
+      const ib = (polyB >= 0 && polyB < topo.nf) ? islandOfFace[polyB] : -1;
+      if (ia >= 0 && ib >= 0) {
+        const lo = ia < ib ? ia : ib;
+        const hi = ia < ib ? ib : ia;
+        overlapIslandPairs.add(lo + ":" + hi);
+      }
+      if (overlapSamples.length < BK_MAX_REPORT_SAMPLES) {
+        overlapSamples.push({
+          triangle_a: candidates[i],
+          triangle_b: candidates[j],
+          face_a: polyA,
+          face_b: polyB,
+          island_a: ia,
+          island_b: ib,
+          area_uv: bkClean(area),
+          area_px: bkClean(area * R * R),
+          center_hit: center.hit,
+          center_pixel: center.hit ? center.pixel : null,
+          center_uv: center.hit ? [bkClean(center.uv[0]), bkClean(center.uv[1])] : null
+        });
       }
     }
   }
@@ -1475,10 +1638,9 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       total_area_uv: bkClean(overlapTotalArea),
       total_area_px: bkClean(overlapTotalArea * R * R),
       max_area_uv: bkClean(maxOverlapArea),
-      tolerance_area_uv: BK_OVERLAP_AREA_FLOOR,
-      relative_tolerance: BK_OVERLAP_REL_EPS,
-      tolerance_cap_px: BK_OVERLAP_MAX_TOL_PX,
-      tolerance_cap_area_uv: bkClean(overlapCapAreaUv),
+      center_hit_pairs: centerHitPairs,
+      center_miss_pairs: overlapPairs - centerHitPairs,
+      center_is_sampler_guarantee: false,
       samples: overlapSamples
     },
     checks: {

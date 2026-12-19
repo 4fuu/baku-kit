@@ -7,10 +7,11 @@
 # smart_project), fractional pixel-margin packing, independent absolute px/m and
 # world-area recomputation, exact double-island overlap versus adjacent touching
 # non-overlap, partial overlap, out-of-bounds reporting, degenerate-UV and
-# zero-world-area blocking, 16K tiny overlap versus shared-edge control, all-island
-# density including beyond the 64-item cap, metric scenes, shared mesh copy-on-write
-# with identity reassignment, save/reopen, pre-write failure envelopes with zero
-# scene changes, and post-write throw rollback.
+# zero-world-area blocking, exact positive-area detection with strict shared
+# pixel-center samples, 16K tiny/large/wedge6 overlaps, float32 slivers, same-side
+# folds, all-island density including beyond the 64-item cap, metric scenes, shared
+# mesh copy-on-write with identity reassignment, save/reopen, pre-write failure
+# envelopes with zero scene changes, and post-write throw rollback.
 #
 # Environment:
 #   BK_BA     path to Baku 0.7.5 ba executable
@@ -556,15 +557,19 @@ for (let i = 0; i < 6; i++) {
   sharedEdgeLayer.data[i].uv.y = sharedEdgeUv[i][1];
 }
 addPart("SharedEdgePart", "fixture/shared-edge", sharedEdgeMe);
-const largeX = 0.5 - 32 / 16384;
-trianglePairPart(
-  "LargeOverlapPart", "fixture/large-overlap",
-  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
-  [
-    [0.125, 0.125], [0.5, 0.125], [0.125, 0.5],
-    [largeX, 0.125], [largeX + 0.375, 0.125], [largeX, 0.5]
-  ]
-);
+function largeWedgePair(name, id, widthPx) {
+  const x = 0.5 - widthPx / 16384;
+  trianglePairPart(
+    name, id,
+    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
+    [
+      [0.125, 0.125], [0.5, 0.125], [0.125, 0.5],
+      [x, 0.125], [x + 0.375, 0.125], [x, 0.5]
+    ]
+  );
+}
+largeWedgePair("LargeWedge6Part", "fixture/large-wedge6", 6);
+largeWedgePair("LargeOverlapPart", "fixture/large-overlap", 32);
 trianglePairPart(
   "LargeTouchPart", "fixture/large-touch",
   [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
@@ -573,6 +578,38 @@ trianglePairPart(
     [0.5, 0.125], [0.875, 0.125], [0.5, 0.5]
   ]
 );
+function floatSliverPair(name, id, k) {
+  const c = 0.625 + k / 16384;
+  const a = c + 2 ** -24;
+  const b = c - 2 ** -24;
+  trianglePairPart(
+    name, id,
+    [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
+    [
+      [a, 0.125], [a, 0.5], [a - 0.375, 0.125],
+      [b, 0.125], [b + 0.25, 0.125], [b, 0.5]
+    ]
+  );
+}
+floatSliverPair("FloatSliverNoCenterPart", "fixture/float-sliver-no-center", 0);
+floatSliverPair("FloatSliverCenterPart", "fixture/float-sliver-center", 0.5);
+const sameSideFoldMe = D.meshes.new("SameSideFoldMesh");
+sameSideFoldMe.from_pydata(
+  [[0, 0, 0], [1, 0, 0], [0.5, 1, 0], [0.5, -0.5, 0]],
+  [],
+  [[0, 1, 2], [1, 0, 3]]
+);
+sameSideFoldMe.update();
+const sameSideFoldUv = sameSideFoldMe.uv_layers.new({ name: "UVMap" });
+const foldLoopUvs = [
+  [0.25, 0.25], [0.5, 0.25], [0.375, 0.5],
+  [0.5, 0.25], [0.25, 0.25], [0.375, 0.5]
+];
+for (let i = 0; i < 6; i++) {
+  sameSideFoldUv.data[i].uv.x = foldLoopUvs[i][0];
+  sameSideFoldUv.data[i].uv.y = foldLoopUvs[i][1];
+}
+addPart("SameSideFoldPart", "fixture/same-side-fold", sameSideFoldMe);
 const gridMe = D.meshes.new("UnwrapGridMesh");
 const gridVerts = [];
 const gridFaces = [];
@@ -885,8 +922,15 @@ assert len(ur["islands"]["items"]) == 6
 for item in ur["islands"]["items"]:
     assert item["faces"] == 1 and item["triangles"] == 2 and item["px_per_m"] > 0
 assert sum(i["uv_area"] for i in ur["islands"]["items"]) > 0.7
-assert ur["overlap"]["pair_count"] == 0 and ur["overlap"]["face_count"] == 0
-assert ur["overlap"]["island_pair_count"] == 0 and ur["overlap"]["total_area_uv"] == 0
+# Zero-margin ANGLE_BASED unwrap leaves real float32 seam slivers between the six
+# cube islands; exact positive-area checks block them without an area threshold.
+assert ur["overlap"]["pair_count"] > 0 and ur["overlap"]["face_count"] > 0
+assert ur["overlap"]["island_pair_count"] > 0
+assert 0 < ur["overlap"]["total_area_uv"] < 1e-6
+assert 0 < ur["overlap"]["max_area_uv"] < 1e-6
+assert ur["overlap"]["center_hit_pairs"] == 0
+assert ur["overlap"]["center_miss_pairs"] == ur["overlap"]["pair_count"]
+assert ur["overlap"]["center_is_sampler_guarantee"] is False
 assert ur["out_of_bounds"]["face_count"] == 0 and ur["out_of_bounds"]["loop_count"] == 0
 assert ur["bounds"]["min"][0] >= -1e-6 and ur["bounds"]["min"][1] >= -1e-6
 assert ur["bounds"]["max"][0] <= 1 + 1e-6 and ur["bounds"]["max"][1] <= 1 + 1e-6
@@ -895,9 +939,9 @@ assert ur["triangles"] == {
     "zero_world_area": 0, "zero_world_area_faces": []
 }
 assert ur["margin"]["border_px"] >= -0.01 and ur["margin"]["min_px"] >= -0.01
-assert ur["checks"]["in_bounds"] is True and ur["checks"]["no_overlap"] is True
+assert ur["checks"]["in_bounds"] is True and ur["checks"]["no_overlap"] is False
 assert ur["checks"]["margin_ok"] is True and ur["checks"]["density_ok"] is True
-assert ur["checks"]["all_ok"] is True
+assert ur["checks"]["all_ok"] is False
 
 pack = res("author_pack")
 assert pack["ok"] is True and pack["changed"] is True and pack["read_only"] is False
@@ -929,6 +973,7 @@ assert near(pr["uv_area"], exp_ua2, 1e-4)
 assert near(pr["px_per_m"], exp_px2, 1e-4), (pr["px_per_m"], exp_px2)
 assert pr["islands"]["count"] == 6
 assert pr["overlap"]["pair_count"] == 0 and pr["overlap"]["face_count"] == 0
+assert pr["overlap"]["center_hit_pairs"] == 0 and pr["overlap"]["center_miss_pairs"] == 0
 assert pr["out_of_bounds"]["face_count"] == 0 and pr["out_of_bounds"]["loop_count"] == 0
 assert pr["bounds"]["min"][0] >= 0 and pr["bounds"]["min"][1] >= 0
 assert pr["bounds"]["max"][0] <= 1 and pr["bounds"]["max"][1] <= 1
@@ -1134,8 +1179,12 @@ run_uv "$S_REPORT" '{"op":"report","part":"fixture/uv-collapse","resolution":102
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/world-collinear","resolution":1024}' "$WORK/rep_world_collinear.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/tiny-overlap","resolution":16384}' "$WORK/rep_tiny_overlap.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/shared-edge","resolution":16384}' "$WORK/rep_shared_edge.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/large-wedge6","resolution":16384}' "$WORK/rep_large_wedge6.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/large-overlap","resolution":16384}' "$WORK/rep_large_overlap.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/large-touch","resolution":16384}' "$WORK/rep_large_touch.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/float-sliver-no-center","resolution":16384}' "$WORK/rep_sliver_no_center.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/float-sliver-center","resolution":16384}' "$WORK/rep_sliver_center.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/same-side-fold","resolution":16384}' "$WORK/rep_same_side_fold.json"
 run_probe "$S_REPORT" "$WORK/rep_after.json"
 close_session "$S_REPORT"
 open_existing "$S_UNWRAP" "$WORK/reports.blend"
@@ -1305,12 +1354,19 @@ assert tiny["overlap"]["island_pair_count"] == 1
 assert near(tiny["overlap"]["total_area_uv"], small_area_uv, 1e-4)
 assert near(tiny["overlap"]["total_area_px"], 18.0, 1e-4), tiny["overlap"]
 assert near(tiny["overlap"]["max_area_uv"], small_area_uv, 1e-4)
-assert tiny["overlap"]["tolerance_area_uv"] == 1e-14
-assert tiny["overlap"]["relative_tolerance"] == 1e-4
-assert tiny["overlap"]["tolerance_cap_px"] == 64
-assert near(tiny["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
+assert tiny["overlap"]["center_hit_pairs"] == 1
+assert tiny["overlap"]["center_miss_pairs"] == 0
+assert tiny["overlap"]["center_is_sampler_guarantee"] is False
+assert "tolerance_area_uv" not in tiny["overlap"]
+assert "relative_tolerance" not in tiny["overlap"]
 assert len(tiny["overlap"]["samples"]) == 1
 assert near(tiny["overlap"]["samples"][0]["area_px"], 18.0, 1e-4)
+assert tiny["overlap"]["samples"][0]["center_hit"] is True
+assert len(tiny["overlap"]["samples"][0]["center_pixel"]) == 2
+assert near(tiny["overlap"]["samples"][0]["center_uv"][0] * R16 - 0.5,
+            tiny["overlap"]["samples"][0]["center_pixel"][0], 1e-12)
+assert near(tiny["overlap"]["samples"][0]["center_uv"][1] * R16 - 0.5,
+            tiny["overlap"]["samples"][0]["center_pixel"][1], 1e-12)
 assert tiny["out_of_bounds"]["face_count"] == 0
 assert tiny["triangles"]["degenerate_uv"] == 0 and tiny["triangles"]["zero_world_area"] == 0
 assert tiny["checks"]["in_bounds"] is True
@@ -1348,15 +1404,38 @@ assert large["overlap"]["island_pair_count"] == 1
 assert near(large["overlap"]["total_area_uv"], 512.0 / (R16 ** 2), 1e-4), large["overlap"]
 assert near(large["overlap"]["total_area_px"], 512.0, 1e-4), large["overlap"]
 assert near(large["overlap"]["max_area_uv"], 512.0 / (R16 ** 2), 1e-4)
-assert large["overlap"]["tolerance_area_uv"] == 1e-14
-assert large["overlap"]["relative_tolerance"] == 1e-4
-assert large["overlap"]["tolerance_cap_px"] == 64
-assert near(large["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
+assert large["overlap"]["center_hit_pairs"] == 1
+assert large["overlap"]["center_miss_pairs"] == 0
+assert large["overlap"]["center_is_sampler_guarantee"] is False
 assert len(large["overlap"]["samples"]) == 1
 assert near(large["overlap"]["samples"][0]["area_px"], 512.0, 1e-4)
+assert large["overlap"]["samples"][0]["center_hit"] is True
 assert large["checks"]["in_bounds"] is True
 assert large["checks"]["no_overlap"] is False
 assert large["checks"]["all_ok"] is False
+
+wedge6 = report_of("rep_large_wedge6")["report"]
+assert wedge6["resolution"] == 16384
+assert wedge6["islands"]["count"] == 2
+assert wedge6["overlap"]["pair_count"] == 1
+assert wedge6["overlap"]["face_count"] == 2
+assert wedge6["overlap"]["island_pair_count"] == 1
+assert near(wedge6["overlap"]["total_area_uv"], 18.0 / (R16 ** 2), 1e-4), wedge6["overlap"]
+assert near(wedge6["overlap"]["total_area_px"], 18.0, 1e-4), wedge6["overlap"]
+assert near(wedge6["overlap"]["max_area_uv"], 18.0 / (R16 ** 2), 1e-4)
+assert wedge6["overlap"]["center_hit_pairs"] == 1
+assert wedge6["overlap"]["center_miss_pairs"] == 0
+assert wedge6["overlap"]["center_is_sampler_guarantee"] is False
+assert len(wedge6["overlap"]["samples"]) == 1
+ws = wedge6["overlap"]["samples"][0]
+assert near(ws["area_px"], 18.0, 1e-4)
+assert ws["center_hit"] is True
+assert ws["center_pixel"] == [8186, 2048], ws
+assert near(ws["center_uv"][0], 8186.5 / 16384.0, 1e-9)
+assert near(ws["center_uv"][1], 2048.5 / 16384.0, 1e-9)
+assert wedge6["checks"]["in_bounds"] is True
+assert wedge6["checks"]["no_overlap"] is False
+assert wedge6["checks"]["all_ok"] is False
 
 touch = report_of("rep_large_touch")["report"]
 assert touch["resolution"] == 16384
@@ -1365,11 +1444,60 @@ assert touch["overlap"]["pair_count"] == 0
 assert touch["overlap"]["face_count"] == 0
 assert touch["overlap"]["island_pair_count"] == 0
 assert touch["overlap"]["total_area_uv"] == 0 and touch["overlap"]["total_area_px"] == 0
-assert touch["overlap"]["tolerance_cap_px"] == 64
-assert near(touch["overlap"]["tolerance_cap_area_uv"], 64.0 / (R16 ** 2), 1e-12)
+assert touch["overlap"]["center_hit_pairs"] == 0
+assert touch["overlap"]["center_miss_pairs"] == 0
+assert touch["overlap"]["center_is_sampler_guarantee"] is False
 assert touch["checks"]["in_bounds"] is True
 assert touch["checks"]["no_overlap"] is True
 assert touch["checks"]["all_ok"] is True
+
+sliver_no = report_of("rep_sliver_no_center")["report"]
+assert sliver_no["resolution"] == 16384
+assert sliver_no["overlap"]["pair_count"] == 1
+assert sliver_no["overlap"]["face_count"] == 2
+assert sliver_no["overlap"]["island_pair_count"] == 1
+assert 0.0 < sliver_no["overlap"]["total_area_px"] < 12.01
+assert sliver_no["overlap"]["center_hit_pairs"] == 0
+assert sliver_no["overlap"]["center_miss_pairs"] == 1
+assert sliver_no["overlap"]["center_is_sampler_guarantee"] is False
+assert len(sliver_no["overlap"]["samples"]) == 1
+sns = sliver_no["overlap"]["samples"][0]
+assert sns["center_hit"] is False
+assert sns["center_pixel"] is None and sns["center_uv"] is None
+assert sliver_no["checks"]["in_bounds"] is True
+assert sliver_no["checks"]["no_overlap"] is False
+assert sliver_no["checks"]["all_ok"] is False
+
+sliver_yes = report_of("rep_sliver_center")["report"]
+assert sliver_yes["resolution"] == 16384
+assert sliver_yes["overlap"]["pair_count"] == 1
+assert sliver_yes["overlap"]["face_count"] == 2
+assert 0.0 < sliver_yes["overlap"]["total_area_px"] < 12.01
+assert sliver_yes["overlap"]["center_hit_pairs"] == 1
+assert sliver_yes["overlap"]["center_miss_pairs"] == 0
+assert sliver_yes["overlap"]["center_is_sampler_guarantee"] is False
+assert len(sliver_yes["overlap"]["samples"]) == 1
+sys_ = sliver_yes["overlap"]["samples"][0]
+assert sys_["center_hit"] is True
+assert sys_["center_pixel"] == [10240, 2048], sys_
+assert sys_["center_uv"] is not None
+assert sliver_yes["checks"]["no_overlap"] is False
+assert sliver_yes["checks"]["all_ok"] is False
+
+fold = report_of("rep_same_side_fold")["report"]
+assert fold["resolution"] == 16384
+assert fold["islands"]["count"] == 1
+assert fold["overlap"]["pair_count"] == 1
+assert fold["overlap"]["face_count"] == 2
+assert fold["overlap"]["island_pair_count"] == 1
+assert near(fold["overlap"]["total_area_uv"], 0.03125, 1e-4), fold["overlap"]
+assert near(fold["overlap"]["total_area_px"], 0.03125 * (R16 ** 2), 1e-4)
+assert fold["overlap"]["center_hit_pairs"] == 1
+assert fold["overlap"]["center_miss_pairs"] == 0
+assert len(fold["overlap"]["samples"]) == 1
+assert fold["overlap"]["samples"][0]["center_hit"] is True
+assert fold["checks"]["no_overlap"] is False
+assert fold["checks"]["all_ok"] is False
 
 unwrap_real = res("rep_unwrap_real")
 assert unwrap_real["ok"] is True and unwrap_real["operation"] == "unwrap"
@@ -1378,6 +1506,8 @@ assert unwrap_real["report"]["islands"]["count"] == 1
 assert unwrap_real["report"]["uv_area"] > 0
 assert unwrap_real["report"]["overlap"]["pair_count"] == 0
 assert unwrap_real["report"]["overlap"]["total_area_uv"] == 0
+assert unwrap_real["report"]["overlap"]["center_hit_pairs"] == 0
+assert unwrap_real["report"]["overlap"]["center_miss_pairs"] == 0
 assert unwrap_real["report"]["out_of_bounds"]["face_count"] == 0
 assert unwrap_real["report"]["checks"]["no_overlap"] is True
 assert unwrap_real["report"]["checks"]["all_ok"] is True
@@ -1389,10 +1519,12 @@ assert unwrap_pack["report"]["islands"]["count"] == 1
 assert unwrap_pack["report"]["uv_area"] > 0
 assert unwrap_pack["report"]["overlap"]["pair_count"] == 0
 assert unwrap_pack["report"]["overlap"]["total_area_uv"] == 0
+assert unwrap_pack["report"]["overlap"]["center_hit_pairs"] == 0
+assert unwrap_pack["report"]["overlap"]["center_miss_pairs"] == 0
 assert unwrap_pack["report"]["out_of_bounds"]["face_count"] == 0
 assert unwrap_pack["report"]["checks"]["no_overlap"] is True
 assert unwrap_pack["report"]["checks"]["all_ok"] is True
-print("ok: exact overlap, adjacent touch, measured gap, partial overlap, out-of-bounds, degenerate blocking, 16K tiny/large overlap, touch cap and real unwrap controls")
+print("ok: exact overlap, adjacent touch, measured gap, partial overlap, out-of-bounds, degenerate blocking, 16K tiny/large/wedge6 overlap, strict center rows, float slivers, same-side fold and real unwrap controls")
 PY
 
 # ---------------------------------------------------------------------------
