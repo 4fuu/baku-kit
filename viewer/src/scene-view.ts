@@ -224,7 +224,7 @@ export class SceneView {
       z: this.createDimLabel('z'),
     };
 
-    this.controls = this.createControls(this.camera);
+    this.controls = this.createControls(this.camera, new THREE.Vector3(0, 0.45, 0));
     this.updateLightRig(new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 1, 1)));
     this.resize();
 
@@ -265,7 +265,16 @@ export class SceneView {
     return { root, value: valueElement, anchor: new THREE.Vector3(), valueMeters: 0 };
   }
 
-  private createControls(camera: THREE.PerspectiveCamera | THREE.OrthographicCamera): OrbitControls {
+  private createControls(
+    camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+    target: THREE.Vector3,
+    limits: { minDistance: number; maxDistance: number; minZoom: number; maxZoom: number } = {
+      minDistance: 0.05,
+      maxDistance: 40,
+      minZoom: 0.02,
+      maxZoom: 120,
+    },
+  ): OrbitControls {
     const controls = new OrbitControls(camera, this.renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.085;
@@ -275,11 +284,11 @@ export class SceneView {
     controls.screenSpacePanning = true;
     controls.minPolarAngle = 0;
     controls.maxPolarAngle = Math.PI / 2;
-    controls.minDistance = 0.05;
-    controls.maxDistance = 40;
-    controls.minZoom = 0.02;
-    controls.maxZoom = 120;
-    controls.target.set(0, 0.45, 0);
+    controls.minDistance = limits.minDistance;
+    controls.maxDistance = limits.maxDistance;
+    controls.minZoom = limits.minZoom;
+    controls.maxZoom = limits.maxZoom;
+    controls.target.copy(target);
     controls.addEventListener('change', this.invalidate);
     controls.update();
     return controls;
@@ -817,13 +826,12 @@ export class SceneView {
     previous.removeEventListener('change', this.invalidate);
     previous.dispose();
 
-    const controls = this.createControls(this.camera);
-    controls.target.copy(target);
-    controls.minDistance = minDistance;
-    controls.maxDistance = maxDistance;
-    controls.minZoom = minZoom;
-    controls.maxZoom = maxZoom;
-    controls.update();
+    const controls = this.createControls(this.camera, target, {
+      minDistance,
+      maxDistance,
+      minZoom,
+      maxZoom,
+    });
     this.controls = controls;
   }
 
