@@ -1,0 +1,1331 @@
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("bk-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating {label} directory: {e}"),
+            }
+        }
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|err| {
+            panic!(
+                "stdout is not one JSON result: {err}\nstdout={}\nstderr={}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+}
+
+fn run_bk(home: &Path, args: &[&str], stdin: Option<&str>, envs: &[(&str, &str)]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bk"));
+    command
+        .args(args)
+        .env("BK_HOME", home)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("spawn bk");
+    if let Some(input) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            let _ = pipe.write_all(input.as_bytes());
+        }
+    }
+    let output = child.wait_with_output().expect("wait for bk");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn ok(run: Run) -> Value {
+    let json = run.json();
+    assert_eq!(
+        run.code, 0,
+        "expected ok exit 0: json={json} stderr={}",
+        run.stderr
+    );
+    assert_eq!(json["schema"], "bk.result/1");
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["exit_code"], 0);
+    json
+}
+
+fn error(run: Run, exit: i32, code: &str) -> Value {
+    assert_eq!(
+        run.code, exit,
+        "expected exit {exit}: stdout={} stderr={}",
+        run.stdout, run.stderr
+    );
+    let json = run.json();
+    assert_eq!(json["schema"], "bk.result/1");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["exit_code"], exit);
+    assert_eq!(json["error"]["code"], code, "{json}");
+    json
+}
+
+fn approx(actual: &Value, expected: &[f64]) {
+    let array = actual.as_array().expect("array");
+    assert_eq!(array.len(), expected.len());
+    for (index, wanted) in expected.iter().enumerate() {
+        let got = array[index].as_f64().unwrap();
+        assert!((got - wanted).abs() < 1e-4, "[{index}] {got} != {wanted}");
+    }
+}
+
+fn pinned_ba() -> &'static PathBuf {
+    static BA: OnceLock<PathBuf> = OnceLock::new();
+    BA.get_or_init(|| {
+        let candidate = std::env::var_os("BK_BA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                let paths = std::env::var_os("PATH")?;
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join("ba"))
+                    .find(|path| path.is_file())
+            });
+        let Some(path) = candidate else {
+            panic!(
+                "release gate: Baku v0.7.5 is required via BK_BA or PATH; no ba executable found"
+            );
+        };
+        let output = Command::new(&path)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|err| panic!("release gate: could not run {}: {err}", path.display()));
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || text.split_whitespace().nth(1) != Some("0.7.5") {
+            panic!(
+                "release gate: requires pinned Baku v0.7.5, found {:?} (status {:?})",
+                text.trim(),
+                output.status.code()
+            );
+        }
+        path
+    })
+}
+
+fn real_run(home: &Path, args: &[&str], stdin: Option<&str>, extra: &[(&str, &str)]) -> Run {
+    let ba = pinned_ba().to_string_lossy().into_owned();
+    let mut envs: Vec<(&str, &str)> = vec![("BAKU_GPU", "0"), ("BK_BA", &ba)];
+    envs.extend_from_slice(extra);
+    run_bk(home, args, stdin, &envs)
+}
+
+fn real_ok(home: &Path, args: &[&str], stdin: Option<&str>) -> Value {
+    ok(real_run(home, args, stdin, &[]))
+}
+
+fn real_err(home: &Path, args: &[&str], stdin: Option<&str>, exit: i32, code: &str) -> Value {
+    error(real_run(home, args, stdin, &[]), exit, code)
+}
+
+fn real_session_run(
+    home: &Path,
+    session: &str,
+    rest: &[&str],
+    stdin: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Run {
+    let mut args = vec!["--json", "--session", session];
+    args.extend_from_slice(rest);
+    real_run(home, &args, stdin, extra)
+}
+
+fn real_session(home: &Path, session: &str, rest: &[&str]) -> Value {
+    ok(real_session_run(home, session, rest, None, &[]))
+}
+
+fn real_session_err(home: &Path, session: &str, rest: &[&str], exit: i32, code: &str) -> Value {
+    error(real_session_run(home, session, rest, None, &[]), exit, code)
+}
+
+struct Cleanup {
+    home: PathBuf,
+    ba: PathBuf,
+    sessions: Vec<&'static str>,
+}
+
+impl Cleanup {
+    fn new(home: &Path, sessions: &[&'static str]) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            ba: pinned_ba().clone(),
+            sessions: sessions.to_vec(),
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for session in &self.sessions {
+            let _ = Command::new(env!("CARGO_BIN_EXE_bk"))
+                .args(["--session", session, "session", "close"])
+                .env("BK_HOME", &self.home)
+                .env("BK_BA", &self.ba)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn write_file(dir: &Path, name: &str, body: &str) -> String {
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+fn fake_ba(dir: &Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("fake-ba-{id}.sh"));
+    fs::write(&path, format!("#!/bin/sh\nset -u\n{body}\n")).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+fn fake_run(
+    home: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    fake: &str,
+    extra: &[(&str, &str)],
+) -> Run {
+    let mut envs: Vec<(&str, &str)> = vec![("BK_BA", fake)];
+    envs.extend_from_slice(extra);
+    run_bk(home, args, stdin, &envs)
+}
+
+#[cfg(unix)]
+fn fake_ok(
+    home: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    fake: &str,
+    extra: &[(&str, &str)],
+) -> Value {
+    ok(fake_run(home, args, stdin, fake, extra))
+}
+
+#[cfg(unix)]
+fn fake_err(
+    home: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    fake: &str,
+    extra: &[(&str, &str)],
+    exit: i32,
+    code: &str,
+) -> Value {
+    error(fake_run(home, args, stdin, fake, extra), exit, code)
+}
+
+#[test]
+fn cli_reserves_json_for_output_requires_positionals_and_accepts_negative_steps() {
+    let temp = TempDir::new("cli");
+    let home = temp.path();
+    for args in [
+        &["--json"][..],
+        &["--json", "script"],
+        &["--json", "session", "open"],
+        &["--json", "session", "save"],
+        &["--json", "job", "status"],
+        &["--json", "session", "use"],
+    ] {
+        let json = error(run_bk(home, args, None, &[]), 2, "USAGE_ERROR");
+        assert_eq!(json["error"]["uncertain"], false);
+    }
+    let help = run_bk(home, &["--help"], None, &[]);
+    assert_eq!(help.code, 0);
+    assert!(help.stdout.contains("--json") && !help.stdout.contains("input-json"));
+
+    #[cfg(unix)]
+    {
+        let log = temp.path().join("calls.log");
+        let log_str = log.to_string_lossy().into_owned();
+        let fake = fake_ba(
+            temp.path(),
+            r#"
+{
+  echo "ARGS:"
+  for a in "$@"; do printf '%s\n' "$a"; done
+  echo "STDIN:"
+  cat
+  echo "---END---"
+} >> "$FAKE_LOG"
+case " $* " in
+  *" snapshot.restore "*) printf '{"name":"base","object_count":1}\n' ;;
+  *" session.save "*) printf '%s\n' '{"accepted":true,"background":true,"job_id":"job-queued-save","state":"queued"}' ;;
+  *" script.run "*) printf '%s\n' '{"accepted":true,"background":true,"job_id":"job-queued-script","state":"queued"}' ;;
+  *) printf '{"result":"ok"}\n' ;;
+esac
+"#,
+        );
+        let envs = [("FAKE_LOG", log_str.as_str())];
+
+        let restored = fake_ok(
+            home,
+            &[
+                "--json",
+                "--session",
+                "s",
+                "snapshot",
+                "restore",
+                "--steps",
+                "-1",
+            ],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(restored["data"]["name"], "base");
+        let log_text = fs::read_to_string(&log).unwrap();
+        let restore_block = log_text
+            .split("---END---")
+            .find(|block| block.contains("snapshot.restore"))
+            .unwrap();
+        let stdin_json: Value = restore_block
+            .split("STDIN:\n")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(stdin_json["steps"], -1);
+
+        let save_path = temp.path().join("out.blend");
+        let queued_save = fake_err(
+            home,
+            &[
+                "--json",
+                "--session",
+                "s",
+                "session",
+                "save",
+                save_path.to_str().unwrap(),
+            ],
+            None,
+            &fake,
+            &envs,
+            5,
+            "UNEXPECTED_QUEUED_RECEIPT",
+        );
+        assert_eq!(queued_save["commit"]["state"], "none");
+        assert_ne!(queued_save["data"]["durable"], true);
+        assert_eq!(queued_save["job_id"], "job-queued-save");
+
+        let script_path = write_file(temp.path(), "probe.js", "return 1;");
+        let queued_script = fake_err(
+            home,
+            &["--json", "--session", "s", "script", &script_path],
+            None,
+            &fake,
+            &envs,
+            5,
+            "UNEXPECTED_QUEUED_RECEIPT",
+        );
+        assert_ne!(queued_script["commit"]["state"], "committed");
+        assert_eq!(queued_script["job_id"], "job-queued-script");
+
+        fake_err(
+            home,
+            &[
+                "--json",
+                "--session",
+                "s",
+                "script",
+                &script_path,
+                "--background",
+            ],
+            None,
+            &fake,
+            &envs,
+            2,
+            "USAGE_ERROR",
+        );
+        let conflict = fake_err(
+            home,
+            &["--json", "--session", "s", "script", "-", "--params", "-"],
+            Some("return 1;"),
+            &fake,
+            &envs,
+            2,
+            "STDIN_CONFLICT",
+        );
+        assert_eq!(conflict["commit"]["state"], "none");
+        fake_err(
+            home,
+            &[
+                "--json",
+                "--session",
+                "s",
+                "script",
+                &script_path,
+                "--params",
+                "-",
+                "--post",
+                "-",
+            ],
+            Some("{}"),
+            &fake,
+            &envs,
+            2,
+            "STDIN_CONFLICT",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_covers_pipes_and_mutation_replies_classify_lost_silent_and_rollback() {
+    let temp = TempDir::new("limits");
+    let home = temp.path();
+    let script = write_file(temp.path(), "probe.js", "return 1;");
+    let log = temp.path().join("calls.log");
+    let log_str = log.to_string_lossy().into_owned();
+
+    let slow = fake_ba(temp.path(), "echo call >> \"$FAKE_LOG\"\nexec sleep 5");
+    let timeout = fake_err(
+        home,
+        &["--json", "--session", "s", "script", &script],
+        None,
+        &slow,
+        &[("FAKE_LOG", &log_str), ("BK_BA_TIMEOUT_MS", "150")],
+        7,
+        "TIMEOUT_UNCERTAIN",
+    );
+    assert_eq!(timeout["error"]["uncertain"], true);
+    assert_eq!(timeout["commit"]["state"], "uncertain");
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+    let inherited = fake_ba(
+        temp.path(),
+        "(sleep 1) &\nprintf '{\"ok\":true}\\n'\nexit 0",
+    );
+    let started = Instant::now();
+    let pipe_timeout = fake_err(
+        home,
+        &["--json", "--session", "s", "script", &script],
+        None,
+        &inherited,
+        &[("BK_BA_TIMEOUT_MS", "50")],
+        7,
+        "TIMEOUT_UNCERTAIN",
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "deadline did not cover pipes: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(pipe_timeout["commit"]["state"], "uncertain");
+
+    let noisy = fake_ba(
+        temp.path(),
+        r#"
+i=0
+while [ "$i" -lt 200 ]; do
+  printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+  printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' >&2
+  i=$((i + 1))
+done
+"#,
+    );
+    let limit = fake_err(
+        home,
+        &["--json", "--session", "s", "script", &script],
+        None,
+        &noisy,
+        &[("BK_BA_MAX_OUTPUT_BYTES", "512")],
+        7,
+        "OUTPUT_LIMIT_UNCERTAIN",
+    );
+    assert_eq!(limit["commit"]["state"], "uncertain");
+
+    let cases: [(&str, i32, &str, bool, &str, bool); 6] = [
+        (
+            r#"cat >/dev/null
+printf '%s\n' '{"error":{"code":"CONNECTION_ERROR","message":"daemon closed the socket before responding","details":{"session":"s","command":"script.run","retried":false},"retryable":false},"ok":false}' >&2
+exit 1"#,
+            7,
+            "CONNECTION_ERROR",
+            true,
+            "uncertain",
+            false,
+        ),
+        (
+            r#"cat >/dev/null
+printf '%s\n' '{"error":{"code":"CONNECTION_ERROR","message":"the daemon stopped responding: nothing for 30 s without a keepalive","details":{"session":"s","pid":1,"command":"script.run","silent_ms":30000},"retryable":false},"ok":false}' >&2
+exit 1"#,
+            7,
+            "CONNECTION_ERROR",
+            true,
+            "uncertain",
+            false,
+        ),
+        (
+            r#"cat >/dev/null
+printf '%s\n' '{"error":{"code":"CONNECTION_ERROR","details":{"session":"s"},"message":"session '\''s'\'' is not running (and --no-start was passed)","retryable":true},"ok":false}' >&2
+exit 1"#,
+            5,
+            "SESSION_NOT_RUNNING",
+            false,
+            "none",
+            false,
+        ),
+        (
+            r#"cat >/dev/null
+printf '%s\n' '{"error":{"code":"SCRIPT_ERROR","message":"boom","details":{"rolled_back":true},"retryable":false},"ok":false}' >&2
+exit 1"#,
+            1,
+            "SCRIPT_ERROR",
+            false,
+            "rolled_back",
+            false,
+        ),
+        (
+            r#"cat >/dev/null
+printf '%s\n' '{"error":{"code":"SCRIPT_ERROR","message":"boom","details":{},"retryable":false},"ok":false}' >&2
+exit 1"#,
+            7,
+            "SCRIPT_ERROR",
+            true,
+            "uncertain",
+            false,
+        ),
+        (
+            "cat >/dev/null\nexit 0",
+            7,
+            "UPSTREAM_REPLY_UNCERTAIN",
+            true,
+            "uncertain",
+            false,
+        ),
+    ];
+    for (body, exit, code, uncertain, commit, retryable) in cases {
+        let fake = fake_ba(temp.path(), body);
+        let json = fake_err(
+            home,
+            &["--json", "--session", "s", "script", &script],
+            None,
+            &fake,
+            &[],
+            exit,
+            code,
+        );
+        assert_eq!(json["error"]["uncertain"], uncertain);
+        assert_eq!(json["commit"]["state"], commit);
+        assert_eq!(json["error"]["retryable"], retryable);
+    }
+
+    let read_timeout = error(
+        fake_run(
+            home,
+            &["--json", "--session", "s", "job", "status", "j1"],
+            None,
+            &slow,
+            &[("FAKE_LOG", &log_str), ("BK_BA_TIMEOUT_MS", "150")],
+        ),
+        7,
+        "ADAPTER_TIMEOUT",
+    );
+    assert_eq!(read_timeout["error"]["uncertain"], false);
+    assert_eq!(read_timeout["commit"]["state"], "none");
+}
+
+#[cfg(unix)]
+#[test]
+fn job_wait_and_cancel_contract_and_writer_lock_bypass() {
+    let temp = TempDir::new("jobs");
+    let home = temp.path();
+    let log = temp.path().join("calls.log");
+    let log_str = log.to_string_lossy().into_owned();
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+echo call >> "$FAKE_LOG"
+case " $* " in
+  *" job.wait "*) printf '{"job_id":"j1","state":"running","timed_out":true}\n' ;;
+  *" job.cancel "*) printf '{"job_id":"j1","cancelled":true,"state":"running"}\n' ;;
+  *" job.status "*) printf '{"job_id":"j1","state":"running","frames_done":1}\n' ;;
+  *) printf '{"result":"ok"}\n' ;;
+esac
+"#,
+    );
+    let envs = [("FAKE_LOG", log_str.as_str())];
+    let wait_running = fake_ok(
+        home,
+        &[
+            "--json",
+            "--session",
+            "s",
+            "job",
+            "wait",
+            "j1",
+            "--timeout-ms",
+            "0",
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(wait_running["data"]["timed_out"], true);
+    assert_eq!(wait_running["data"]["terminal"], false);
+    let cancel = fake_ok(
+        home,
+        &["--json", "--session", "s", "job", "cancel", "j1"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(cancel["data"]["acknowledged"], true);
+    assert_eq!(cancel["data"]["terminal"], false);
+
+    let failed_wait_fake = fake_ba(
+        temp.path(),
+        r#"printf '%s\n' '{"job_id":"j1","state":"failed","timed_out":false,"error":{"code":"INVALID_STATE","message":"The scene has no camera"}}'"#,
+    );
+    let failed_wait = fake_err(
+        home,
+        &["--json", "--session", "s", "job", "wait", "j1"],
+        None,
+        &failed_wait_fake,
+        &[],
+        5,
+        "INVALID_STATE",
+    );
+    assert_eq!(failed_wait["data"]["state"], "failed");
+    assert_eq!(failed_wait["data"]["terminal"], true);
+    assert_eq!(failed_wait["data"]["success"], false);
+    assert_eq!(failed_wait["commit"]["state"], "none");
+
+    fs::create_dir_all(home.join("locks")).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("locks").join("locked.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    let before = fs::read_to_string(&log).unwrap().lines().count();
+    let locked_envs = [
+        ("FAKE_LOG", log_str.as_str()),
+        ("BK_LOCK_TIMEOUT_MS", "100"),
+    ];
+    let status = fake_ok(
+        home,
+        &["--json", "--session", "locked", "job", "status", "j1"],
+        None,
+        &fake,
+        &locked_envs,
+    );
+    assert_eq!(status["data"]["state"], "running");
+    let script = write_file(temp.path(), "probe.js", "return 1;");
+    let blocked = fake_err(
+        home,
+        &["--json", "--session", "locked", "script", &script],
+        None,
+        &fake,
+        &locked_envs,
+        5,
+        "SESSION_BUSY",
+    );
+    assert_eq!(blocked["commit"]["state"], "none");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().lines().count(),
+        before + 1
+    );
+    lock_file.unlock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_unknown_until_pinned_version_is_verified() {
+    let temp = TempDir::new("doctor");
+    let home = temp.path();
+    let broken = fake_ba(temp.path(), "exit 1");
+    let broken_json = fake_err(
+        home,
+        &["--json", "doctor"],
+        None,
+        &broken,
+        &[],
+        1,
+        "BA_VERSION_FAILED",
+    );
+    assert_eq!(broken_json["data"]["executable"]["found"], true);
+    assert_eq!(broken_json["data"]["version"]["verified"], false);
+    assert_eq!(broken_json["data"]["capabilities"]["status"], "unverified");
+    assert_eq!(
+        broken_json["data"]["capabilities"]["cpu_cycles"],
+        Value::Null
+    );
+
+    let mismatch = fake_ba(
+        temp.path(),
+        r#"
+if [ "${1:-}" = "--version" ]; then printf 'ba 0.6.0 (deadbeef 2026-01-01)\n'; exit 0; fi
+printf '{"sessions":[],"entries":[]}\n'
+"#,
+    );
+    let mismatch_json = fake_ok(home, &["--json", "doctor"], None, &mismatch, &[]);
+    assert_eq!(mismatch_json["data"]["version"]["verified"], true);
+    assert_eq!(mismatch_json["data"]["version"]["matches"], false);
+    assert_eq!(mismatch_json["data"]["release_gate"]["satisfied"], false);
+    assert_eq!(
+        mismatch_json["data"]["capabilities"]["status"],
+        "unverified"
+    );
+    assert_eq!(
+        mismatch_json["data"]["capabilities"]["cpu_cycles"],
+        Value::Null
+    );
+    assert!(mismatch_json["data"]["missing_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == "pinned_baku_version"));
+    assert!(mismatch_json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["code"] == "BA_VERSION_MISMATCH"));
+
+    let missing = error(
+        run_bk(
+            home,
+            &["--json", "doctor"],
+            None,
+            &[("BK_BA", "/nonexistent/bk-release-gate-ba")],
+        ),
+        3,
+        "BA_NOT_FOUND",
+    );
+    assert_eq!(missing["data"]["executable"]["found"], false);
+    assert_eq!(missing["data"]["capabilities"]["cpu_cycles"], Value::Null);
+    assert!(missing["data"]["missing_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == "baku_executable"));
+}
+
+const LIT_SETUP: &str = r#"
+bpy.ops.mesh.primitive_cube_add({location:[0,0,0]});
+const ob = D.objects["Cube"];
+ob.name = "Seat_01";
+ob.dimensions = [1.5, 0.8, 0.25];
+C.view_layer.update();
+const mat = D.materials.new("SeatMat");
+mat.use_nodes = true;
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [0.8, 0.2, 0.1, 1.0];
+ob.data.materials.append(mat);
+const cam_data = D.cameras.new("Camera");
+const cam = D.objects.new("Camera", cam_data);
+C.scene.collection.objects.link(cam);
+cam.location = [4,-4,3]; cam.rotation_euler=[1.1,0,0.785]; C.scene.camera = cam;
+const ld = D.lights.new("Sun","SUN");
+ld.energy = 5;
+const light = D.objects.new("Sun", ld);
+C.scene.collection.objects.link(light);
+light.rotation_euler = [0.5, 0.2, 0.1];
+C.view_layer.update();
+return {
+  dims: [ob.dimensions[0], ob.dimensions[1], ob.dimensions[2]],
+  names: (await ba.scene.inspect({})).objects.map(o => o.name),
+  light_energy: light.data.energy
+};
+"#;
+
+const INSPECT: &str = r#"
+const ob = D.objects["Seat_01"];
+const sun = D.objects["Sun"];
+return {
+  names: (await ba.scene.inspect({})).objects.map(o => o.name),
+  dims: [ob.dimensions[0], ob.dimensions[1], ob.dimensions[2]],
+  location: [ob.location[0], ob.location[1], ob.location[2]],
+  light_energy: sun.data.energy,
+  light_rotation: [sun.rotation_euler[0], sun.rotation_euler[1], sun.rotation_euler[2]],
+  engine: C.scene.render.engine
+};
+"#;
+
+fn assert_lit_png_contrast(path: &Path) {
+    let decoder = png::Decoder::new(fs::File::open(path).unwrap());
+    let mut reader = decoder.read_info().expect("PNG header");
+    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buffer).expect("PNG frame");
+    assert_eq!((info.width, info.height), (160, 120));
+    let channels = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        other => panic!("unexpected PNG color type {other:?}"),
+    };
+    let (mut max_channel, mut min_channel, mut bright) = (0u8, 255u8, 0usize);
+    let mut colors = std::collections::BTreeSet::new();
+    for pixel in buffer[..info.buffer_size()].chunks_exact(channels) {
+        let rgb = &pixel[..channels.min(3)];
+        let high = *rgb.iter().max().unwrap();
+        let low = *rgb.iter().min().unwrap();
+        max_channel = max_channel.max(high);
+        min_channel = min_channel.min(low);
+        bright += usize::from(high >= 32);
+        colors.insert(rgb.to_vec());
+    }
+    assert!(
+        max_channel >= 64 && max_channel - min_channel >= 32 && bright >= 100 && colors.len() >= 4,
+        "lit render lacks RGB contrast: max={max_channel} min={min_channel} bright={bright} colors={}",
+        colors.len()
+    );
+}
+
+#[test]
+fn release_gate_real_cpu_workflow_reconnect_snapshots_render_and_symlink_save() {
+    let temp = TempDir::new("real-flow");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _cleanup = Cleanup::new(&home, &["flow"]);
+
+    let doctor = real_ok(&home, &["--json", "doctor"], None);
+    assert_eq!(doctor["data"]["version"]["found"], "0.7.5");
+    assert_eq!(doctor["data"]["release_gate"]["satisfied"], true);
+    assert_eq!(doctor["data"]["capabilities"]["status"], "verified");
+    assert_eq!(doctor["data"]["capabilities"]["cpu_cycles"], true);
+    assert!(
+        doctor["data"]["disk"]["available_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    real_ok(&home, &["--json", "session", "use", "flow"], None);
+    let listed = real_ok(&home, &["--json", "session", "list"], None);
+    assert_eq!(listed["data"]["selected"], "flow");
+    assert_eq!(listed["data"]["selected_source"], "persisted");
+    assert_eq!(listed["data"]["sessions"], serde_json::json!([]));
+    error(
+        real_run(
+            &home,
+            &["--json", "session", "open", "/nonexistent/bk.blend"],
+            None,
+            &[],
+        ),
+        3,
+        "NOT_FOUND",
+    );
+    real_ok(
+        &home,
+        &[
+            "--json",
+            "session",
+            "reset",
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--samples",
+            "2",
+        ],
+        None,
+    );
+
+    assert_eq!(
+        real_ok(&home, &["script", "--json", "-"], Some("return 42;"))["data"]["result"],
+        42
+    );
+    assert_eq!(
+        real_ok(&home, &["--json", "script", "-"], Some("return 43;"))["data"]["result"],
+        43
+    );
+    assert_eq!(
+        real_ok(
+            &home,
+            &["--json", "script", "-", "--params", "{\"n\":41}"],
+            Some("return params.n + 1;")
+        )["data"]["result"],
+        42
+    );
+
+    let setup_path = write_file(temp.path(), "setup.js", LIT_SETUP);
+    let setup = real_ok(&home, &["--json", "script", &setup_path], None);
+    approx(&setup["data"]["result"]["dims"], &[1.5, 0.8, 0.25]);
+    assert_eq!(setup["data"]["result"]["light_energy"], 5.0);
+    let names = setup["data"]["result"]["names"].clone();
+
+    let base = real_session(
+        &home,
+        "flow",
+        &["snapshot", "save", "--name", "base", "--note", "start"],
+    );
+    assert_eq!(base["data"]["kind"], "temporary_snapshot");
+    assert_eq!(base["data"]["durable"], false);
+    let base_path = PathBuf::from(base["data"]["path"].as_str().unwrap());
+    assert!(base_path.starts_with(home.join("runtime").join("scratch")));
+    assert!(base_path.is_file());
+
+    let edit_path = write_file(
+        temp.path(),
+        "edit.js",
+        "D.objects[\"Seat_01\"].location=[1,0,0]; return 1;",
+    );
+    real_session(&home, "flow", &["script", &edit_path]);
+    let duplicate = real_session_err(
+        &home,
+        "flow",
+        &["snapshot", "save", "--name", "base"],
+        5,
+        "SNAPSHOT_EXISTS",
+    );
+    assert_eq!(duplicate["commit"]["state"], "none");
+    real_session(&home, "flow", &["snapshot", "restore", "--name", "base"]);
+    let inspect_path = write_file(temp.path(), "inspect.js", INSPECT);
+    let after_base = real_session(&home, "flow", &["script", &inspect_path]);
+    approx(&after_base["data"]["result"]["location"], &[0.0, 0.0, 0.0]);
+
+    real_session(&home, "flow", &["script", &edit_path]);
+    real_session(&home, "flow", &["snapshot", "save", "--name", "second"]);
+    write_file(
+        temp.path(),
+        "edit.js",
+        "D.objects[\"Seat_01\"].location=[2,0,0]; return 1;",
+    );
+    real_session(&home, "flow", &["script", &edit_path]);
+    let steps = real_session(&home, "flow", &["snapshot", "restore", "--steps", "-1"]);
+    assert_eq!(steps["data"]["name"], "base");
+    let after_steps = real_session(&home, "flow", &["script", &inspect_path]);
+    approx(&after_steps["data"]["result"]["location"], &[0.0, 0.0, 0.0]);
+
+    real_session(&home, "flow", &["script", &edit_path]);
+    let render_path = temp.path().join("lit.png");
+    let render = real_session(
+        &home,
+        "flow",
+        &[
+            "render",
+            "--path",
+            render_path.to_str().unwrap(),
+            "--width",
+            "160",
+            "--height",
+            "120",
+            "--samples",
+            "8",
+        ],
+    );
+    assert_eq!(render["preview"]["status"], "succeeded");
+    assert_eq!(render["preview"]["path"], render_path.display().to_string());
+    assert_eq!(render["data"]["engine"], "CYCLES");
+    assert_eq!(render["data"]["device"], "CPU");
+    assert!(render["job_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_lit_png_contrast(&render_path);
+    let after_render = real_session(&home, "flow", &["script", &inspect_path]);
+    assert_eq!(after_render["data"]["result"]["light_energy"], 5.0);
+    approx(
+        &after_render["data"]["result"]["light_rotation"],
+        &[0.5, 0.2, 0.1],
+    );
+    assert_eq!(after_render["data"]["result"]["engine"], "BLENDER_EEVEE");
+
+    fs::create_dir_all(temp.path().join("review").join("part")).unwrap();
+    std::os::unix::fs::symlink("review/part", temp.path().join("link")).unwrap();
+    let sentinel = temp.path().join("placed.blend");
+    fs::write(&sentinel, b"sentinel").unwrap();
+    let link_save = format!("{}/missing/../link/../placed.blend", temp.path().display());
+    let saved = real_session(&home, "flow", &["session", "save", &link_save]);
+    let intended = fs::canonicalize(temp.path().join("review").join("placed.blend")).unwrap();
+    assert_eq!(saved["data"]["path"], intended.display().to_string());
+    assert_eq!(saved["data"]["durable"], true);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+    assert!(intended.is_file());
+
+    real_session(&home, "flow", &["session", "close"]);
+    let after_close = real_ok(&home, &["--json", "session", "list"], None);
+    assert_eq!(after_close["data"]["sessions"], serde_json::json!([]));
+    real_session_err(
+        &home,
+        "flow",
+        &["session", "info"],
+        5,
+        "SESSION_NOT_RUNNING",
+    );
+    real_session_err(
+        &home,
+        "flow",
+        &["script", &setup_path],
+        5,
+        "SESSION_NOT_RUNNING",
+    );
+    let still_closed = real_ok(&home, &["--json", "session", "list"], None);
+    assert_eq!(still_closed["data"]["sessions"], serde_json::json!([]));
+
+    real_session(
+        &home,
+        "flow",
+        &["session", "open", intended.to_str().unwrap()],
+    );
+    let reopened = real_session(&home, "flow", &["script", &inspect_path]);
+    approx(&reopened["data"]["result"]["dims"], &[1.5, 0.8, 0.25]);
+    approx(&reopened["data"]["result"]["location"], &[2.0, 0.0, 0.0]);
+    assert_eq!(reopened["data"]["result"]["light_energy"], 5.0);
+    assert_eq!(reopened["data"]["result"]["names"], names);
+    real_session(&home, "flow", &["session", "close"]);
+}
+
+#[test]
+fn release_gate_real_post_error_compact_spill_and_rollback() {
+    let temp = TempDir::new("real-script");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _cleanup = Cleanup::new(&home, &["p"]);
+    real_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "p",
+            "session",
+            "reset",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+        None,
+    );
+    let move_path = write_file(
+        temp.path(),
+        "move.js",
+        r#"bpy.ops.mesh.primitive_cube_add({location:[0,0,0]});
+const ob = D.objects["Cube"]; ob.name = "Mover"; ob.location = [0,0,0];
+ob.location[0] = ob.location[0] + 1; return "moved";"#,
+    );
+    let preview_path = temp.path().join("no-camera.png");
+    let post = real_session_err(
+        &home,
+        "p",
+        &[
+            "script",
+            &move_path,
+            "--post",
+            &format!(
+                "{{\"preview\":{{\"path\":\"{}\"}}}}",
+                preview_path.display()
+            ),
+        ],
+        6,
+        "POST_ERROR",
+    );
+    assert_eq!(post["error"]["details"]["failed"], "preview");
+    assert_eq!(post["error"]["details"]["retry_only_failed_step"], true);
+    assert_eq!(post["commit"]["state"], "committed");
+    assert_eq!(post["preview"]["status"], "failed");
+    assert_eq!(post["preview"]["error"]["code"], "INVALID_STATE");
+    assert_eq!(post["data"]["result"], "moved");
+    assert!(!preview_path.exists());
+    let once = real_ok(
+        &home,
+        &["--json", "--session", "p", "script", "-", "--params", "{}"],
+        Some("return D.objects[\"Mover\"].location[0];"),
+    );
+    assert_eq!(once["data"]["result"], 1.0);
+
+    let spill_path = write_file(
+        temp.path(),
+        "spill.js",
+        "const a=[]; for (let i=0;i<50000;i++) a.push(i); return a;",
+    );
+    let spill_run = real_run(
+        &home,
+        &["--json", "--session", "p", "script", &spill_path],
+        None,
+        &[],
+    );
+    assert!(
+        spill_run.stdout.len() < 4096,
+        "spilled result dumped into stdout: {} bytes",
+        spill_run.stdout.len()
+    );
+    let spill = ok(spill_run);
+    assert!(spill["data"]["result"].is_null());
+    assert_eq!(spill["data"]["spilled"], true);
+    assert_eq!(spill["data"]["truncated"], false);
+    let file = PathBuf::from(spill["data"]["result_file"].as_str().unwrap());
+    let bytes = spill["data"]["result_bytes"].as_u64().unwrap();
+    assert!(bytes > 100_000);
+    assert!(file.is_file() && file.starts_with(home.join("runtime").join("scratch")));
+    let array: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let array = array.as_array().unwrap();
+    assert_eq!(
+        (array.len(), &array[0], &array[49_999]),
+        (50_000, &Value::from(0), &Value::from(49_999))
+    );
+
+    let fail_path = write_file(
+        temp.path(),
+        "fail.js",
+        "D.objects[\"Mover\"].location=[9,0,0];\nthrow new Error(\"boom\");",
+    );
+    let failed = real_err(
+        &home,
+        &["--json", "--session", "p", "script", &fail_path],
+        None,
+        1,
+        "SCRIPT_ERROR",
+    );
+    assert_eq!(failed["commit"]["state"], "rolled_back");
+    assert_eq!(failed["error"]["details"]["rolled_back"], true);
+    let after = real_ok(
+        &home,
+        &["--json", "--session", "p", "script", "-", "--params", "{}"],
+        Some("return D.objects[\"Mover\"].location[0];"),
+    );
+    assert_eq!(after["data"]["result"], 1.0);
+    real_session(&home, "p", &["session", "close"]);
+}
+
+#[test]
+fn release_gate_real_background_jobs_timeout_cancel_isolation_and_lock() {
+    let temp = TempDir::new("real-jobs");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _cleanup = Cleanup::new(&home, &["jobs", "other"]);
+    real_session(
+        &home,
+        "jobs",
+        &[
+            "session",
+            "reset",
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--samples",
+            "4",
+        ],
+    );
+    let setup_path = write_file(temp.path(), "setup.js", LIT_SETUP);
+    real_session(&home, "jobs", &["script", &setup_path]);
+    let bg_path = temp.path().join("jobs.png");
+    let bg = real_session(
+        &home,
+        "jobs",
+        &[
+            "render",
+            "--background",
+            "--path",
+            bg_path.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--samples",
+            "1024",
+        ],
+    );
+    let job_id = bg["job_id"].as_str().unwrap().to_string();
+    assert_eq!(bg["preview"]["status"], "pending");
+    assert!(bg["data"]["state"] == "queued" || bg["data"]["state"] == "running");
+
+    let mut running = false;
+    for _ in 0..100 {
+        let probe = real_session(&home, "jobs", &["job", "status", &job_id]);
+        if probe["data"]["state"] == "running" {
+            running = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(running, "background job never reached running");
+
+    fs::create_dir_all(home.join("locks")).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("locks").join("jobs.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    let locked = [("BK_LOCK_TIMEOUT_MS", "100")];
+    let status = ok(real_session_run(
+        &home,
+        "jobs",
+        &["job", "status", &job_id],
+        None,
+        &locked,
+    ));
+    assert_eq!(status["data"]["terminal"], false);
+    let wait_zero = ok(real_session_run(
+        &home,
+        "jobs",
+        &["job", "wait", &job_id, "--timeout-ms", "0"],
+        None,
+        &locked,
+    ));
+    assert_eq!(
+        (
+            &wait_zero["data"]["timed_out"],
+            &wait_zero["data"]["terminal"]
+        ),
+        (&Value::Bool(true), &Value::Bool(false))
+    );
+
+    real_session(
+        &home,
+        "other",
+        &[
+            "session",
+            "reset",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+    );
+    let other_script = ok(real_run(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "other",
+            "script",
+            "-",
+            "--params",
+            "{}",
+        ],
+        Some(
+            "bpy.ops.mesh.primitive_cube_add({location:[0,0,0]}); return D.objects[\"Cube\"].name;",
+        ),
+        &[],
+    ));
+    assert_eq!(other_script["data"]["result"], "Cube");
+
+    let cancel = ok(real_session_run(
+        &home,
+        "jobs",
+        &["job", "cancel", &job_id],
+        None,
+        &locked,
+    ));
+    assert_eq!(cancel["data"]["acknowledged"], true);
+    assert_eq!(cancel["data"]["terminal"], false);
+    error(
+        real_session_run(
+            &home,
+            "jobs",
+            &["snapshot", "save", "--name", "blocked"],
+            None,
+            &locked,
+        ),
+        5,
+        "SESSION_BUSY",
+    );
+    lock_file.unlock().unwrap();
+
+    let cancelled = real_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "jobs",
+            "job",
+            "wait",
+            &job_id,
+            "--timeout-ms",
+            "10000",
+        ],
+        None,
+        5,
+        "JOB_CANCELLED",
+    );
+    assert_eq!(cancelled["data"]["state"], "cancelled");
+    assert_eq!(cancelled["data"]["terminal"], true);
+    assert_eq!(cancelled["data"]["success"], false);
+    let final_status = real_session(&home, "jobs", &["job", "status", &job_id]);
+    assert_eq!(final_status["data"]["state"], "cancelled");
+    assert_eq!(final_status["data"]["terminal"], true);
+
+    let no_camera_path = temp.path().join("no-camera.png");
+    let failed_render = real_session_err(
+        &home,
+        "other",
+        &[
+            "render",
+            "--path",
+            no_camera_path.to_str().unwrap(),
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+        5,
+        "INVALID_STATE",
+    );
+    assert_eq!(failed_render["preview"]["status"], "failed");
+    assert_eq!(failed_render["commit"]["state"], "none");
+    assert!(failed_render["job_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(!no_camera_path.exists());
+    real_session(&home, "jobs", &["session", "close"]);
+    real_session(&home, "other", &["session", "close"]);
+}
