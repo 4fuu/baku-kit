@@ -295,21 +295,88 @@ fn picking_integer(value: &Value) -> Option<i64> {
     Some(number as i64)
 }
 
+fn js_math_round(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 || value.fract() == 0.0 {
+        return value;
+    }
+    let floor = value.floor();
+    if value - floor < 0.5 {
+        floor
+    } else {
+        floor + 1.0
+    }
+}
+
 fn js_number_string(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
-    if value.fract() == 0.0 && value.abs() < 9.007_199_254_740_992e15 {
-        return format!("{}", value as i64);
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        return "null".to_string();
+    };
+    let raw = number.to_string();
+    let (negative, unsigned) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.as_str()),
+    };
+    let (mantissa, explicit_exponent) = match unsigned.find(['e', 'E']) {
+        Some(index) => (
+            &unsigned[..index],
+            unsigned[index + 1..].parse::<i32>().unwrap_or(0),
+        ),
+        None => (unsigned, 0),
+    };
+    let (integer_part, fraction_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all_digits = format!("{integer_part}{fraction_part}");
+    let Some(first_nonzero) = all_digits.bytes().position(|byte| byte != b'0') else {
+        return "0".to_string();
+    };
+    let exponent = explicit_exponent + integer_part.len() as i32 - 1 - first_nonzero as i32;
+    let digits = all_digits[first_nonzero..].trim_end_matches('0');
+    let mut out = String::new();
+    if negative {
+        out.push('-');
     }
-    format!("{value}")
+    if (-6..21).contains(&exponent) {
+        if exponent < 0 {
+            out.push_str("0.");
+            for _ in 0..(-exponent - 1) {
+                out.push('0');
+            }
+            out.push_str(digits);
+        } else {
+            let integer_digits = exponent as usize + 1;
+            if digits.len() <= integer_digits {
+                out.push_str(digits);
+                for _ in 0..(integer_digits - digits.len()) {
+                    out.push('0');
+                }
+            } else {
+                out.push_str(&digits[..integer_digits]);
+                out.push('.');
+                out.push_str(&digits[integer_digits..]);
+            }
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exponent >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exponent.to_string());
+    }
+    out
 }
 
 fn js_canon_number(value: f64) -> String {
     if !value.is_finite() {
         return "null".to_string();
     }
-    let rounded = (value * 1e9 + 0.5).floor() / 1e9;
+    let rounded = js_math_round(value * 1e9) / 1e9;
     js_number_string(if rounded == 0.0 { 0.0 } else { rounded })
 }
 
@@ -1390,4 +1457,41 @@ fn request_id() -> String {
             .unwrap_or_default()
             .as_nanos()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_canon_number_matches_js_number_formatting() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1e-7, "1e-7"),
+            (-1e-7, "-1e-7"),
+            (1e-6, "0.000001"),
+            (-1e-6, "-0.000001"),
+            (1e-9, "1e-9"),
+            (0.000000123456789, "1.23e-7"),
+            (-0.000000123456789, "-1.23e-7"),
+            (0.000001234, "0.000001234"),
+            (1.5707963705062866, "1.570796371"),
+            (4.999999999999999e-10, "0"),
+            (-4.999999999999999e-10, "0"),
+            (5e-10, "1e-9"),
+            (-5e-10, "0"),
+            (1.0000000005, "1.000000001"),
+            (-1.0000000005, "-1"),
+            (0.49999999999999994, "0.5"),
+            (20001573445170.562, "20001573445170.562"),
+            (784123763260120.2, "784123763260120.2"),
+            (1e20, "99999999999999980000"),
+            (-1e20, "-99999999999999980000"),
+            (1e21, "1e+21"),
+            (-1e21, "-1e+21"),
+        ] {
+            assert_eq!(js_canon_number(value), expected, "value={value:?}");
+        }
+    }
 }

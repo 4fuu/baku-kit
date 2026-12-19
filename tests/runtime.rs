@@ -3058,6 +3058,64 @@ esac
     assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
 }
 
+#[test]
+fn picking_preview_accepts_decimal_and_negative_targets_for_pick() {
+    let temp = TempDir::new("picking-decimal");
+    let home = temp.path();
+    let session = "picking-decimal";
+    let _cleanup = Cleanup::new(home, &[session]);
+    real_session(home, session, &["session", "reset"]);
+    real_session(
+        home,
+        session,
+        &[
+            "geometry",
+            "rounded_box",
+            "box",
+            r#"{"size":[0.2,0.2,0.2]}"#,
+        ],
+    );
+    let before = real_session(home, session, &["history"]);
+    for target in [
+        "0.0000001",
+        "-0.0000001",
+        "0.00001",
+        "4.999999999999999e-10",
+        "-4.999999999999999e-10",
+    ] {
+        let preview_options = format!(
+            r#"{{"view":"front","target":[{target},0,0],"ortho_scale":1,"passes":[],"resolution":128}}"#
+        );
+        let preview = real_session(home, session, &["picking", "preview", &preview_options]);
+        let state = &preview["data"]["state"];
+        assert_eq!(
+            state["schema"], "bk-picking-state/2",
+            "target {target}: {preview}"
+        );
+        assert_eq!(state["preview_kind"], "geometry", "target {target}");
+        assert_eq!(state["pickable"], true, "target {target}");
+        let pick_options = serde_json::to_string(&serde_json::json!({
+            "state": state,
+            "point": [64.5, 64.5]
+        }))
+        .unwrap();
+        let picked = real_session(home, session, &["picking", "pick", &pick_options]);
+        assert_eq!(picked["data"]["ok"], true, "target {target}: {picked}");
+        assert_eq!(picked["data"]["hit"], true, "target {target}: {picked}");
+        assert_eq!(
+            picked["data"]["part"]["id"], "baku-kit/geometry/v1/object/box",
+            "target {target}: {picked}"
+        );
+        assert_eq!(
+            picked["data"]["state_token"], state["token"],
+            "target {target}"
+        );
+    }
+    let after = real_session(home, session, &["history"]);
+    assert_eq!(after["data"]["sequence"], before["data"]["sequence"]);
+    assert_eq!(after["data"]["head"], before["data"]["head"]);
+}
+
 fn test_picking_hash(text: &str) -> String {
     let mut h1: u32 = 0x9e37_79b9;
     let mut h2: u32 = 0x85eb_ca6b;
