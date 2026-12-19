@@ -16,9 +16,11 @@
 //   scale, then rotation about pivot, then translation, all in world metres.
 //   No selection or {by:"part"} transforms the whole object (descendants follow);
 //   any geometric selector transforms only selected vertices.
-// bevel: width metres, segments 1..32, affect "edges"|"vertices".
+// bevel: width metres, segments 1..32, affect "edges"|"vertices"; requires a uniform,
+//   unsheared world transform so the local offset matches the requested world width.
 // extrude: explicit face selection, offset[xyz] metres, scale? > 0.
-// mirror: plane{point?[xyz],normal:[xyz]}, duplicate? default true.
+// mirror: plane{point?[xyz],normal:[xyz]}, duplicate? default true; rejects targets with
+//   vertex groups, shape keys, user mesh attributes or custom normals it would discard.
 // boolean: operand bk_id string, operation union|difference|intersect (whole parts).
 // Success: {ok:true,action,read_only,changed,target,selection,summary,samples,result?};
 // summary holds selected/total counts, world-metre bounds and vertex-centroid location;
@@ -830,6 +832,76 @@ function validateBoolean(input, objects, target) {
   return { options: { operand: found.ob, operation: input.operation } };
 }
 
+function mirrorDataLoss(target, me) {
+  const groups = [];
+  if (target.vertex_groups !== null && target.vertex_groups !== undefined && target.vertex_groups.length > 0) {
+    for (const group of target.vertex_groups) groups.push(group.name);
+  }
+  const shapeKeys = [];
+  if (me.shape_keys !== null && me.shape_keys !== undefined) {
+    for (const block of me.shape_keys.key_blocks) shapeKeys.push(block.name);
+    if (shapeKeys.length === 0) shapeKeys.push("shape_keys");
+  }
+  const uvNames = new Set();
+  for (const layer of me.uv_layers) uvNames.add(layer.name);
+  const attributes = [];
+  for (const attr of me.attributes) {
+    const name = attr.name;
+    if (typeof name !== "string") continue;
+    if (attr.is_internal || attr.is_required) continue;
+    if (name === "sharp_face" || uvNames.has(name)) continue;
+    attributes.push(name);
+  }
+  const customNormals = !!me.has_custom_normals;
+  if (groups.length === 0 && shapeKeys.length === 0 && attributes.length === 0 && !customNormals) return null;
+  const found = [];
+  if (groups.length > 0) found.push("vertex groups [" + groups.join(", ") + "]");
+  if (shapeKeys.length > 0) found.push("shape keys [" + shapeKeys.join(", ") + "]");
+  if (attributes.length > 0) found.push("attributes [" + attributes.join(", ") + "]");
+  if (customNormals) found.push("custom normals");
+  const details = {};
+  if (groups.length > 0) details.vertex_groups = groups;
+  if (shapeKeys.length > 0) details.shape_keys = shapeKeys;
+  if (attributes.length > 0) details.attributes = attributes;
+  if (customNormals) details.custom_normals = true;
+  return {
+    message: "mirror rebuild would discard unsupported target data on '" + target.name + "': " + found.join(", "),
+    hint: "Remove vertex groups, shape keys, user attributes or custom normals before mirroring, or mirror a plain copy; the rebuild preserves geometry, materials, smooth flags and UV layers.",
+    details: details,
+  };
+}
+
+function bevelWorldScale(rawM, scale) {
+  const lx = Math.sqrt(rawM[0] * rawM[0] + rawM[4] * rawM[4] + rawM[8] * rawM[8]);
+  const ly = Math.sqrt(rawM[1] * rawM[1] + rawM[5] * rawM[5] + rawM[9] * rawM[9]);
+  const lz = Math.sqrt(rawM[2] * rawM[2] + rawM[6] * rawM[6] + rawM[10] * rawM[10]);
+  const meanRaw = (lx + ly + lz) / 3;
+  if (!Number.isFinite(meanRaw) || meanRaw < 1e-12) return { error: "no_scale" };
+  const widthScale = meanRaw * scale;
+  if (!Number.isFinite(widthScale) || widthScale < 1e-12) return { error: "no_scale" };
+  const tolerance = 1e-5;
+  const nonUniform =
+    Math.abs(lx - ly) > tolerance * meanRaw ||
+    Math.abs(ly - lz) > tolerance * meanRaw ||
+    Math.abs(lx - lz) > tolerance * meanRaw;
+  const dot01 = (rawM[0] * rawM[1] + rawM[4] * rawM[5] + rawM[8] * rawM[9]) / (lx * ly);
+  const dot02 = (rawM[0] * rawM[2] + rawM[4] * rawM[6] + rawM[8] * rawM[10]) / (lx * lz);
+  const dot12 = (rawM[1] * rawM[2] + rawM[5] * rawM[6] + rawM[9] * rawM[10]) / (ly * lz);
+  const sheared = Math.abs(dot01) > tolerance || Math.abs(dot02) > tolerance || Math.abs(dot12) > tolerance;
+  if (nonUniform || sheared) {
+    const kinds = [];
+    if (nonUniform) kinds.push("nonuniform");
+    if (sheared) kinds.push("sheared");
+    const scales = [lx * scale, ly * scale, lz * scale].map((value) => clean(Number(value.toFixed(6))));
+    return {
+      error: "transform",
+      kinds: kinds,
+      message: "bevel requires a uniform, unsheared world transform; target transform is " + kinds.join(" and ") + " (world scale per local axis " + scales.join(", ") + ", axis dots " + [dot01, dot02, dot12].map((value) => clean(Number(value.toFixed(6)))).join(", ") + ")",
+    };
+  }
+  return { widthScale: widthScale };
+}
+
 function rebuildMirror(target, g, rawM, scale, resolved, options, flags) {
   const oldMe = target.data;
   const inv = invertAffine(rawM);
@@ -1126,14 +1198,21 @@ async function run() {
         meta
       );
     }
-    const sx = Math.sqrt(rawM[0] * rawM[0] + rawM[4] * rawM[4] + rawM[8] * rawM[8]) * scale;
-    const sy = Math.sqrt(rawM[1] * rawM[1] + rawM[5] * rawM[5] + rawM[9] * rawM[9]) * scale;
-    const sz = Math.sqrt(rawM[2] * rawM[2] + rawM[6] * rawM[6] + rawM[10] * rawM[10]) * scale;
-    const average = (sx + sy + sz) / 3;
-    if (!Number.isFinite(average) || average < 1e-12) {
+    const worldScale = bevelWorldScale(rawM, scale);
+    if (worldScale.error === "no_scale") {
       return fail(action, "INVALID_TARGET", "target world matrix has no usable length scale for bevel width", "Fix object/parent scale before beveling", undefined, meta);
     }
-    const widthLocal = options.width / average;
+    if (worldScale.error === "transform") {
+      return fail(
+        action,
+        "UNSUPPORTED_BEVEL_TRANSFORM",
+        worldScale.message,
+        "Apply nonuniform object/parent scale or remove the sheared local/parent rotation before beveling so the requested width is exact in metres; alternatively use a uniformly scaled target",
+        undefined,
+        meta
+      );
+    }
+    const widthLocal = options.width / worldScale.widthScale;
     const flags = captureFlags(target.data);
     ensureSingleUser(target);
     const op = {
@@ -1215,6 +1294,10 @@ async function run() {
     }
     if (invRawM === null) {
       return fail(action, "INVALID_TARGET", "target world matrix is singular and cannot mirror geometry", "Fix object/parent scale before mirroring", undefined, meta);
+    }
+    const dataLoss = mirrorDataLoss(target, target.data);
+    if (dataLoss !== null) {
+      return fail(action, "UNSUPPORTED_MIRROR_DATA", dataLoss.message, dataLoss.hint, dataLoss.details, meta);
     }
     const flags = captureFlags(target.data);
     const mirrored = rebuildMirror(target, g, rawM, scale, resolved, options, flags);

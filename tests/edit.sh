@@ -25,6 +25,7 @@ mkdir -p "$RT"
 cleanup() {
   "$BA" --runtime-dir "$RT" --session edit-test session.shutdown >/dev/null 2>&1 || true
   "$BA" --runtime-dir "$RT" --session edit-metric session.shutdown >/dev/null 2>&1 || true
+  "$BA" --runtime-dir "$RT" --session edit-guards session.shutdown >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -285,6 +286,97 @@ const seat = D.objects.get("SeatMetric");
 seat.select_set(true);
 C.view_layer.objects.active = seat;
 return Array.from(C.scene.objects).length;
+JS
+
+cat > "$WORK/setup-guards.js" <<'JS'
+function addMesh(name, me, loc) {
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  if (loc) ob.location = loc;
+  return ob;
+}
+function boxData(name, min, max) {
+  const v = [
+    [min[0], min[1], min[2]], [max[0], min[1], min[2]], [max[0], max[1], min[2]], [min[0], max[1], min[2]],
+    [min[0], min[1], max[2]], [max[0], min[1], max[2]], [max[0], max[1], max[2]], [min[0], max[1], max[2]],
+  ];
+  const f = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata(v, [], f);
+  me.update();
+  return me;
+}
+function addBox(name, id, loc) {
+  const ob = addMesh(name, boxData(name, [0,0,0], [0.4,0.4,0.4]), loc);
+  ob["bk_id"] = id;
+  return ob;
+}
+
+const nonuniform = addBox("BevelNonuniform", "bevel-nonuniform", [0, 0, 0]);
+nonuniform.scale = [2, 1, 1];
+
+const shearRoot = D.objects.new("ShearRoot", null);
+C.scene.collection.objects.link(shearRoot);
+shearRoot.location = [3, 0, 0];
+shearRoot.scale = [2, 1, 1];
+const sheared = addBox("BevelSheared", "bevel-sheared", [0, 0, 0]);
+sheared.parent = shearRoot;
+sheared.rotation_euler = [0, 0, Math.PI / 4];
+
+const vgOb = addBox("MirrorVG", "mirror-vg", [5, 0, 0]);
+const vg = vgOb.vertex_groups.new({name: "Pin"});
+vg.add([0, 1], 0.5, "REPLACE");
+
+const skOb = addBox("MirrorSK", "mirror-sk", [5, 1, 0]);
+skOb.shape_key_add({name: "Basis"});
+skOb.shape_key_add({name: "Smile"});
+
+const attrOb = addBox("MirrorAttr", "mirror-attr", [5, 2, 0]);
+const mass = attrOb.data.attributes.new({name: "mass", type: "FLOAT", domain: "POINT"});
+mass.data[0].value = 2.5;
+attrOb.data.color_attributes.new({name: "Paint", type: "FLOAT_COLOR", domain: "POINT"});
+
+const uvMe = D.meshes.new("MirrorUVData");
+uvMe.from_pydata([[0,0,0],[0.4,0,0],[0.4,0.4,0],[0,0.4,0]], [], [[0,1,2,3]]);
+uvMe.update();
+const uvLayer = uvMe.uv_layers.new({name: "UVMap"});
+for (let i = 0; i < 4; i++) {
+  uvLayer.data[i].uv.x = i * 0.1;
+  uvLayer.data[i].uv.y = i * 0.2;
+}
+const uvOb = addMesh("MirrorUV", uvMe, [0, -3, 0]);
+uvOb["bk_id"] = "mirror-uv";
+
+return Array.from(C.scene.objects).length;
+JS
+
+cat > "$WORK/guard-state.js" <<'JS'
+const vgOb = D.objects.get("MirrorVG");
+const skData = D.objects.get("MirrorSK").data;
+const attrNames = Array.from(D.objects.get("MirrorAttr").data.attributes).map((a) => a.name);
+return {
+  vgCount: vgOb.vertex_groups.length,
+  vgName: vgOb.vertex_groups[0].name,
+  vgWeight: vgOb.data.vertices[0].groups[0].weight,
+  shapeKeys: Array.from(skData.shape_keys.key_blocks).map((k) => k.name),
+  attrs: attrNames,
+};
+JS
+
+cat > "$WORK/uv-state.js" <<'JS'
+const me = D.objects.get("MirrorUV").data;
+const uv = me.uv_layers[0];
+const vals = [];
+for (let i = 0; i < uv.data.length; i++) {
+  vals.push([Number(uv.data[i].uv.x.toFixed(3)), Number(uv.data[i].uv.y.toFixed(3))]);
+}
+return {
+  layers: me.uv_layers.length,
+  name: uv.name,
+  values: vals,
+  vertices: me.vertices.length,
+  faces: me.polygons.length,
+};
 JS
 
 run_script() {
@@ -786,6 +878,81 @@ run_script edit-metric "$WORK/state.js" '{}' "$WORK/metric-state1.json"
 check_two "metric selection state preserved" "$WORK/metric-state0.json.res" "$WORK/metric-state1.json.res" '
   ($a[0]) as $before | ($b[0]) as $after |
   expect($after.mode == "OBJECT" and $after.active == $before.active and $after.selected == $before.selected; "selection state changed")
+'
+
+# ---------- loss guards: nonuniform/sheared bevel and mirror data ----------
+"$BA" --runtime-dir "$RT" --session edit-guards session.reset --width 320 --height 240 >/dev/null
+"$BA" --runtime-dir "$RT" --session edit-guards script.run --path "$WORK/setup-guards.js" >/dev/null
+snapshot_save edit-guards guard-base
+run_inspect edit-guards "$WORK/guard-base.json"
+run_script edit-guards "$WORK/guard-state.js" '{}' "$WORK/guard-state0.json"
+
+run_edit edit-guards '{"action":"bevel","target":"bevel-nonuniform","selection":{"by":"part"},"width":0.01}' "$WORK/guard-nonuniform.json"
+check "bevel rejects nonuniform world scale" "$WORK/guard-nonuniform.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNSUPPORTED_BEVEL_TRANSFORM"; "error envelope") |
+  expect(.error.message | test("nonuniform"); "message names nonuniform") |
+  expect(.error.hint | test("uniform") and test("scale"); "actionable hint")
+'
+run_edit edit-guards '{"action":"bevel","target":"bevel-sheared","selection":{"by":"part"},"width":0.01}' "$WORK/guard-sheared.json"
+check "bevel rejects sheared world transform" "$WORK/guard-sheared.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNSUPPORTED_BEVEL_TRANSFORM"; "error envelope") |
+  expect(.error.message | test("sheared"); "message names shear") |
+  expect(.error.hint | test("uniform") and test("rotation"); "actionable hint")
+'
+run_edit edit-guards '{"action":"mirror","target":"mirror-vg","selection":{"by":"part"},"plane":{"point":[5,0,0],"normal":[1,0,0]}}' "$WORK/guard-mirror-vg.json"
+check "mirror rejects vertex groups" "$WORK/guard-mirror-vg.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNSUPPORTED_MIRROR_DATA"; "error envelope") |
+  expect(.error.message | test("vertex groups") and test("Pin"); "message names vertex group") |
+  expect(.error.details.vertex_groups == ["Pin"]; "details") |
+  expect(.error.hint | test("vertex groups"); "actionable hint")
+'
+run_edit edit-guards '{"action":"mirror","target":"mirror-sk","selection":{"by":"part"},"plane":{"point":[5,0,0],"normal":[1,0,0]}}' "$WORK/guard-mirror-sk.json"
+check "mirror rejects shape keys" "$WORK/guard-mirror-sk.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNSUPPORTED_MIRROR_DATA"; "error envelope") |
+  expect(.error.message | test("shape keys") and test("Smile"); "message names shape keys") |
+  expect(.error.details.shape_keys == ["Basis","Smile"]; "details") |
+  expect(.error.hint | test("shape keys"); "actionable hint")
+'
+run_edit edit-guards '{"action":"mirror","target":"mirror-attr","selection":{"by":"part"},"plane":{"point":[5,0,0],"normal":[1,0,0]}}' "$WORK/guard-mirror-attr.json"
+check "mirror rejects user attributes" "$WORK/guard-mirror-attr.json.res" '
+  expect(.ok == false and .changed == false and .error.code == "UNSUPPORTED_MIRROR_DATA"; "error envelope") |
+  expect(.error.message | test("attributes") and test("mass") and test("Paint"); "message names attributes") |
+  expect((.error.details.attributes | index("mass")) != null and (.error.details.attributes | index("Paint")) != null; "details") |
+  expect(.error.hint | test("user attributes"); "actionable hint")
+'
+snapshot_unchanged edit-guards guard-base "bevel or mirror loss guard changed the scene"
+run_inspect edit-guards "$WORK/guard-after-errors.json"
+if ! cmp -s <(jq -S . "$WORK/guard-base.json") <(jq -S . "$WORK/guard-after-errors.json"); then
+  echo "FAIL: rejected guard inputs changed inspect.js output" >&2
+  exit 1
+fi
+run_script edit-guards "$WORK/guard-state.js" '{}' "$WORK/guard-state1.json"
+check_two "rejected mirror targets keep metadata" "$WORK/guard-state0.json.res" "$WORK/guard-state1.json.res" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect($after == $before; "vertex group, shape key or attribute metadata changed") |
+  expect($after.vgCount == 1 and $after.vgName == "Pin" and near($after.vgWeight; 0.5; 1e-9); "vertex group lost") |
+  expect($after.shapeKeys == ["Basis","Smile"]; "shape keys lost") |
+  expect(($after.attrs | index("mass")) != null and ($after.attrs | index("Paint")) != null; "attributes lost")
+'
+
+run_inspect edit-guards "$WORK/guard-before-uv.json"
+run_edit edit-guards '{"action":"mirror","target":"mirror-uv","selection":{"by":"part"},"plane":{"point":[1,0,0],"normal":[1,0,0]}}' "$WORK/guard-uv-mirror.json"
+check "ordinary UV mesh mirrors" "$WORK/guard-uv-mirror.json.res" '
+  expect(.ok == true and .result.duplicate == true; "mirror succeeded") |
+  expect(.result.mirrored_vertices == 4 and .result.mirrored_faces == 1; "mirrored counts") |
+  expect(.result.after.vertices == 8 and .result.after.faces == 2; "topology") |
+  expect(boundsNear(.result.after.bounds; [0,-3,0]; [2,-2.6,0]; 1e-5); "mirror bounds")
+'
+run_inspect edit-guards "$WORK/guard-after-uv.json"
+check_two "UV mirror leaves guards unchanged" "$WORK/guard-before-uv.json" "$WORK/guard-after-uv.json" '
+  ($a[0]) as $before | ($b[0]) as $after |
+  expect(othersSame($before; $after; ["MirrorUV"]); "non-target changed") |
+  expect(boundsNear(part($after; "MirrorUV").bounds; [0,-3,0]; [2,-2.6,0]; 1e-5); "inspect bounds")
+'
+run_script edit-guards "$WORK/uv-state.js" '{}' "$WORK/uv-state.json"
+check "UV layers preserved on mirrored mesh" "$WORK/uv-state.json.res" '
+  expect(.layers == 1 and .name == "UVMap" and .vertices == 8 and .faces == 2; "UV metadata") |
+  expect(.values == [[0,0],[0.1,0.2],[0.2,0.4],[0.3,0.6],[0.3,0.6],[0.2,0.4],[0.1,0.2],[0,0]]; "UV values")
 '
 
 echo "ok: edit backend checks passed"
