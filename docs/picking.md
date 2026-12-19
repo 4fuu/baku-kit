@@ -1,33 +1,40 @@
 # Picking and preview passes
 
-`scripts/picking.js` generates ID, depth, normal, silhouette and section previews, one-shot visible point and box picks, and exact semantic selectors for base meshes. It is one Psychoscript program for `ba script.run --params JSON` on the pinned Baku 0.7.5 runtime. It is read-only for the scene, selection flags and history; it only writes the requested preview PNGs.
-
-Ordinary previews and section previews are separate operations:
+`scripts/picking.js` generates ID, depth, normal, silhouette and section previews, one-shot visible point and box picks, and exact semantic selectors for base meshes. It is one Psychoscript program for Baku 0.7.5, embedded by the `bk picking` CLI command:
 
 ```sh
-# Ordinary pickable preview passes.
-ba --session demo script scripts/picking.js --root "$WORK" --params '{
-  "action": "preview",
+bk picking preview '<options-json>'
+bk picking pick '<options-json>'
+bk picking box '<options-json>'
+bk picking selection '<options-json>'
+```
+
+Each options argument is a JSON object, `@FILE`, or `-` for stdin. The lower-level program can also be run with `ba --session demo script.run --path scripts/picking.js --params JSON`; the CLI adds the per-session latest-preview state guard described under [State binding and integrity](#state-binding-and-integrity), output-path checks, and structured error mapping. Picking is read-only for the scene, selection flags and history; it writes only the requested preview PNGs and, for `bk picking`, the per-session record of the latest successful preview state. Section previews are separate operations:
+
+```sh
+# Ordinary pickable preview passes through the CLI.
+bk --session demo picking preview '{
   "view": "front",
-  "target": [0.04, 0, 0.22],
+  "target": [0, 0, 0],
   "ortho_scale": 0.8,
   "resolution": 256,
-  "out_dir": "/abs/work/out",
+  "out_dir": "./picking-out",
   "passes": ["id", "depth", "normal", "silhouette"]
 }'
 
 # Section pass must be requested alone and returns a non-pickable state.
-ba --session demo script scripts/picking.js --root "$WORK" --params '{
-  "action": "preview",
+bk --session demo picking preview '{
   "view": "front",
-  "target": [0.04, 0, 0.22],
+  "target": [0, 0, 0],
   "ortho_scale": 0.8,
   "resolution": 256,
-  "out_dir": "/abs/work/out",
+  "out_dir": "./picking-out",
   "passes": ["section"],
   "section": {"axis": "z", "value": 0.22}
 }'
 ```
+
+Equivalent direct-script calls replace `bk --session demo picking preview` with `ba --session demo script.run --path scripts/picking.js --params`; `tests/picking.sh` uses that lower-level form. In `bk picking`, `out_dir` and `prefix` are validated before preview runs: outputs resolving inside Baku Kit internal state (`$BK_HOME/scenes`, `$BK_HOME/runtime`, `$BK_HOME/locks`, `$BK_HOME/session`) are rejected with `RESERVED_PATH` (exit 2), and the CLI refuses to overwrite the options source file or write a preview file through a symlink (`INVALID_PATH`, exit 2).
 
 All user-input failures return a structured object instead of throwing:
 
@@ -112,7 +119,7 @@ If camera keys (`view`, `target`, framing, optional `resolution`/`focus`) are su
 
 Section previews are never pickable. Calls to `pick`, `box` or `selection` with a section state return `SECTION_PICK_UNSUPPORTED` with `error.details` carrying `preview_kind`, `pickable: false` and the bound `section`. A section image is clipped by its plane and cannot share a state with the full geometry used by ray and box picking. To pick kept geometry, request an ordinary preview and account for the section plane outside this script.
 
-State validation checks internal consistency and stale state against the current scene; it does not track which diagnostic frame was most recently displayed. Callers must pair each state with the diagnostic frame it came from.
+State validation checks internal consistency and stale state against the current scene; it does not track which diagnostic frame was most recently displayed within the bare script. `bk picking` adds a per-session guard: every successful `preview` stores the returned `bk-picking-state/2` object as the latest state for that named session under `$BK_HOME/scenes/<session>/picking_state.json`. `pick`, `box`, and `selection` must present that exact state from the same session; a different or older state fails with `STALE_PICK` (exit 5) and `error.details.changed` listing the mismatched categories (for example `projection`, `resolution`, `frame`, `section`, or `geometry`), without invoking the script. A session with no successful preview fails the same way with `preview`. Re-run `bk picking preview` after any rejection, camera change, geometry change, `bk undo`/`bk switch`, or recovered pending request, then pass the new state unchanged. The preview command itself does not advance the history sequence or publish a revision, and `bk picking` output paths are checked before writing.
 
 ## Previews
 
@@ -204,11 +211,13 @@ A candidate selector is an axis-aligned world region around the picked/visible b
 
 ## Verification
 
-`tests/picking.sh` requires Baku 0.7.5 (`BK_BA=/path/to/ba` or `ba` on `PATH`), Python 3 and ImageMagick `magick`. Run:
+`tests/picking.sh` requires Baku 0.7.5 (`BK_BA=/path/to/ba` or `ba` on `PATH`), Python 3 and ImageMagick `magick` and drives the script directly through `script.run`. Run:
 
 ```sh
 BK_BA=/path/to/ba tests/picking.sh
 ```
+
+CLI state tracking, per-session isolation, stale-state rejection, output-path guards, and structured error mapping are covered in `tests/runtime.rs`.
 
 The test creates an asymmetric occlusion fixture (`FrontBlock` front, left and protruding; `BackPanel` back, wider and taller) in a front orthographic view at 256 px and verifies:
 

@@ -1,33 +1,32 @@
 # Parts: duplicate, instance, split, merge, replace and local components
 
-`scripts/parts.js` implements Phase 2 part operations and an offline local component library for Baku 0.7.5 on CPU. It uses only Baku's Psychoscript globals (`C`, `D`, `bpy`, `ba`) and has no imports or network access.
+`scripts/parts.js` implements Phase 2 part operations and an offline local component library for Baku 0.7.5 on CPU. It uses only Baku's Psychoscript globals (`C`, `D`, `bpy`, `ba`) and has no imports or network access. The `bk parts` CLI command embeds this script and records successful writes through the session history.
 
 ## Interface
 
-The planned Rust command passes the positional operation and part into the script's params object:
+Use the CLI command with positional operation and part:
 
 ```sh
-bk parts <op> <part> '<options-json>'
+bk parts <op> <part> '[options-json]'
 ```
 
-The script receives:
+`op` and `part` are positional. `<options-json>` is a JSON object, `@FILE`, or `-` for stdin; omit it for `library list`. The Rust command rejects `op` or `part` repeated inside `<options-json>` with `INVALID_ARGUMENT` (exit 2) before touching the scene. It passes the combined params object to the script:
 
 ```js
 { op, part, ...options }
 ```
 
-`op` and `part` are positional; the Rust command rejects them repeated inside `<options-json>`. Until the Rust `parts` command is wired (owned by a separate thread), run the same script directly:
+For example, on a freshly generated chair:
 
 ```sh
-bk --session parts-demo script scripts/parts.js \
-  --params '{"op":"duplicate","part":"baku-kit/chair/v1/object/seat.cushion"}'
+bk --session parts-demo session reset
+bk --session parts-demo chair --seat-width 0.44
+bk --session parts-demo parts duplicate baku-kit/chair/v1/object/seat.cushion \
+  '{"id":"dup-cushion","name":"CushionCopy","label":"Cushion Copy","translate":[0.5,0,0]}'
+bk --session parts-demo parts library list
 ```
 
-or with Baku directly:
-
-```sh
-ba --session parts-demo script scripts/parts.js --params '{"op":"duplicate","part":"baku-kit/chair/v1/object/seat.cushion"}'
-```
+`bk parts library list` is read-only: it does not create a baseline, publish a revision, or take a snapshot. Every other `parts` operation writes through the normal history transaction and publishes a revision with `operation.kind: "parts"`, `version: 1`, and `params: {op, part, ...options}`. Validation errors leave the scene and history unchanged; interrupted or uncertain writes follow the reconciliation rules in [modeling.md](modeling.md#safe-recovery). The script can also be invoked directly with `bk script` or `ba script.run` for diagnostics, using the same `{op, part, ...options}` params object.
 
 `<part>` is a unique non-empty string `bk_id` on a scene object for `duplicate`, `instance`, `split`, `merge` and `replace`; it is a component kind for `library`. Numeric or other non-string IDs never match. Duplicate string IDs are rejected before selection. `library` accepts `part: "list"` to return the local catalog without creating anything.
 
@@ -46,7 +45,7 @@ All dimensions are metres, rotations and selectors use degrees where documented,
 
 ### Results and errors
 
-Success returns a structured envelope (inside the wrapper added by `bk script`/`ba script`):
+Success returns a structured envelope (inside `bk`'s `data.result` wrapper, or the `bk script`/`ba script` wrapper):
 
 ```json
 {
@@ -255,9 +254,11 @@ The suite exercises the merged params contract directly through `ba script`, plu
 - `replace` with parts and components, material override, no-material targets, metric sizing, target identity/transform/property preservation and shared instance/owner separation.
 - Structured pre-write errors leave the scene unchanged; a post-write matrix failure throws and Baku rolls back the whole scene.
 
+`tests/runtime.rs` covers CLI argument assembly, read-only `library list` (no baseline or history record), and revision recording.
+
 Current limitations and gaps:
 
-- The Rust `bk parts` subcommand and history recording are owned by another thread; this branch supplies `scripts/parts.js`, `tests/parts.sh` and `docs/parts.md`, plus the mesh-identity copy-path fix in `scripts/edit.js`. Until wired, the documented direct `bk script --params` form is the usable entry point. Operation history payloads should use the same `{op, part, ...options}` merged params shape.
+- Successful `bk parts` writes publish history revisions with their operation params, but code generation does not support the `parts` operation kind. `bk codegen` omits those revisions and taints existing parts; see [codegen.md](codegen.md#supported-operations).
 - Operations edit base mesh data; modifiers are copied by `duplicate`/`instance` but are not applied by split/merge/replace. Inspect evaluated results with `bk inspect` after modifier-stack interactions.
 - Rebuilt meshes (split, merge, replace, detach) preserve face geometry, material slots, smooth flags, UV layers and custom properties, but refuse meshes with vertex groups, shape keys, custom attributes/custom normals or loose vertices. Wire-only edges are not carried through rebuilds.
 - `duplicate`/`instance` support MESH and EMPTY parts; split/merge/replace require MESH. Merge refuses donors with children when removing them so the remaining hierarchy is not broken.

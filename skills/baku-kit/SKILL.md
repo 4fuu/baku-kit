@@ -1,11 +1,11 @@
 ---
 name: baku-kit
-description: "Builds, edits, compares and exports editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for creating or iterating on 3D models, chairs and backrests, importing or exporting GLB, inspecting dimensions and part IDs, comparing variants, or reviewing a scene in a live viewer from any shell."
+description: "Builds, edits, patterns, compares, previews, exports, and generates scripts for editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for chairs, parametric geometry, radial/path/scatter arrays, part operations and library components, mesh selection and editing, picking, GLB import/export, recipe code generation, trusted script runs, or live viewer review from a shell."
 ---
 
 # Baku Kit
 
-Use `bk` from a shell to build and refine editable 3D assets. You plan the work, judge previews and decide what to change. Run `bk --help` and `bk <command> --help` first; the installed CLI is the source of truth.
+Use `bk` from a shell to build and refine editable 3D assets. You plan the work, judge previews and decide what to change. Run `bk --help` and `bk <command> --help` first; the installed CLI is the source of truth. Focused contracts live in `docs/modeling.md`, `docs/codegen.md`, `docs/mesh.md`, `docs/parts.md`, `docs/pattern.md`, and `docs/picking.md`.
 
 ## Start from the brief
 
@@ -15,43 +15,43 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 4. If no assets are available, build the geometry, procedural materials or painted textures, rig and keyframes needed for the brief.
 5. For an animation brief with only text or still images, include a short request for a reference video in the same optional asset question. Explain that a clip shows timing, pauses and weight shifts that a still image cannot. The user can share an existing clip or generate one with a tool of their choice; if they have none, hand-key the motion from the brief.
 
-## Sessions, inspection and history
+## Sessions, inspection, and errors
 
-- Run `bk doctor` first to check the executable, pinned Baku version (0.7.5), devices, disk space and missing capabilities. Headless CPU rendering was tested on Linux x64 and macOS ARM64 without a desktop or MCP server. Check GPU availability separately.
-- Use named sessions so separate shell calls reconnect to the same live scene (`--session NAME`, or `bk session use NAME`). `bk session list`, `bk session info`, `bk session open PATH`, `bk session reset`, `bk session save PATH` and `bk session close` manage sessions. By default only `session open` and `session reset` start sessions. `bk snapshot save --name NAME` creates a temporary snapshot that disappears on `session close`; `bk session save PATH` writes a durable `.blend`.
-- Snapshot before destructive edits, check changes with `bk snapshot diff`, and restore with `bk snapshot restore --name NAME` or `--steps -1` when needed. After a snapshot restore, inspect the scene and run `bk sync` if the live scene differs from the recorded revision.
-- Use `bk history` to read the active branch, head, sequence, pending requests and revision ancestry. `bk undo [REVISION]` restores an ancestor, `bk branch NAME [--from REV]` creates and selects a branch, and `bk switch NAME` switches branches. Pass `--expect-sequence N` from `bk history` on modeling commands to reject a stale head.
-- Prefer `bk --json` and read returned file paths instead of printing mesh buffers. On failure read `error.code`, `error.message` and `error.fix_hint`. Exit codes are 0 ok, 1 failure, 2 usage, 3 not found, 5 state or conflict, 6 post step failed after commit, and 7 timeout or uncertain write.
-- On exit 6 the edit committed; retry only the failed post step. On exit 7, `error.uncertain: true` or `commit.state: "uncertain"`, the write may already be applied: do not replay it. Run `bk inspect` and `bk history`; if a pending request remains, confirm the live scene and run `bk sync --reconcile REQUEST_ID` to preserve it. Other modeling commands stay blocked until that request is reconciled.
-- Use `bk inspect` to read part IDs, parents, bounds and dimensions in metres, triangle counts, geometry fingerprints, and issue samples (`suspect_normals`, `degenerate_faces`, `non_manifold_edges`). Require `complete: true` for full bounds and check that `duplicate_ids` is empty.
+- Run `bk doctor` first to verify the Baku 0.7.5 runtime, devices, disk space and capabilities. Headless CPU rendering was tested on Linux x64 and macOS ARM64 without a desktop or MCP server; check GPU availability separately.
+- Use named sessions so separate shells reconnect to the same live scene (`--session NAME`, or `bk session use NAME`). Only `session open` and `session reset` start sessions. `session save PATH` writes a durable `.blend`; snapshots and background jobs are temporary. Output paths and `bk run` scripts must stay outside Baku Kit internal state (`$BK_HOME` scenes, runtime, locks, session) or fail with `RESERVED_PATH`.
+- `bk snapshot save|diff|restore` guards risky edits. After a snapshot restore or other out-of-band change, inspect the scene and run `bk sync` when history is stale.
+- Use `bk --json` and read returned paths instead of printing mesh buffers. Exit codes: 0 ok, 1 failure, 2 usage, 3 not found, 5 state or conflict, 6 post step failed after commit, 7 timeout or uncertain write. On exit 6 the edit committed; retry only the post step. On exit 7 do not replay: check `bk history` and `bk inspect`, confirm the session is idle, and reconcile a pending request with `bk sync --reconcile REQUEST_ID`.
+- `bk inspect` reports evaluated geometry, dimensions in metres, parent IDs, geometry fingerprints and issue samples. Require `complete: true` and empty `duplicate_ids` before relying on bounds.
 
-## Edit parts
+## Generate and edit parts
 
-- Use `bk select` and `bk edit` before writing native scripts. Get the exact part ID from `bk inspect`, preview the selection with `bk select TARGET --selection JSON` (`by`: `part`, `region`, `normal`, `edge_angle` or `connectivity`), then apply `bk edit transform|bevel|extrude|mirror|boolean TARGET OPTIONS`. Inputs use metres, degrees and world coordinates; `bk select` is read-only. Inspect after each edit to confirm dimensions, IDs and unrelated parts.
-- Use `bk script FILE --params JSON` for native Baku Psychoscript only when no supported command covers the edit, or for fine edits in the same scene. After a native script or direct `ba` edit, run `bk inspect` and `bk sync` before continuing. `bk sync` records the live scene as a non-replayable revision (`recorded: false`) and reports `missing_ids` and `duplicate_ids`; resolve any missing or duplicate part IDs, then inspect again before further edits. Use supported `bk` commands for steps you want to replay later.
-- Use `bk preview --view front,right,isometric` for fixed-camera views and a contact sheet. `--view` accepts comma-separated `front`, `right`, `back`/`rear`, `left`, `top`, `bottom`, `isometric`/`iso`; later previews reuse the saved session camera and framing unless you change them or pass `--no-preset`. It returns image paths and a manifest.
-- `bk render --path PATH` needs an active camera and uses the scene lighting with Cycles on CPU by default. Keep the camera and lights in a review copy for GLB workflows, or use `bk preview`. For long work use `bk render --background` with `bk job status|wait|cancel`; an accepted background render is not complete, `job wait` returns `ok: false` for failed or cancelled jobs, and a timeout is not terminal. Read returned preview and asset paths, and keep camera, lighting and framing fixed when judging shape.
+- `bk chair` generates `BK_Chair` from parameters; `bk backrest ANGLE` changes only its hinge. `bk chair --rebuild-as NAME` creates a branch from recorded chair and backrest parameters without copying freeform edits.
+- `bk geometry`, `bk pattern`, and `bk parts` create and manipulate parametric parts, arrays/scatter copies, part copies/splits/merges/replacements and local library components. `bk parts library list` is read-only; other successful writes publish history revisions.
+- Use `bk select TARGET --selection JSON` (read-only) and `bk edit ACTION TARGET OPTIONS` for base-mesh work. Get exact IDs from `bk inspect`, preview selections first, and inspect after each edit. Selection and edits use base-mesh data, not evaluated modifiers; action-specific guards are in `docs/mesh.md`.
+- On GPU-less Linux, `bk edit remesh` needs `libvulkan1` and `mesa-vulkan-drivers` for Mesa software Vulkan.
+- `bk picking preview|pick|box|selection` is read-only and binds picks to the latest successful preview state per session. Re-run `preview` after camera, geometry, branch, undo or recovery changes; stale states fail with `STALE_PICK`, and section previews are not pickable.
 
-## Chair iteration and review
+## History, codegen, and trusted runs
 
-- Chair parameters use metres and degrees: `bk chair --seat-width 0.4` also accepts `--seat-height` (0.36 to 0.56), `--backrest-angle` (0 to 30), `--leg-style splayed|straight|sled`, `--material wood|metal|solid`, and `--rebuild-as NAME`. `bk chair --help` lists ranges and defaults. `--rebuild-as` creates a new branch from recorded parameters and keeps freeform edits on the original branch.
-- Change only the backrest with an absolute angle from vertical: `bk backrest 20` (0 to 30 degrees). Run `bk inspect` to confirm the backrest hinge, shell and frame moved while the seat, legs and other parts kept their dimensions and IDs.
-- Compare variants from a common baseline with `bk compare main wide` under one locked camera, lighting rig and framing. Comparison leaves the working scene untouched and returns image paths plus changed parts, dimensions and triangle counts. Compare a reference with `bk compare ./refs/chair-side.png --view right`; later calls reuse the saved reference path, camera and framing, and a missing reference prompts for a new path without blocking modeling.
-- Start `bk viewer --port 7400` in a separate shell for the same session. Forward that loopback port in a sandbox. The browser refreshes after published edits and reconnects automatically. Closing it leaves the session running. An empty scene has no GLB. If an edit committed but the preview failed, check the displayed revision and retry only `bk viewer --refresh`, never the edit.
+- `bk history` reports the branch, head, sequence, pending requests and ancestry. `bk undo`, `bk branch`, `bk switch` move between revisions and branches; pass `--expect-sequence N` to reject stale writes.
+- `bk codegen VARIANT --out PATH [--force]` resolves committed history read-only. It emits only supported recorded operations; native gaps take precedence over the whitelist, imports and unsupported kinds are omitted with taint, and unproven labels are skipped. A pure-import or empty history writes no file. `--out` must be a new or regular `.js` file, final symlinks fail even with `--force`, and existing files need `--force`. Hand edits are never reverse-synchronized.
+- `bk run FILE [--set name=value]...` executes an existing regular script outside those internal paths, with the file directory as root and one-run params overrides. Success records a non-replayable `script` revision; a thrown script rolls back and publishes none; uncertain writes leave a pending request. Generated scripts enforce parameter kinds and units; handwritten scripts are arbitrary trusted code with no parameter contract.
+- `bk script` and direct `ba` calls bypass history. After out-of-band changes run `bk inspect` and `bk sync`; change detection is not exhaustive, so do not rely on `UNTRACKED_CHANGES` alone.
 
-## Export and GLB limits
+## Preview, review, and export
 
-- Export GLB with `bk export PATH` using a `.glb` path. It exports from an isolated copy, so the live scene and `.blend` state stay unchanged.
-- Export covers only the active scene's static `MESH` and non-instanced `EMPTY` hierarchy in metres. Other scenes are ignored. Curves, cameras, lights, armatures and instanced empties fail before output. Import accepts broader GLB content, but unsupported objects must be removed before export; animations and nonstandard glTF features are outside this contract.
-- Reopen the `.blend` or reimport the exported GLB to verify dimensions, part identity, hierarchy and any lost materials.
+- `bk preview --view ...` renders fixed-camera views and a contact sheet; `bk compare` compares branches, revisions, snapshots or a reference image under one locked camera and framing.
+- `bk viewer --port 7400` serves the loopback viewer; forward the port in a sandbox. Refresh follows published edits. If an edit committed but preview failed, use `bk viewer --refresh` instead of repeating the edit.
+- `bk render --path PATH` needs a scene camera and uses CPU Cycles by default. For background jobs, check `bk job status|wait`; an accepted job is not complete and jobs do not survive session shutdown.
+- `bk export PATH` exports only the active scene's static `MESH` and non-instanced `EMPTY` hierarchy in metres; unsupported object types fail before output. Reopen or reimport to verify dimensions, identity and lost materials.
 
 ## Example
 
-Use a fresh session name and output path. Reset replaces the live scene.
+Use fresh session names and close each session when finished.
 
 ```sh
 bk --session chair session reset
-bk --session chair chair --seat-width 0.4
+bk --session chair chair --seat-width 0.44
 bk --session chair backrest 20
 bk --session chair select baku-kit/chair/v1/object/seat.cushion
 bk --session chair edit transform baku-kit/chair/v1/object/seat.cushion '{"translate":[0,0,0.02]}'

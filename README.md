@@ -1,21 +1,21 @@
 # Baku Kit
 
-Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. You can generate a chair, edit individual parts and compare variants against a reference image or each other. The CLI embeds the modeling scripts and a prebuilt TypeScript and Three.js viewer. You don't need Node.js to install or use it.
+Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. It generates and edits procedural 3D assets, manages branchable history, and embeds its modeling scripts and a prebuilt viewer so you don't need Node.js to install or use it.
 
-**Status: Phase 1 chair workflow verified on Linux x64.** The CLI uses the pinned Baku 0.7.5 runtime. See the [roadmap](ROADMAP.md) for later phases, including code generation.
+**Status: Phase 1 chair workflow verified on Linux x64. Phase 2 commands are implemented and documented; Phase 2 milestone acceptance is pending.** The CLI uses the pinned Baku 0.7.5 runtime. See the [roadmap](ROADMAP.md) for acceptance criteria.
 
-## What you can do now
+## Highlights
 
-- Run named Baku sessions, temporary snapshots, Psychoscript, CPU Cycles renders, and background jobs.
-- Generate the `BK_Chair` asset from parameters, change its backrest angle, inspect part IDs and dimensions in meters, and preview selections by part, region, normal, edge angle, or connectivity.
-- Edit mesh parts with transform, bevel, extrude, mirror, and boolean operations, then exchange static parts through GLB import/export and labels.
-- Keep every successful modeling edit as a branchable revision, keep variants on branches and switch between them, guard writes with `--expect-sequence`, and preserve native or freeform changes with `bk sync`.
+- Build chairs, parametric geometry, pattern arrays, part copies and local library components.
+- Inspect, select, edit, pick, preview and compare base-mesh and GLB assets.
+- Keep branchable history, capture out-of-band changes with `bk sync`, generate scripts from supported history with `bk codegen`, and run trusted scripts with `bk run`.
 
 ## Prerequisites
 
 - **Baku 0.7.5:** Follow [docs/runtime.md](docs/runtime.md) to install and verify the Linux x64 runtime. Put `ba` on `PATH` or set `BK_BA` to its executable path. The headless runtime also passed a CPU smoke test on macOS ARM64. GPU rendering was not tested.
 - **Rust toolchain with Cargo:** needed to build and install `bk`.
-- The quick start uses `jq` to summarize JSON. The optional browser viewer requires WebGL 2.
+- The quick start uses `jq`. The optional viewer requires WebGL 2.
+- On Linux without a GPU, `bk edit remesh` requires `libvulkan1` and `mesa-vulkan-drivers` for Mesa software Vulkan. Other commands and CPU rendering do not require a Vulkan device.
 
 ## Install
 
@@ -44,18 +44,20 @@ bk --session demo session close
 
 The inspected scene reports `complete: true`, 12 parts, and dimensions measuring about `0.44` m wide, `0.607` m deep, and `0.769` m tall. `session save` writes a durable `.blend` file at `$BK_HOME/chair.blend`.
 
+## Safety and limitations
+
+- **Trusted execution:** `bk run` executes trusted code and records a non-replayable `script` revision. `bk script` and direct `ba` edits bypass history, and change detection is not exhaustive, so inspect the scene and run `bk sync` after out-of-band changes.
+- **Code generation:** `bk codegen` emits only supported recorded history, writes only to a new or regular `.js` file, rejects final symlinks even with `--force`, and never reverse-synchronizes hand edits. Native gaps, imports, untrusted labels and unsupported operations are omitted; see [docs/codegen.md](docs/codegen.md).
+- **Internal paths:** Output and `bk run` script paths cannot target Baku Kit internal state; rejected paths fail with `RESERVED_PATH`. See [docs/codegen.md](docs/codegen.md) and [docs/modeling.md](docs/modeling.md).
+- **Scope:** Modeling uses base-mesh data and guards per action; a scene holds at most one generated chair. `bk export` covers static `MESH` and `EMPTY` objects only. History is stored per named session, not in `.blend` files, and GPU rendering was not tested.
+
 ## Documentation
 
-- [docs/modeling.md](docs/modeling.md) covers the current Rust CLI modeling workflow in detail: chair generation, selection and edit syntax, GLB labels and exchange, branch history, recovery, native script recipes for units, origins, parenting, and transforms, and current limitations.
-- [docs/runtime.md](docs/runtime.md) covers installing and verifying Baku 0.7.5, measured headless behavior, CPU preview checks, and runtime constraints.
-- [Review a chair](docs/review.md) shows how to match a side reference, compare two seat widths and watch edits with `bk viewer`.
-- [Baku Kit skill](skills/baku-kit/SKILL.md) guides a shell-capable agent through the workflow.
-- [ROADMAP.md](ROADMAP.md) lists planned phases and acceptance criteria beyond the current implementation.
-
-## Current limitations
-
-- The CLI includes one chair generator and base-mesh edits on parts with unique string `bk_id` values. It does not generate replayable scripts yet.
-- Native scripts, snapshot restores, and direct Baku calls bypass history. `bk sync` records the resulting live scene as a non-replayable revision (`recorded: false`). Baku Kit history is stored per named session under `BK_HOME/scenes/<session>` and is not stored inside saved `.blend` files.
-- Selection and editing use base-mesh geometry, and several edits have explicit guards (for example, bevel requires a uniform, unsheared transform, mirror rejects meshes carrying data it cannot rebuild, and booleans act on whole parts). See [docs/modeling.md](docs/modeling.md#current-limitations) for the full list.
-- `bk export` handles static `MESH` and `EMPTY` objects in the active scene; procedural shader graphs and unsupported object types do not pass through GLB unchanged. `bk import` expects `.glb`.
-- `bk render` renders Cycles on CPU by default and requires a scene camera; GPU engines were not tested. Runtime details and fallbacks are in [docs/runtime.md](docs/runtime.md).
+- [docs/modeling.md](docs/modeling.md): sessions, chair and edit workflows, history, branches, recovery, native scripts, limitations.
+- [docs/geometry.md](docs/geometry.md), [docs/pattern.md](docs/pattern.md), [docs/parts.md](docs/parts.md): parametric geometry, pattern arrays and scatter, part operations and local components.
+- [docs/mesh.md](docs/mesh.md), [docs/picking.md](docs/picking.md): mesh selection and editing, saved selections, previews, state-bound picking, exact-selection limits.
+- [docs/codegen.md](docs/codegen.md): code-generation boundary, native gaps, labels, imports, override units, hand-edit protection, trusted `bk run` history.
+- [docs/runtime.md](docs/runtime.md): Baku 0.7.5 setup, measured headless behavior, CPU previews, runtime constraints.
+- [docs/review.md](docs/review.md): side-reference review, width comparison, live viewer.
+- [skills/baku-kit/SKILL.md](skills/baku-kit/SKILL.md): shell-agent workflow.
+- [ROADMAP.md](ROADMAP.md): phase acceptance criteria.
