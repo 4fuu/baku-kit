@@ -8,13 +8,16 @@ use crate::runtime::{
     commands::{inspect_scene, script_result, sync_mutation, sync_read, with_session},
     io_error, parse_json_object,
     protocol::{commit_state, BkError, CommandResult},
-    resolve_existing_path, Config, WriterLock,
+    resolve_existing_path, resolve_output_path, Config, WriterLock,
 };
 use clap::Subcommand;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 const EDIT: &str = include_str!("../scripts/edit.js");
+const GEOMETRY: &str = include_str!("../scripts/geometry.js");
+const PICKING: &str = include_str!("../scripts/picking.js");
 
 #[derive(Debug, Subcommand)]
 pub enum Model {
@@ -39,20 +42,45 @@ pub enum Model {
     },
     /// Set the generated chair backrest angle in degrees from vertical (0–30)
     Backrest { angle: f64 },
+    /// Generate a procedural geometry part with stable names and IDs
+    #[command(
+        after_help = "Operations: revolve, rounded_box, extrude, sweep, loft, curve_mesh.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object.\nExamples:\n  bk geometry revolve vase '{\"profile\":[[0,0],[0.05,0],[0.05,0.2],[0,0.2]]}'\n  bk geometry rounded_box housing '{\"size\":[0.4,0.3,0.2],\"radius\":0.03}'"
+    )]
+    Geometry {
+        /// Geometry operation, for example revolve
+        op: String,
+        /// Stable part key used in names and baku-kit/geometry/v1 object IDs
+        part: String,
+        /// JSON object with generation options, @FILE or - for stdin
+        options: String,
+    },
+    /// Run read-only diagnostic previews and visible picking against the live scene
+    #[command(
+        after_help = "Actions: preview, pick, box or selection.\nOptions are passed as {action, ...options}; action must not appear in the options object.\nExamples:\n  bk picking preview '{\"view\":\"front\",\"target\":[0,0,0],\"ortho_scale\":1,\"passes\":[]}'\n  bk picking pick '{\"state\":{...},\"point\":[100.5,120.5]}'\n  bk picking box '{\"state\":{...},\"rect\":[40,40,120,120]}'\n  bk picking selection '{\"state\":{...},\"point\":[100.5,120.5]}'"
+    )]
+    Picking {
+        #[arg(value_parser = ["preview", "pick", "box", "selection"])]
+        action: String,
+        /// JSON object with picking options, @FILE or - for stdin
+        options: String,
+    },
     /// Preview a base-mesh selection without changing the scene or its history
+    #[command(
+        after_help = "Selectors (--selection JSON):\n  {\"by\":\"part\"}\n  {\"by\":\"region\",\"min\":[x,y,z],\"max\":[x,y,z],\"space\":\"world\"|\"local\"}\n  {\"by\":\"normal\",\"normal\":[x,y,z],\"min_dot\":0.7,\"space\":\"world\"|\"local\"}\n  {\"by\":\"edge_angle\",\"min_degrees\":30}\n  {\"by\":\"connectivity\",\"seed\":[x,y,z],\"space\":\"world\"|\"local\",\"max_seed_distance\":0.5}\n  {\"by\":\"material\",\"material\":\"Slot Name\"|\"slotIndex\"}\n  {\"by\":\"boundary\"}\n  {\"by\":\"curvature\",\"min\":0,\"max\":1}\n  {\"by\":\"length\",\"min\":0,\"max\":1}\n  {\"by\":\"area\",\"min\":0,\"max\":1}\n  {\"by\":\"edge_ring\",\"seed\":[x,y,z],\"space\":\"world\"|\"local\",\"max_seed_distance\":0.5}\n  {\"by\":\"combine\",\"op\":\"union\"|\"intersect\"|\"difference\",\"selections\":[selector, selector]}\n  {\"by\":\"invert\",\"selection\":selector}\n  {\"by\":\"saved\",\"name\":\"selection-name\"}\nWorld coordinates are meters; local coordinates are multiplied by scene scale."
+    )]
     Select {
         /// Unique part ID from bk inspect
         target: String,
-        /// JSON selector: by part, region, normal, edge_angle or connectivity
+        /// JSON selector: part, region, normal, edge_angle, connectivity, material, boundary, curvature, length, area, edge_ring, combine, invert or saved
         #[arg(long, default_value = r#"{"by":"part"}"#)]
         selection: String,
     },
     /// Edit a mesh by part ID. Options use meters, degrees and world coordinates.
     #[command(
-        after_help = "Examples:\n  bk edit transform seat '{\"translate\":[0,0,0.02]}'\n  bk edit bevel seat '{\"width\":0.003,\"segments\":3}'\n  bk edit extrude seat '{\"selection\":{\"by\":\"normal\",\"normal\":[0,0,1]},\"offset\":[0,0,0.01]}'\n  bk edit mirror leg '{\"plane\":{\"normal\":[1,0,0]}}'\n  bk edit boolean seat '{\"operand\":\"cut\",\"operation\":\"difference\"}'"
+        after_help = "Actions: transform, bevel, extrude, mirror, boolean, inset, save_selection, bridge, bend, twist, taper, lattice, conform, loop_cut, subdivide, smooth, weld, remesh, sculpt.\nExamples:\n  bk edit transform seat '{\"translate\":[0,0,0.02]}'\n  bk edit bevel seat '{\"width\":0.003,\"segments\":3}'\n  bk edit extrude seat '{\"selection\":{\"by\":\"normal\",\"normal\":[0,0,1]},\"offset\":[0,0,0.01]}'\n  bk edit mirror leg '{\"plane\":{\"normal\":[1,0,0]}}'\n  bk edit boolean seat '{\"operand\":\"cut\",\"operation\":\"difference\"}'\n  bk edit inset seat '{\"selection\":{\"by\":\"material\",\"material\":\"Copper\"},\"thickness\":0.003,\"depth\":-0.002}'\n  bk edit save_selection seat '{\"name\":\"top\",\"selection\":{\"by\":\"normal\",\"normal\":[0,0,1],\"min_dot\":0.9}}'\n  bk edit subdivide seat '{\"selection\":{\"by\":\"normal\",\"normal\":[0,0,1],\"min_dot\":0.9},\"cuts\":1}'"
     )]
     Edit {
-        #[arg(value_parser = ["transform", "bevel", "extrude", "mirror", "boolean"])]
+        #[arg(value_parser = ["transform", "bevel", "extrude", "mirror", "boolean", "inset", "save_selection", "bridge", "bend", "twist", "taper", "lattice", "conform", "loop_cut", "subdivide", "smooth", "weld", "remesh", "sculpt"])]
         action: String,
         target: String,
         /// JSON object including optional selection, @FILE or - for stdin
@@ -99,6 +127,8 @@ impl Model {
         match self {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
+            Self::Geometry { .. } => "geometry",
+            Self::Picking { .. } => "picking",
             Self::Select { .. } => "select",
             Self::Edit { .. } => "edit",
             Self::Import { .. } => "import",
@@ -151,6 +181,483 @@ fn ancestry_entries(records: &[RevisionRecord]) -> Vec<Value> {
     ancestry
 }
 
+const PICKING_STATE_SCHEMA: &str = "bk-picking-state/2";
+const PICKING_PASSES: [&str; 5] = ["id", "depth", "normal", "silhouette", "section"];
+const PICKING_CAMERA_KEYS: [&str; 20] = [
+    "view",
+    "target",
+    "mode",
+    "camera_type",
+    "location",
+    "rotation_euler",
+    "ortho_scale",
+    "lens_mm",
+    "distance",
+    "sensor_width_mm",
+    "shift_x",
+    "shift_y",
+    "clip_start",
+    "clip_end",
+    "resolution",
+    "resolution_x",
+    "resolution_y",
+    "frame_m",
+    "pixels_per_meter",
+    "focus",
+];
+const PICKING_GEOMETRY_KEYS: [&str; 5] = [
+    "unit_scale_length",
+    "focus",
+    "parts",
+    "triangles",
+    "visible_objects",
+];
+
+fn requested_picking_passes(params: &Value) -> Vec<&'static str> {
+    match params.get("passes") {
+        None | Some(Value::Null) => vec!["id", "depth", "normal", "silhouette"],
+        Some(Value::Array(items)) => {
+            let mut passes = Vec::new();
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    continue;
+                };
+                if let Some(pass) = PICKING_PASSES.iter().find(|pass| **pass == name) {
+                    if !passes.contains(pass) {
+                        passes.push(*pass);
+                    }
+                }
+            }
+            passes
+        }
+        Some(_) => Vec::new(),
+    }
+}
+
+fn valid_picking_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_picking_hex16(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|text| {
+        text.len() == 16
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn picking_hash_string(text: &str) -> String {
+    let mut h1: u32 = 0x9e37_79b9;
+    let mut h2: u32 = 0x85eb_ca6b;
+    for code in text.encode_utf16() {
+        h1 = (h1 ^ u32::from(code)).wrapping_mul(0x0100_0193);
+        h2 = (h2 ^ u32::from(code)).wrapping_mul(0x27d4_eb2d);
+        h2 = h2.rotate_left(13);
+    }
+    h1 = (h1 ^ (h1 >> 16)).wrapping_mul(0x85eb_ca6b);
+    h2 = (h2 ^ (h2 >> 13)).wrapping_mul(0xc2b2_ae35);
+    format!("{h1:08x}{h2:08x}")
+}
+
+fn picking_number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|number| number.is_finite())
+}
+
+fn picking_integer(value: &Value) -> Option<i64> {
+    if let Some(number) = value.as_i64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_u64() {
+        return i64::try_from(number).ok();
+    }
+    let number = picking_number(value)?;
+    if number.fract() != 0.0 || number < i64::MIN as f64 || number > 9_007_199_254_740_992.0 {
+        return None;
+    }
+    Some(number as i64)
+}
+
+fn js_number_string(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if value.fract() == 0.0 && value.abs() < 9.007_199_254_740_992e15 {
+        return format!("{}", value as i64);
+    }
+    format!("{value}")
+}
+
+fn js_canon_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
+    let rounded = (value * 1e9 + 0.5).floor() / 1e9;
+    js_number_string(if rounded == 0.0 { 0.0 } else { rounded })
+}
+
+fn picking_vec3(value: &Value) -> Option<[f64; 3]> {
+    let items = value.as_array()?;
+    if items.len() != 3 {
+        return None;
+    }
+    let x = picking_number(items.first()?)?;
+    let y = picking_number(items.get(1)?)?;
+    let z = picking_number(items.get(2)?)?;
+    Some([x, y, z])
+}
+
+fn picking_canon_vec(vector: [f64; 3]) -> String {
+    format!(
+        "[{},{},{}]",
+        js_canon_number(vector[0]),
+        js_canon_number(vector[1]),
+        js_canon_number(vector[2])
+    )
+}
+
+fn picking_has_exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+}
+
+fn picking_focus_key(focus: &Value) -> Option<String> {
+    match focus {
+        Value::Null => Some("null".to_string()),
+        Value::String(text) => Some(format!("s:{text}")),
+        _ => picking_number(focus).map(|number| format!("n:{}", js_canon_number(number))),
+    }
+}
+
+fn canonical_picking_camera(camera: &Value) -> Option<String> {
+    let object = camera.as_object()?;
+    if !picking_has_exact_keys(object, &PICKING_CAMERA_KEYS) {
+        return None;
+    }
+    let view = object.get("view")?.as_str()?;
+    let mode = object.get("mode")?.as_str()?;
+    let camera_type = object.get("camera_type")?.as_str()?;
+    let target = picking_canon_vec(picking_vec3(object.get("target")?)?);
+    let location = picking_canon_vec(picking_vec3(object.get("location")?)?);
+    let rotation = picking_canon_vec(picking_vec3(object.get("rotation_euler")?)?);
+    let ortho_scale = match object.get("ortho_scale")? {
+        Value::Null => Value::Null,
+        value => Value::String(js_canon_number(picking_number(value)?)),
+    };
+    let lens_mm = match object.get("lens_mm")? {
+        Value::Null => Value::Null,
+        value => Value::String(js_canon_number(picking_number(value)?)),
+    };
+    let number = |key: &str| -> Option<f64> { picking_number(object.get(key)?) };
+    let distance = number("distance")?;
+    let sensor = number("sensor_width_mm")?;
+    let shift_x = number("shift_x")?;
+    let shift_y = number("shift_y")?;
+    let clip_start = number("clip_start")?;
+    let clip_end = number("clip_end")?;
+    let frame_m = number("frame_m")?;
+    let pixels_per_meter = number("pixels_per_meter")?;
+    if !(clip_start > 0.0 && clip_end > clip_start && frame_m > 0.0 && pixels_per_meter > 0.0) {
+        return None;
+    }
+    let mut integers = Vec::new();
+    for key in ["resolution", "resolution_x", "resolution_y"] {
+        let value = picking_integer(object.get(key)?)?;
+        if value < 1 {
+            return None;
+        }
+        integers.push(value);
+    }
+    let focus = picking_focus_key(object.get("focus")?)?;
+    let values = vec![
+        json!(view),
+        json!(mode),
+        json!(camera_type),
+        json!(target),
+        json!(location),
+        json!(rotation),
+        ortho_scale,
+        lens_mm,
+        json!(js_canon_number(distance)),
+        json!(js_canon_number(sensor)),
+        json!(js_canon_number(shift_x)),
+        json!(js_canon_number(shift_y)),
+        json!(js_canon_number(clip_start)),
+        json!(js_canon_number(clip_end)),
+        json!(integers[0]),
+        json!(integers[1]),
+        json!(integers[2]),
+        json!(js_canon_number(frame_m)),
+        json!(js_canon_number(pixels_per_meter)),
+        json!(focus),
+    ];
+    serde_json::to_string(&values).ok()
+}
+
+fn canonical_picking_geometry(geometry: &Value) -> Option<String> {
+    let object = geometry.as_object()?;
+    if !picking_has_exact_keys(object, &PICKING_GEOMETRY_KEYS) {
+        return None;
+    }
+    let unit_scale = picking_number(object.get("unit_scale_length")?)?;
+    if unit_scale <= 0.0 {
+        return None;
+    }
+    let focus = picking_focus_key(object.get("focus")?)?;
+    let parts = picking_integer(object.get("parts")?)?;
+    let triangles = picking_integer(object.get("triangles")?)?;
+    if parts < 0 || triangles < 0 {
+        return None;
+    }
+    let visible = object.get("visible_objects")?.as_array()?;
+    if visible.iter().any(|name| name.as_str().is_none()) {
+        return None;
+    }
+    let values = vec![
+        json!(js_canon_number(unit_scale)),
+        json!(focus),
+        json!(parts),
+        json!(triangles),
+        Value::Array(visible.clone()),
+    ];
+    serde_json::to_string(&values).ok()
+}
+
+fn canonical_picking_section(
+    preview_kind: &str,
+    pickable: bool,
+    section: &Value,
+) -> Option<String> {
+    if preview_kind == "geometry" {
+        if !pickable || !section.is_null() {
+            return None;
+        }
+        return Some("geometry".to_string());
+    }
+    if preview_kind != "section" || pickable {
+        return None;
+    }
+    let object = section.as_object()?;
+    if !picking_has_exact_keys(object, &["plane", "keep"]) {
+        return None;
+    }
+    let keep = object.get("keep")?.as_str()?;
+    if keep != "negative" && keep != "positive" {
+        return None;
+    }
+    let plane = object.get("plane")?.as_object()?;
+    if !picking_has_exact_keys(plane, &["origin", "normal"]) {
+        return None;
+    }
+    let origin = picking_vec3(plane.get("origin")?)?;
+    let normal = picking_vec3(plane.get("normal")?)?;
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if !length.is_finite() || (length - 1.0).abs() > 1e-5 {
+        return None;
+    }
+    let values = vec![
+        json!("section"),
+        json!(picking_canon_vec(origin)),
+        json!(picking_canon_vec(normal)),
+        json!(keep),
+    ];
+    serde_json::to_string(&values).ok()
+}
+
+fn picking_json_string_array(values: Vec<String>) -> Option<String> {
+    let values: Vec<Value> = values.into_iter().map(Value::String).collect();
+    serde_json::to_string(&values).ok()
+}
+
+fn picking_state_well_formed(state: &Value) -> bool {
+    let Some(object) = state.as_object() else {
+        return false;
+    };
+    if object.get("schema").and_then(Value::as_str) != Some(PICKING_STATE_SCHEMA) {
+        return false;
+    }
+    let Some(frame) = object.get("frame").and_then(picking_integer) else {
+        return false;
+    };
+    let Some(subframe) = object.get("subframe").and_then(picking_number) else {
+        return false;
+    };
+    let Some(resolution) = object.get("resolution").and_then(picking_integer) else {
+        return false;
+    };
+    if !(16..=8192).contains(&resolution) {
+        return false;
+    }
+    for key in [
+        "token",
+        "section_token",
+        "projection_token",
+        "geometry_token",
+        "camera_token",
+    ] {
+        if !is_picking_hex16(object.get(key)) {
+            return false;
+        }
+    }
+    let Some(preview_kind) = object.get("preview_kind").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(pickable) = object.get("pickable").and_then(Value::as_bool) else {
+        return false;
+    };
+    let Some(section) = object.get("section") else {
+        return false;
+    };
+    let Some(section_canon) = canonical_picking_section(preview_kind, pickable, section) else {
+        return false;
+    };
+    let section_token = object["section_token"].as_str().unwrap_or("");
+    if section_token != picking_hash_string(&section_canon) {
+        return false;
+    }
+    let Some(camera) = object.get("camera") else {
+        return false;
+    };
+    let Some(camera_canon) = canonical_picking_camera(camera) else {
+        return false;
+    };
+    let projection_token = object["projection_token"].as_str().unwrap_or("");
+    let Some(camera_payload) = picking_json_string_array(vec![
+        js_canon_number(frame as f64),
+        js_canon_number(subframe),
+        resolution.to_string(),
+        projection_token.to_string(),
+        section_token.to_string(),
+        picking_hash_string(&camera_canon),
+    ]) else {
+        return false;
+    };
+    if object["camera_token"].as_str() != Some(picking_hash_string(&camera_payload).as_str()) {
+        return false;
+    }
+    let Some(geometry) = object.get("geometry") else {
+        return false;
+    };
+    let Some(geometry_canon) = canonical_picking_geometry(geometry) else {
+        return false;
+    };
+    let camera_token = object["camera_token"].as_str().unwrap_or("");
+    let geometry_token = object["geometry_token"].as_str().unwrap_or("");
+    let Some(token_payload) = picking_json_string_array(vec![
+        PICKING_STATE_SCHEMA.to_string(),
+        camera_token.to_string(),
+        geometry_token.to_string(),
+        picking_hash_string(&geometry_canon),
+    ]) else {
+        return false;
+    };
+    object["token"].as_str() == Some(picking_hash_string(&token_payload).as_str())
+}
+
+fn invalid_picking_state(action: &str) -> BkError {
+    BkError::usage(
+        "INVALID_STATE",
+        format!("{action} requires the state object returned by preview"),
+    )
+    .fix_hint("Run `bk picking preview` first and pass its state object unchanged.")
+}
+
+fn picking_state_summary(state: Option<&Value>) -> Value {
+    let Some(state) = state else {
+        return Value::Null;
+    };
+    json!({
+        "preview_kind": state.get("preview_kind").cloned().unwrap_or(Value::Null),
+        "pickable": state.get("pickable").cloned().unwrap_or(Value::Null),
+        "frame": state.get("frame").cloned().unwrap_or(Value::Null),
+        "subframe": state.get("subframe").cloned().unwrap_or(Value::Null),
+        "resolution": state.get("resolution").cloned().unwrap_or(Value::Null),
+        "projection_token": state.get("projection_token").cloned().unwrap_or(Value::Null),
+        "section_token": state.get("section_token").cloned().unwrap_or(Value::Null),
+        "geometry_token": state.get("geometry_token").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn json_numbers_equal(left: &Value, right: &Value) -> bool {
+    match (left.as_f64(), right.as_f64()) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn stale_picking_state(action: &str, requested: &Value, latest: Option<&Value>) -> BkError {
+    let (changed, details) = match latest {
+        Some(latest) => {
+            let mut changed = Vec::new();
+            if !json_numbers_equal(&requested["frame"], &latest["frame"])
+                || !json_numbers_equal(&requested["subframe"], &latest["subframe"])
+            {
+                changed.push("frame");
+            }
+            if !json_numbers_equal(&requested["resolution"], &latest["resolution"]) {
+                changed.push("resolution");
+            }
+            if requested["projection_token"] != latest["projection_token"] {
+                changed.push("projection");
+            }
+            if requested["section_token"] != latest["section_token"] {
+                changed.push("section");
+            }
+            if requested["geometry_token"] != latest["geometry_token"] {
+                changed.push("geometry");
+            }
+            if changed.is_empty() {
+                changed.push("state");
+            }
+            let details = json!({
+                "changed": changed,
+                "expected": picking_state_summary(Some(requested)),
+                "current": picking_state_summary(Some(latest)),
+            });
+            (changed, details)
+        }
+        None => {
+            let changed = vec!["preview"];
+            let details = json!({
+                "changed": changed,
+                "expected": picking_state_summary(Some(requested)),
+                "current": Value::Null,
+                "reason": "no successful diagnostic preview is recorded for this session",
+            });
+            (changed, details)
+        }
+    };
+    BkError::state(
+        "STALE_PICK",
+        format!(
+            "{action} state does not match the latest successful diagnostic preview for this session ({} changed)",
+            changed.join(", ")
+        ),
+    )
+    .fix_hint("Run `bk picking preview` again and use the new state unchanged.")
+    .details(details)
+}
+
+fn picking_report_error(report: &Value) -> BkError {
+    let error = &report["error"];
+    let code = error["code"].as_str().unwrap_or("INVALID_PARAMS");
+    let message = error["message"].as_str().unwrap_or("Picking failed");
+    let mut mapped = if code == "STALE_PICK" {
+        BkError::state(code, message)
+    } else {
+        BkError::usage(code, message)
+    };
+    if let Some(hint) = error["hint"].as_str() {
+        mapped = mapped.fix_hint(hint);
+    }
+    if let Some(details) = error.get("details").filter(|value| !value.is_null()) {
+        mapped = mapped.details(details.clone());
+    }
+    mapped
+}
+
 fn check_selection(report: &Value) -> Result<(), BkError> {
     if report["ok"] == false {
         let error = &report["error"];
@@ -169,6 +676,7 @@ fn check_selection(report: &Value) -> Result<(), BkError> {
 }
 
 struct Scene<'a> {
+    config: &'a Config,
     adapter: &'a BaAdapter,
     session: &'a str,
     no_start: bool,
@@ -232,6 +740,160 @@ impl Scene<'_> {
             PublishRequest::new(reconcile_id, head.expected(), path, operation, inspection);
         request.gaps = gaps;
         Ok(self.store.reconcile(&self.lock, request)?.head)
+    }
+
+    fn picking(&self, action: &str, options: &str, sequence: u64) -> Result<Value, BkError> {
+        let mut params = parse_json_object(options, "picking options", &mut false)?;
+        if params.get("action").is_some() {
+            return Err(BkError::usage(
+                "INVALID_ARGUMENT",
+                "Pass action as a positional argument only",
+            ));
+        }
+        params["action"] = json!(action);
+        let input_path = options
+            .strip_prefix('@')
+            .filter(|path| !path.is_empty())
+            .and_then(|path| fs::canonicalize(path).ok());
+        if action == "preview" {
+            self.prepare_picking_outputs(&mut params, input_path.as_deref())?;
+        } else {
+            let state = params
+                .get("state")
+                .filter(|state| state.is_object())
+                .ok_or_else(|| invalid_picking_state(action))?;
+            if !picking_state_well_formed(state) {
+                return Err(invalid_picking_state(action));
+            }
+            match self.store.read_picking_state()? {
+                Some(latest) if latest == *state => {}
+                Some(latest) => {
+                    return Err(stale_picking_state(action, state, Some(&latest)));
+                }
+                None => return Err(stale_picking_state(action, state, None)),
+            }
+        }
+        let reply = sync_read(
+            self.adapter,
+            self.session,
+            "script.run",
+            json!({"code":PICKING,"params":params}),
+        )?;
+        let mut report = script_result(reply)?;
+        if !report.is_object() {
+            return Err(BkError::state(
+                "INVALID_PICKING_STATE",
+                "Picking script returned a non-object result",
+            ));
+        }
+        if report.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(picking_report_error(&report));
+        }
+        if action == "preview" {
+            let state = report
+                .get("state")
+                .filter(|state| state.is_object())
+                .ok_or_else(|| {
+                    BkError::state(
+                        "INVALID_PICKING_STATE",
+                        "Preview succeeded without returning a state object",
+                    )
+                })?;
+            if !picking_state_well_formed(state) {
+                return Err(BkError::state(
+                    "INVALID_PICKING_STATE",
+                    "Preview returned a malformed picking state object",
+                ));
+            }
+            self.store.write_picking_state(&self.lock, state)?;
+        }
+        report["sequence"] = json!(sequence);
+        Ok(report)
+    }
+
+    fn prepare_picking_outputs(
+        &self,
+        params: &mut Value,
+        input_path: Option<&Path>,
+    ) -> Result<(), BkError> {
+        let Some(raw) = params.get("out_dir").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let resolved = resolve_output_path(self.config, Path::new(raw))?;
+        if resolved.exists() && !resolved.is_dir() {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Picking output directory is a file: {}", resolved.display()),
+            )
+            .fix_hint("Pass an output directory path; source files are never overwritten."));
+        }
+        let passes = requested_picking_passes(params);
+        if passes.is_empty() {
+            if let Ok(canonical) = fs::canonicalize(&resolved) {
+                params["out_dir"] = json!(canonical.display().to_string());
+            } else {
+                params["out_dir"] = json!(resolved.display().to_string());
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&resolved).map_err(|error| {
+            io_error(format!(
+                "Could not create picking output directory {}: {error}",
+                resolved.display()
+            ))
+        })?;
+        let canonical = fs::canonicalize(&resolved).map_err(|error| {
+            io_error(format!(
+                "Could not resolve picking output directory {}: {error}",
+                resolved.display()
+            ))
+        })?;
+        let prefix = params
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or("picking");
+        if valid_picking_prefix(prefix) {
+            for pass in passes {
+                let candidate = canonical.join(format!("{prefix}-{pass}.png"));
+                if let Ok(metadata) = fs::symlink_metadata(&candidate) {
+                    if metadata.file_type().is_symlink() {
+                        return Err(BkError::usage(
+                            "INVALID_PATH",
+                            format!(
+                                "Refusing to write picking preview through symlink {}",
+                                candidate.display()
+                            ),
+                        )
+                        .fix_hint("Choose a different output directory or prefix."));
+                    }
+                    if metadata.is_dir() {
+                        return Err(BkError::usage(
+                            "INVALID_PATH",
+                            format!(
+                                "Picking preview output path is a directory: {}",
+                                candidate.display()
+                            ),
+                        ));
+                    }
+                }
+                let target = resolve_output_path(self.config, &candidate)?;
+                if input_path.is_some_and(|input| input == target) {
+                    return Err(BkError::usage(
+                        "INVALID_PATH",
+                        format!(
+                            "Refusing to overwrite the picking options source file {}",
+                            target.display()
+                        ),
+                    )
+                    .fix_hint("Choose a different output directory or prefix."));
+                }
+            }
+        }
+        params["out_dir"] = json!(canonical.display().to_string());
+        Ok(())
     }
 
     fn edit(&self, head: &Head, kind: &str, code: &str, params: Value) -> Result<Value, BkError> {
@@ -362,6 +1024,9 @@ impl Scene<'_> {
             check_selection(&report)?;
             report["sequence"] = json!(head.sequence);
             return Ok(report);
+        }
+        if let Model::Picking { action, options } = &command {
+            return self.picking(action, options, head.sequence);
         }
         let pending = self.store.pending_requests()?;
         if !matches!(
@@ -564,6 +1229,18 @@ impl Scene<'_> {
                 include_str!("../scripts/backrest.js"),
                 json!({"backrest_angle":angle}),
             ),
+            Model::Geometry { op, part, options } => {
+                let mut params = parse_json_object(&options, "geometry options", &mut false)?;
+                if params.get("op").is_some() || params.get("part").is_some() {
+                    return Err(BkError::usage(
+                        "INVALID_ARGUMENT",
+                        "Pass op and part as positional arguments only",
+                    ));
+                }
+                params["op"] = json!(op);
+                params["part"] = json!(part);
+                self.edit(&baseline(&head)?, kind, GEOMETRY, params)
+            }
             Model::Edit {
                 action,
                 target,
@@ -604,7 +1281,10 @@ impl Scene<'_> {
             Model::Switch { .. } | Model::Branch { .. } | Model::Undo { .. } => {
                 self.check_out(&baseline(&head)?, command)
             }
-            Model::History { .. } | Model::Sync { .. } | Model::Select { .. } => {
+            Model::History { .. }
+            | Model::Sync { .. }
+            | Model::Select { .. }
+            | Model::Picking { .. } => {
                 unreachable!()
             }
         }
@@ -655,13 +1335,17 @@ pub(crate) fn check_live(
 pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandResult {
     with_session(config, command.name(), |adapter, session, meta| {
         let scene = Scene {
+            config,
             adapter,
             session,
             no_start: config.force_no_start,
             lock: acquire_writer_lock(config, session, None)?,
             store: HistoryStore::open(config, session)?,
         };
-        let read = matches!(command, Model::History { .. } | Model::Select { .. });
+        let read = matches!(
+            command,
+            Model::History { .. } | Model::Select { .. } | Model::Picking { .. }
+        );
         let mut result = CommandResult::success(meta, scene.apply(command, expected)?);
         if !read {
             result.commit = commit_state("committed");
