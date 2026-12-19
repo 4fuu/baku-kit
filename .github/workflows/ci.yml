@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: viewer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: viewer/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - name: Check the embedded viewer is up to date
+        run: git diff --exit-code --stat -- dist/index.html
+
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BAKU_GPU: '0'
+      BK: ${{ github.workspace }}/target/debug/bk
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked
+      - name: Install the pinned Linux Baku runtime
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=baku-0.7.5-linux-x64.tar.zst
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/baku/releases/download/v0.7.5/$archive"
+          echo "6fb277ebde27c2454645a63e68ce93a7a7e7de82766e4c98cf35bc5a19a32ac5  $archive" | sha256sum -c -
+          tar --zstd -xf "$archive"
+          bin="$PWD/baku-0.7.5-linux-x64/bin"
+          "$bin/ba" --version
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "BK_BA=$bin/ba" >> "$GITHUB_ENV"
+      - name: Install ImageMagick and software Vulkan for mesh remeshing
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y imagemagick libvulkan1 mesa-vulkan-drivers
+      - run: cargo test --locked
+      - run: python3 tests/workflow.py
+      - name: Run Baku script suites
+        run: |
+          for suite in tests/*.sh; do
+            echo "::group::$suite"
+            bash "$suite"
+            echo '::endgroup::'
+          done
