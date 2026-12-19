@@ -1142,7 +1142,9 @@ export class ViewerApp {
       : this.connection === 'connecting'
         ? 'Connecting…'
         : 'Manifest unavailable';
-    $id('scene-name').textContent = sceneName;
+    const sceneNameElement = $id('scene-name');
+    sceneNameElement.textContent = sceneName;
+    sceneNameElement.title = sceneName;
     document.title = this.manifest ? `${sceneName} · Baku Kit Viewer` : 'Baku Kit Viewer';
 
     const head = this.manifest?.head ?? '';
@@ -1246,12 +1248,14 @@ export class ViewerApp {
 
   private renderMetrics(): void {
     const info = this.modelInfo;
+    const partCount = info?.partCount ?? 0;
     $id('metric-width').textContent = info ? formatMeters(info.dimensions.width) : '—';
     $id('metric-depth').textContent = info ? formatMeters(info.dimensions.depth) : '—';
     $id('metric-height').textContent = info ? formatMeters(info.dimensions.height) : '—';
     $id('metric-tris').textContent = info ? formatTriangleCount(info.triangleCount) : '0';
-    $id('metric-parts').textContent = info ? String(info.partCount) : '0';
-    $id('parts-tab-count').textContent = info ? String(info.partCount) : '0';
+    $id('metric-parts').textContent = String(partCount);
+    $id('metric-parts-label').textContent = partCount === 1 ? 'part' : 'parts';
+    $id('parts-tab-count').textContent = String(partCount);
   }
 
   private renderSelection(): void {
