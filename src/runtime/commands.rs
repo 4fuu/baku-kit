@@ -437,7 +437,7 @@ pub fn session_open(config: &Config, raw_path: String) -> CommandResult {
 
 pub fn session_save(config: &Config, raw_path: String) -> CommandResult {
     with_session(config, "session.save", move |adapter, session, meta| {
-        let path = resolve_output_path(Path::new(&raw_path))?;
+        let path = resolve_output_path(config, Path::new(&raw_path))?;
         let _lock = acquire_writer_lock(config, session, None)?;
         let call = sync_mutation(
             adapter,
@@ -896,7 +896,7 @@ pub fn render(config: &Config, command: RenderCmd) -> CommandResult {
         let mut params = Map::new();
         let mut requested_path = None;
         if let Some(raw) = command.path.as_deref() {
-            let path = resolve_output_path(Path::new(raw))?;
+            let path = resolve_output_path(config, Path::new(raw))?;
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|err| {
@@ -995,7 +995,7 @@ pub fn render(config: &Config, command: RenderCmd) -> CommandResult {
             data.insert("terminal".into(), true.into());
             data.insert("timed_out".into(), false.into());
             if let Some(path) = data.get("path").and_then(Value::as_str).map(str::to_string) {
-                let absolute = resolve_output_path(Path::new(&path))?;
+                let absolute = resolve_output_path(config, Path::new(&path))?;
                 data.insert("path".into(), absolute.display().to_string().into());
             }
             let path = data
