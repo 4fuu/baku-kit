@@ -27,6 +27,7 @@ describe('isManifestStale', () => {
   it('is true only when a displayed revision differs from head', () => {
     expect(isManifestStale(manifest())).toBe(false);
     expect(isManifestStale(manifest({ displayed: 'rev-a', head: 'rev-b' }))).toBe(true);
+    expect(isManifestStale(manifest({ displayed: 'rev-a', head: 'rev-b', error: 'render failed' }))).toBe(true);
     expect(isManifestStale(manifest({ displayed: null, glb: null }))).toBe(false);
     expect(isManifestStale(null)).toBe(false);
   });

@@ -1787,8 +1787,7 @@ export class ViewerApp {
       this.modelReady &&
       isManifestStale(manifest) &&
       !this.loadTarget &&
-      !this.loadError &&
-      !manifest.error
+      !this.loadError
     ) {
       notices.push(`
         <div class="notice notice--stale" role="status">
