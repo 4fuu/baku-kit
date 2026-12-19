@@ -4,9 +4,11 @@
 # Uses BK_BA when set, otherwise `ba` on PATH. See docs/runtime.md for the
 # pinned runtime install. Covers radial arrays around an asymmetric pivot and
 # non-principal axis, unequal-length open and closed path polylines, area-
-# weighted scatter over triangles of different areas, same-seed reproducibility
-# and changed-seed differences, metric scenes, whole-batch name/ID preflight,
-# structured pre-write failures, post-write rollback and save/reopen.
+# weighted scatter over triangles of different areas (including an independent
+# material-bearing small source scattered onto a separately transformed
+# surface), same-seed reproducibility and changed-seed differences, metric
+# scenes, whole-batch name/ID preflight, structured pre-write failures,
+# post-write rollback and save/reopen.
 #
 # Environment:
 #   BK_BA         path to the ba 0.7.5 executable
@@ -46,6 +48,8 @@ S_RAD2="bkpat-rad2-$$"
 S_PATH="bkpat-path-$$"
 S_PATHC="bkpat-pathc-$$"
 S_SCAT="bkpat-scat-$$"
+S_SURF="bkpat-surf-$$"
+S_SURF_REOPEN="bkpat-surfreopen-$$"
 S_SEED_A="bkpat-seeda-$$"
 S_SEED_B="bkpat-seedb-$$"
 S_SEED_C="bkpat-seedc-$$"
@@ -58,7 +62,7 @@ S_COLL="bkpat-coll-$$"
 S_ROLL_THROW="bkpat-rollthrow-$$"
 S_ROLL_COLL="bkpat-rollcoll-$$"
 S_ROLL_UNCAUGHT="bkpat-rolluncaught-$$"
-SESSIONS="$S_BASE $S_RAD $S_RAD2 $S_PATH $S_PATHC $S_SCAT $S_SEED_A $S_SEED_B $S_SEED_C $S_SCAT_REOPEN $S_METRIC $S_METRIC_REOPEN $S_VAL $S_VAL2 $S_COLL $S_ROLL_THROW $S_ROLL_COLL $S_ROLL_UNCAUGHT"
+SESSIONS="$S_BASE $S_RAD $S_RAD2 $S_PATH $S_PATHC $S_SCAT $S_SURF $S_SURF_REOPEN $S_SEED_A $S_SEED_B $S_SEED_C $S_SCAT_REOPEN $S_METRIC $S_METRIC_REOPEN $S_VAL $S_VAL2 $S_COLL $S_ROLL_THROW $S_ROLL_COLL $S_ROLL_UNCAUGHT"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -877,6 +881,9 @@ for tri in local_tris:
 assert near(areas[1] / areas[0], 9.0, 1e-4), areas
 total_area = sum(areas)
 assert r["ok"] is True and r["operation"] == "scatter"
+assert r["params"]["surface"] == "fixture/scatter_src"
+assert r["surface"]["id"] == "fixture/scatter_src"
+assert r["surface"]["mesh_name"] == source_before["mesh"]["name"]
 assert r["derived"]["seed"] == 424242
 assert r["derived"]["triangles"] == 2 and r["derived"]["triangles_total"] == 2
 assert near(r["derived"]["surface_area"], total_area, 1e-4), (r["derived"]["surface_area"], total_area)
@@ -965,6 +972,211 @@ for row in copy_rows(ra):
     assert parts[row["name"]]["id"] == row["bk_id"]
 assert "ScatterSrc" in parts
 print("ok: area-weighted scatter, same/different seed, save/reopen")
+PY
+
+log "4b. Independent scatter surface: material-bearing small source and transformed multi-area surface"
+cat > "$WORK/surface_fixture.js" <<'JS'
+function boxMesh(name, min, max) {
+  const v = [
+    [min[0], min[1], min[2]], [max[0], min[1], min[2]], [max[0], max[1], min[2]], [min[0], max[1], min[2]],
+    [min[0], min[1], max[2]], [max[0], min[1], max[2]], [max[0], max[1], max[2]], [min[0], max[1], max[2]],
+  ];
+  const f = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+  const me = D.meshes.new(name);
+  me.from_pydata(v, [], f);
+  me.update();
+  return me;
+}
+const screwMat = D.materials.new("ScrewMaterial");
+screwMat.use_nodes = true;
+screwMat["bk_id"] = "fixture/screw_material";
+screwMat["fixture_note"] = "keep-screw-material";
+const panelMat = D.materials.new("PanelMaterial");
+panelMat.use_nodes = true;
+panelMat["bk_id"] = "fixture/panel_material";
+panelMat["fixture_note"] = "keep-panel-material";
+
+const screwMe = boxMesh("ScrewSrcMesh", [-0.01, -0.008, 0], [0.01, 0.008, 0.03]);
+screwMe.materials.append(screwMat);
+screwMe["bk_id"] = "fixture/screw_mesh";
+screwMe["fixture_mesh_note"] = "keep-screw-mesh";
+const screw = D.objects.new("ScrewSrc", screwMe);
+C.scene.collection.objects.link(screw);
+screw.location = [0.8, -0.5, 0.6];
+screw.rotation_euler = [0.2, -0.3, 0.5];
+screw.scale = [1, 1, 1];
+screw["bk_id"] = "fixture/screw_src";
+screw["bk_label"] = "Screw Source";
+screw["fixture_note"] = "keep-screw-source";
+
+const panelMe = D.meshes.new("PanelSurfaceMesh");
+panelMe.from_pydata(
+  [
+    [0, 0, 0], [0.2, 0, 0], [0, 0.1, 0],
+    [0.5, 0, 0], [1.1, 0, 0], [0.5, 0, 0.3],
+  ],
+  [],
+  [[0, 1, 2], [3, 4, 5]]
+);
+panelMe.update();
+panelMe.materials.append(panelMat);
+panelMe["bk_id"] = "fixture/panel_mesh";
+panelMe["fixture_mesh_note"] = "keep-panel-mesh";
+const panel = D.objects.new("PanelSurface", panelMe);
+C.scene.collection.objects.link(panel);
+panel.location = [0.1, -0.2, 0.3];
+panel.rotation_euler = [0.35, -0.15, 0.4];
+panel.scale = [1.2, 0.8, 1.1];
+panel["bk_id"] = "fixture/panel_surface";
+panel["bk_label"] = "Panel Surface";
+panel["fixture_note"] = "keep-panel-surface";
+C.view_layer.update();
+return { ok: true };
+JS
+SCREW_SCAT_PARAMS='{"op":"scatter","part":"fixture/screw_src","surface":"fixture/panel_surface","count":240,"seed":314159}'
+reset_session "$S_SURF"
+run_script "$S_SURF" "$WORK/surface_fixture.js" '{}' "$WORK/surface_fixture.json"
+run_probe "$S_SURF" "$WORK/surf_before_probe.json"
+run_pattern "$S_SURF" "$SCREW_SCAT_PARAMS" "$WORK/surf.json"
+run_probe "$S_SURF" "$WORK/surf_after_probe.json"
+run_inspect "$S_SURF" "$WORK/surf_inspect.json"
+save_blend "$S_SURF" "$WORK/surf_scene.blend"
+close_session "$S_SURF"
+open_existing "$S_SURF_REOPEN" "$WORK/surf_scene.blend"
+run_probe "$S_SURF_REOPEN" "$WORK/surf_reopen_probe.json"
+run_inspect "$S_SURF_REOPEN" "$WORK/surf_reopen_inspect.json"
+close_session "$S_SURF_REOPEN"
+
+python3 - "$WORK" <<'PY'
+import os, sys
+w = sys.argv[1]
+sys.path.insert(0, w)
+from lib import *
+
+before = load(os.path.join(w, "surf_before_probe.json"))
+after = load(os.path.join(w, "surf_after_probe.json"))
+r = load(os.path.join(w, "surf.json.result"))
+screw_before = find_obj(before, "ScrewSrc")
+panel_before = find_obj(before, "PanelSurface")
+assert screw_before == find_obj(after, "ScrewSrc")
+assert panel_before == find_obj(after, "PanelSurface")
+assert screw_before["mesh"]["materials"] == ["ScrewMaterial"]
+assert panel_before["mesh"]["materials"] == ["PanelMaterial"]
+assert screw_before["mesh"]["hash"] != panel_before["mesh"]["hash"]
+assert screw_before["mesh"]["vertices"] == 8 and panel_before["mesh"]["vertices"] == 6
+
+assert r["ok"] is True and r["operation"] == "scatter"
+assert r["params"]["part"] == "fixture/screw_src"
+assert r["params"]["surface"] == "fixture/panel_surface"
+assert r["source"]["id"] == "fixture/screw_src"
+assert r["source"]["mesh_name"] == "ScrewSrcMesh"
+assert r["source"]["vertices"] == 8 and r["source"]["faces"] == 6
+assert r["source"]["materials"] == ["ScrewMaterial"]
+assert r["surface"]["id"] == "fixture/panel_surface"
+assert r["surface"]["mesh_name"] == "PanelSurfaceMesh"
+assert r["surface"]["vertices"] == 6 and r["surface"]["faces"] == 2
+assert r["surface"]["materials"] == ["PanelMaterial"]
+
+panel_m = panel_before["matrix"]
+local_panel_tris = [
+    [[0, 0, 0], [0.2, 0, 0], [0, 0.1, 0]],
+    [[0.5, 0, 0], [1.1, 0, 0], [0.5, 0, 0.3]],
+]
+panel_world = []
+panel_normals = []
+panel_areas = []
+for tri in local_panel_tris:
+    wt = [transform_point(panel_m, p) for p in tri]
+    n = vcross(vsub(wt[1], wt[0]), vsub(wt[2], wt[0]))
+    ln = vlen(n)
+    panel_world.append(wt)
+    panel_normals.append(vscale(n, 1.0 / ln))
+    panel_areas.append(0.5 * ln)
+assert panel_areas[1] > panel_areas[0] * 5.0, panel_areas
+total_area = sum(panel_areas)
+expected_large_fraction = panel_areas[1] / total_area
+assert near(r["derived"]["surface_area"], total_area, 1e-4)
+assert r["derived"]["triangles"] == 2 and r["derived"]["triangles_total"] == 2
+assert vnear(panel_normals[0], panel_normals[1], 1e-4) is False, "surface triangles should have different normals"
+
+source_linear = screw_before["matrix"]
+source_norms = [
+    math.sqrt(source_linear[0] ** 2 + source_linear[4] ** 2 + source_linear[8] ** 2),
+    math.sqrt(source_linear[1] ** 2 + source_linear[5] ** 2 + source_linear[9] ** 2),
+    math.sqrt(source_linear[2] ** 2 + source_linear[6] ** 2 + source_linear[10] ** 2),
+]
+rows = copy_rows(r)
+assert len(rows) == 240
+large = 0
+small = 0
+for row in rows:
+    ti = row["source_triangle"]
+    assert ti in (0, 1)
+    wt = panel_world[ti]
+    p = row["location"]
+    assert vnear(p, row["surface_point"], 1e-9)
+    e0 = vsub(wt[1], wt[0])
+    e1 = vsub(wt[2], wt[0])
+    ep = vsub(p, wt[0])
+    n = vcross(e0, e1)
+    nlen2 = vdot(n, n)
+    assert nlen2 > 0
+    assert abs(vdot(n, ep)) / math.sqrt(nlen2) <= 1e-4, (row["name"], "off surface plane")
+    u = vdot(vcross(ep, e1), n) / nlen2
+    v = vdot(vcross(e0, ep), n) / nlen2
+    w0 = 1.0 - u - v
+    assert u >= -1e-4 and v >= -1e-4 and w0 >= -1e-4, (row["name"], u, v, w0)
+    assert vnear(row["surface_normal"], panel_normals[ti], 1e-4), (row["name"], row["surface_normal"], panel_normals[ti])
+    assert row["materials"] == ["ScrewMaterial"]
+    if ti == 1:
+        large += 1
+    else:
+        small += 1
+
+    copy = find_obj(after, row["name"])
+    assert vnear(copy["origin"], p, 1e-4)
+    assert copy["mesh"]["hash"] == screw_before["mesh"]["hash"]
+    assert copy["mesh"]["hash"] != panel_before["mesh"]["hash"]
+    assert copy["mesh"]["vertices"] == 8 and copy["mesh"]["polygons"] == 6
+    assert copy["mesh"]["materials"] == ["ScrewMaterial"]
+    assert copy["mesh"]["props"]["bk_id"] == row["mesh_id"]
+    assert copy["parent"] == r["roots"][0]
+    dims = vsub(copy["mesh"]["bounds"]["max"], copy["mesh"]["bounds"]["min"])
+    assert max(dims) <= 0.06, (row["name"], dims)
+    copy_norms = [
+        math.sqrt(copy["matrix"][0] ** 2 + copy["matrix"][4] ** 2 + copy["matrix"][8] ** 2),
+        math.sqrt(copy["matrix"][1] ** 2 + copy["matrix"][5] ** 2 + copy["matrix"][9] ** 2),
+        math.sqrt(copy["matrix"][2] ** 2 + copy["matrix"][6] ** 2 + copy["matrix"][10] ** 2),
+    ]
+    assert vnear(copy_norms, source_norms, 1e-4), (row["name"], copy_norms, source_norms)
+    up = vnorm([copy["matrix"][2], copy["matrix"][6], copy["matrix"][10]])
+    assert vnear(up, panel_normals[ti], 5e-3), (row["name"], up, panel_normals[ti])
+
+assert large + small == 240
+assert small > 0, (large, small)
+assert abs(large / 240.0 - expected_large_fraction) < 0.12, (large, small, expected_large_fraction)
+assert after["materials"] == before["materials"], "copying source material created material datablocks"
+assert_unique_ids(after)
+names_after = {o["name"] for o in after["objects"]}
+assert "ScrewSrc" in names_after and "PanelSurface" in names_after
+
+insp = load(os.path.join(w, "surf_inspect.json.result"))
+assert insp["complete"] is True and insp["duplicate_ids"] == []
+parts = {p["name"]: p for p in insp["parts"]}
+for row in rows:
+    assert row["name"] in parts and parts[row["name"]]["id"] == row["bk_id"]
+    for key in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+        assert parts[row["name"]]["issues"][key]["count"] == 0
+
+pre = after
+post = load(os.path.join(w, "surf_reopen_probe.json"))
+assert near_tree(pre, post, 1e-4), "surface scatter save/reopen changed scene"
+assert screw_before == find_obj(post, "ScrewSrc")
+assert panel_before == find_obj(post, "PanelSurface")
+insp_re = load(os.path.join(w, "surf_reopen_inspect.json.result"))
+assert insp_re["complete"] is True and insp_re["duplicate_ids"] == []
+assert near_tree(insp, insp_re, 1e-4)
+print("ok: independent surface scatter copies small source, positions/normals from surface, both unchanged")
 PY
 
 log "5. Metric centimetre scene, all operations, save/reopen and inspect"
@@ -1118,6 +1330,9 @@ run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":
 run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"seed":1.5}' "$WORK/val20.json" INVALID_OPTION "seed must be"
 run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"seed":4294967296}' "$WORK/val21.json" INVALID_OPTION "seed must be"
 run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"offset":"x"}' "$WORK/val22.json" INVALID_OPTION "offset must be a finite number"
+run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"surface":""}' "$WORK/val23.json" INVALID_TARGET "surface must be"
+run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"surface":7}' "$WORK/val24.json" INVALID_TARGET "surface must be"
+run_pattern_fail "$S_VAL" '{"op":"scatter","part":"fixture/scatter_src","count":2,"surface":"missing/surface"}' "$WORK/val25.json" TARGET_NOT_FOUND "surface bk_id"
 run_probe "$S_VAL" "$WORK/val_after_probe.json"
 close_session "$S_VAL"
 
@@ -1168,10 +1383,12 @@ JS
 reset_session "$S_VAL2"
 run_script "$S_VAL2" "$WORK/val_fixtures.js" '{}' "$WORK/val_fixtures.json"
 run_probe "$S_VAL2" "$WORK/val2_before_probe.json"
-run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/empty_parent","count":2}' "$WORK/val23.json" TARGET_NOT_MESH "not a mesh"
-run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/dup","count":2}' "$WORK/val24.json" DUPLICATE_TARGET_ID "matches 2 parts"
-run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/empty_mesh","count":2}' "$WORK/val25.json" EMPTY_SOURCE "has no vertices"
-run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/line_mesh","count":2}' "$WORK/val26.json" EMPTY_SURFACE "no non-degenerate triangles"
+run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/empty_parent","count":2}' "$WORK/val26.json" TARGET_NOT_MESH "not a mesh"
+run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/dup","count":2}' "$WORK/val27.json" DUPLICATE_TARGET_ID "matches 2 parts"
+run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/empty_mesh","count":2}' "$WORK/val28.json" EMPTY_SOURCE "has no vertices"
+run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/line_mesh","count":2}' "$WORK/val29.json" EMPTY_SURFACE "no non-degenerate triangles"
+run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/child_mesh","surface":"fixture/empty_parent","count":2}' "$WORK/val30.json" TARGET_NOT_MESH "surface bk_id"
+run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/child_mesh","surface":"fixture/dup","count":2}' "$WORK/val31.json" DUPLICATE_TARGET_ID "surface bk_id"
 run_probe "$S_VAL2" "$WORK/val2_after_probe.json"
 close_session "$S_VAL2"
 
@@ -1188,7 +1405,7 @@ assert_same_source(before, after, "PathSrc")
 before = load(os.path.join(w, "val2_before_probe.json"))
 after = load(os.path.join(w, "val2_after_probe.json"))
 assert before == after, "source validation failure mutated the scene"
-for n in range(1, 27):
+for n in range(1, 32):
     path = os.path.join(w, "val%02d.json.result" % n)
     assert os.path.exists(path), "missing validation result " + path
     r = load(path)

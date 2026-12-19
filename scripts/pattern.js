@@ -5,6 +5,7 @@
 // Interface: params = options + op + part.
 //   op: "radial" | "path" | "scatter"
 //   part: unique nonempty string bk_id of an active-scene MESH source part
+//   scatter surface: optional target MESH bk_id (default: part)
 // See docs/pattern.md for options, results, naming and failure conventions.
 //
 // Units are metres in world space. Source geometry is read through its world
@@ -24,7 +25,7 @@ const BK_COMMON_KEYS = ["op", "part", "label"];
 const BK_OP_KEYS = {
   radial: ["count", "axis", "pivot", "angle_deg", "start_angle_deg", "rotate"],
   path: ["count", "path", "closed", "align", "up"],
-  scatter: ["count", "seed", "align", "offset"]
+  scatter: ["count", "seed", "align", "offset", "surface"]
 };
 const BK_MAX_COUNT = 1024;
 const BK_MAX_PATH_POINTS = 1024;
@@ -312,6 +313,15 @@ function bkResolveParams(raw) {
     "Pass true to align local +Z with the sampled surface normal or false to preserve source orientation");
   const offset = bkResolveFiniteNumber(source, "offset", 0,
     "Pass a signed distance in metres along the sampled surface normal");
+  let surface = part;
+  if (source.surface !== undefined && source.surface !== null) {
+    if (typeof source.surface !== "string" || source.surface.length === 0) {
+      throw bkFail("INVALID_TARGET", "surface must be a nonempty string bk_id",
+        "Pass the target surface MESH bk_id or omit surface to use the source part as the surface",
+        { option: "surface" });
+    }
+    surface = source.surface;
+  }
   return {
     op: "scatter",
     part: part,
@@ -319,7 +329,8 @@ function bkResolveParams(raw) {
     count: count,
     seed: seed,
     align: align,
-    offset: offset
+    offset: offset,
+    surface: surface
   };
 }
 
@@ -569,7 +580,7 @@ function bkSceneObjects() {
   return objects;
 }
 
-function bkResolveSource(rawId) {
+function bkResolveMeshPart(rawId, field) {
   const objects = bkSceneObjects();
   const matches = [];
   for (let i = 0; i < objects.length; i++) {
@@ -578,23 +589,39 @@ function bkResolveSource(rawId) {
   }
   if (matches.length === 0) {
     throw bkFail("TARGET_NOT_FOUND",
-      "part bk_id '" + rawId + "' did not match any scene part",
+      field + " bk_id '" + rawId + "' did not match any scene part",
       "Use scripts/inspect.js to list part ids; managed ids are nonempty strings on bk_id");
   }
   if (matches.length > 1) {
     const names = matches.slice(0, 8).map((ob) => ob.name);
     throw bkFail("DUPLICATE_TARGET_ID",
-      "part bk_id '" + rawId + "' matches " + matches.length + " parts: " + names.join(", "),
+      field + " bk_id '" + rawId + "' matches " + matches.length + " parts: " + names.join(", "),
       "Make bk_id unique before patterning; duplicated single-part matches are rejected",
       { names: names, count: matches.length });
   }
   const source = matches[0];
   if (source.type !== "MESH") {
     throw bkFail("TARGET_NOT_MESH",
-      "part bk_id '" + rawId + "' names " + source.type + " '" + source.name + "', not a mesh",
-      "Choose a MESH part as the pattern source; empties have no geometry to copy");
+      field + " bk_id '" + rawId + "' names " + source.type + " '" + source.name + "', not a mesh",
+      "Choose a MESH part; empties have no geometry to copy or sample");
   }
   return source;
+}
+
+function bkPartInfo(ob, id) {
+  const me = ob.data;
+  let label = bkLabelValue(ob, ob["bk_label"]);
+  if (typeof label !== "string" || label.length === 0) label = ob.name;
+  return {
+    id: id,
+    name: ob.name,
+    label: label,
+    type: "MESH",
+    mesh_name: me.name,
+    vertices: me.vertices.length,
+    faces: me.polygons.length,
+    materials: bkMeshMaterialNames(me)
+  };
 }
 
 function bkReadWorldMatrixMetric(ob, scale) {
@@ -873,9 +900,9 @@ function bkBuildPathRecords(p, sourceMatrix) {
   };
 }
 
-function bkBuildScatterRecords(p, sourceMatrix, coords, me) {
-  me.calc_loop_triangles();
-  const loopTris = me.loop_triangles;
+function bkBuildScatterRecords(p, sourceMatrix, surfaceMatrix, surfaceCoords, surfaceMe) {
+  surfaceMe.calc_loop_triangles();
+  const loopTris = surfaceMe.loop_triangles;
   const triangles = [];
   let totalArea = 0;
   for (let ti = 0; ti < loopTris.length; ti++) {
@@ -883,9 +910,9 @@ function bkBuildScatterRecords(p, sourceMatrix, coords, me) {
     const vids = lt.vertices;
     if (!vids || vids.length !== 3) continue;
     const i0 = vids[0], i1 = vids[1], i2 = vids[2];
-    const p0 = bkTransformPoint4(sourceMatrix, [coords[3 * i0], coords[3 * i0 + 1], coords[3 * i0 + 2]]);
-    const p1 = bkTransformPoint4(sourceMatrix, [coords[3 * i1], coords[3 * i1 + 1], coords[3 * i1 + 2]]);
-    const p2 = bkTransformPoint4(sourceMatrix, [coords[3 * i2], coords[3 * i2 + 1], coords[3 * i2 + 2]]);
+    const p0 = bkTransformPoint4(surfaceMatrix, [surfaceCoords[3 * i0], surfaceCoords[3 * i0 + 1], surfaceCoords[3 * i0 + 2]]);
+    const p1 = bkTransformPoint4(surfaceMatrix, [surfaceCoords[3 * i1], surfaceCoords[3 * i1 + 1], surfaceCoords[3 * i1 + 2]]);
+    const p2 = bkTransformPoint4(surfaceMatrix, [surfaceCoords[3 * i2], surfaceCoords[3 * i2 + 1], surfaceCoords[3 * i2 + 2]]);
     const e1 = bkVSub(p1, p0);
     const e2 = bkVSub(p2, p0);
     const e3 = bkVSub(p2, p1);
@@ -981,28 +1008,45 @@ function bkBuildScatterRecords(p, sourceMatrix, coords, me) {
 
 function bkPlanPattern(rawParams) {
   const p = bkResolveParams(rawParams);
-  const sourceOb = bkResolveSource(p.part);
-  let sourceLabel = bkLabelValue(sourceOb, sourceOb["bk_label"]);
-  if (typeof sourceLabel !== "string" || sourceLabel.length === 0) sourceLabel = sourceOb.name;
-  if (p.label === null) p.label = sourceLabel;
+  const sourceOb = bkResolveMeshPart(p.part, "part");
+  const sourceInfo = bkPartInfo(sourceOb, p.part);
+  if (p.label === null) p.label = sourceInfo.label;
   const scale = bkUnitScale();
   const sourceMatrix = bkReadWorldMatrixMetric(sourceOb, scale);
   const me = sourceOb.data;
   const coords = bkReadVertexCoords(me);
   const nv = me.vertices.length;
-  const nf = me.polygons.length;
   if (nv === 0) {
     throw bkFail("EMPTY_SOURCE", "source part '" + p.part + "' has no vertices",
       "Choose a MESH part with geometry as the pattern source");
   }
   const sourceBounds = bkBoundsFromCoords(coords, sourceMatrix, "source geometry");
   const sourceOrigin = [sourceMatrix[3], sourceMatrix[7], sourceMatrix[11]];
-  const materials = bkMeshMaterialNames(me);
+
+  let surfaceOb = null;
+  let surfaceInfo = null;
+  let surfaceMatrix = null;
+  let surfaceCoords = null;
+  let surfaceMe = null;
+  if (p.op === "scatter") {
+    if (p.surface === p.part) {
+      surfaceOb = sourceOb;
+      surfaceMatrix = sourceMatrix;
+      surfaceCoords = coords;
+      surfaceMe = me;
+    } else {
+      surfaceOb = bkResolveMeshPart(p.surface, "surface");
+      surfaceMatrix = bkReadWorldMatrixMetric(surfaceOb, scale);
+      surfaceMe = surfaceOb.data;
+      surfaceCoords = bkReadVertexCoords(surfaceMe);
+    }
+    surfaceInfo = bkPartInfo(surfaceOb, p.surface);
+  }
 
   let built;
   if (p.op === "radial") built = bkBuildRadialRecords(p, sourceMatrix, sourceOrigin);
   else if (p.op === "path") built = bkBuildPathRecords(p, sourceMatrix);
-  else built = bkBuildScatterRecords(p, sourceMatrix, coords, me);
+  else built = bkBuildScatterRecords(p, sourceMatrix, surfaceMatrix, surfaceCoords, surfaceMe);
 
   const token = bkPatternToken(p.part, p.op);
   const collectionName = token;
@@ -1070,16 +1114,9 @@ function bkPlanPattern(rawParams) {
     params: p,
     unitScale: scale,
     sourceOb: sourceOb,
-    source: {
-      id: p.part,
-      name: sourceOb.name,
-      label: sourceLabel,
-      type: "MESH",
-      mesh_name: me.name,
-      vertices: nv,
-      faces: nf,
-      materials: materials
-    },
+    surfaceOb: surfaceOb,
+    source: sourceInfo,
+    surface: surfaceInfo,
     names: {
       collection: collectionName,
       root: rootName,
@@ -1270,7 +1307,7 @@ function bkBuildResult(plan) {
     }
     objects.push(row);
   }
-  return {
+  const out = {
     ok: true,
     changed: true,
     generator: BK_GENERATOR,
@@ -1300,6 +1337,19 @@ function bkBuildResult(plan) {
       copies: plan.copies.length
     }
   };
+  if (p.op === "scatter") {
+    out.surface = {
+      id: plan.surface.id,
+      name: plan.surface.name,
+      label: plan.surface.label,
+      type: plan.surface.type,
+      mesh_name: plan.surface.mesh_name,
+      vertices: plan.surface.vertices,
+      faces: plan.surface.faces,
+      materials: plan.surface.materials.slice()
+    };
+  }
+  return out;
 }
 
 function bkCommitPatternPlan(plan) {
@@ -1318,6 +1368,10 @@ function bkCommitPatternPlan(plan) {
     throw bkFail("INVALID_TARGET", "source part is no longer a MESH",
       "Run the pattern again with a valid source mesh");
   }
+  if (p.op === "scatter" && (!plan.surfaceOb || !plan.surface || plan.surfaceOb.type !== "MESH")) {
+    throw bkFail("INVALID_TARGET", "surface part is no longer a MESH",
+      "Run the pattern again with a valid surface mesh");
+  }
   bkCheckCollisions(plan);
 
   const collection = D.collections.new(plan.names.collection);
@@ -1329,6 +1383,7 @@ function bkCommitPatternPlan(plan) {
   collection["bk_label"] = plan.labels.collection;
   collection["bk_source_id"] = p.part;
   collection["bk_operation"] = p.op;
+  if (p.op === "scatter") collection["bk_surface_id"] = p.surface;
   C.scene.collection.children.link(collection);
 
   const root = D.objects.new(plan.names.root, null);
@@ -1349,6 +1404,10 @@ function bkCommitPatternPlan(plan) {
   root["bk_part"] = p.part;
   root["bk_source_id"] = p.part;
   root["bk_source_name"] = plan.source.name;
+  if (p.op === "scatter") {
+    root["bk_surface_id"] = p.surface;
+    root["bk_surface_name"] = plan.surface.name;
+  }
   root["bk_generator"] = BK_GENERATOR;
   root["bk_schema"] = BK_SCHEMA;
   root["bk_units"] = "meters";
