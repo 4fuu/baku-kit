@@ -164,9 +164,9 @@ def preview_checks(a):
     need(near(c["frame_m"], 0.8, 1e-9) and near(c["pixels_per_meter"], res / 0.8, 1e-6), "frame scale")
     need(c["sensor_width_mm"] == 36 and c["shift_x"] == 0 and c["shift_y"] == 0, "sensor/shift")
     s = r["state"]
-    need(s["schema"] == "bk-picking-state/1", "state schema")
-    need(re.fullmatch(r"[0-9a-f]{16}", s["token"]), "state token")
-    for key in ("projection_token", "geometry_token", "camera_token"):
+    need(s["schema"] == "bk-picking-state/2", "state schema")
+    need(s["preview_kind"] == "geometry" and s["pickable"] is True and s["section"] is None, f"geometry preview state kind {s.get('preview_kind')}")
+    for key in ("token", "section_token", "projection_token", "geometry_token", "camera_token"):
         need(re.fullmatch(r"[0-9a-f]{16}", s[key]), "state " + key)
     need(s["frame"] == 1 and near(s["subframe"], 0, 1e-9) and s["resolution"] == res, "state frame/resolution")
     need(s["geometry"]["parts"] == 2 and s["geometry"]["triangles"] == 24 and s["geometry"]["unit_scale_length"] == 1, "state geometry summary")
@@ -174,8 +174,8 @@ def preview_checks(a):
     need(s["camera"]["clip_start"] == c["clip_start"] and s["camera"]["clip_end"] == c["clip_end"], "state clip binding")
 
     passes = r["passes"]
-    need(set(passes) == {"id", "depth", "normal", "silhouette", "section"}, f"passes {sorted(passes)}")
-    for name in ("id", "depth", "normal", "silhouette", "section"):
+    need(set(passes) == {"id", "depth", "normal", "silhouette"}, f"passes {sorted(passes)}")
+    for name in ("id", "depth", "normal", "silhouette"):
         check_meta(passes[name], f"{out_dir}/picking-{name}.png", res, name)
 
     idp = passes["id"]
@@ -241,24 +241,6 @@ def preview_checks(a):
     rgb, alpha = rgb_at(normal["path"], 230, 20)
     need(rgb == [0, 0, 0] and alpha == 255, f"normal background {rgb}")
 
-    section = passes["section"]
-    need(section["keep"] == "negative" and section["axis"] == "z" and near(section["value"], 0.22), "section plane metadata")
-    need(vnear(section["plane"]["origin"], [0, 0, 0.22]) and vnear(section["plane"]["normal"], [0, 0, 1]), "section normalized plane")
-    need(section["contour_segments"] == 16, f"section segments {section['contour_segments']}")
-    need(near(section["contour_length_m"], 2.16, 1e-4), f"section contour length {section['contour_length_m']}")
-    need(section["contour_pixels"] > 0 and section["kept_pixels"] > 0, "section pixels")
-    sec_w, sec_h, sec_raw = png_rgb(section["path"])
-    orange = 0
-    for i in range(0, len(sec_raw), 3):
-        if (sec_raw[i], sec_raw[i + 1], sec_raw[i + 2]) == (255, 136, 48):
-            orange += 1
-    need(orange > 0, "section contour pixels missing")
-    rgb, alpha = rgb_at(section["path"], 90, 100)
-    need(rgb == [0, 0, 0] and alpha == 255, f"section clipped top pixel {rgb}")
-    rgb, alpha = rgb_at(section["path"], 90, 150)
-    need(rgb != [0, 0, 0] and rgb[0] == rgb[1] == rgb[2] and alpha == 255, f"section kept pixel {rgb}")
-    rgb, alpha = rgb_at(section["path"], 128, 127)
-    need(rgb == [0, 0, 0] and alpha == 255, f"section far top pixel {rgb}")
     print("ok preview passes", res)
 
 
@@ -407,17 +389,72 @@ def perspective_checks(a):
     print("ok perspective occlusion")
 
 
-def section_variants(a):
+def count_orange(path):
+    w, h, raw = png_rgb(path)
+    count = 0
+    for i in range(0, len(raw), 3):
+        if (raw[i], raw[i + 1], raw[i + 2]) == (255, 136, 48):
+            count += 1
+    return count
+
+
+def section_checks(a):
     out = a[0]
+    neg = ok_result(out + "/section.out.json", "preview")
+    s = neg["state"]
+    need(s["schema"] == "bk-picking-state/2" and s["preview_kind"] == "section" and s["pickable"] is False, "section state kind")
+    need(s["section"]["keep"] == "negative" and vnear(s["section"]["plane"]["origin"], [0, 0, 0.22]) and vnear(s["section"]["plane"]["normal"], [0, 0, 1]), "section state plane/keep")
+    need(re.fullmatch(r"[0-9a-f]{16}", s["section_token"]), "section token format")
+    need(set(neg["passes"]) == {"section"}, f"section preview passes {sorted(neg['passes'])}")
+    sec = neg["passes"]["section"]
+    check_meta(sec, out + "/picking-section.png", 256, "section")
+    need(sec["keep"] == "negative" and sec["axis"] == "z" and near(sec["value"], 0.22), "section plane metadata")
+    need(vnear(sec["plane"]["origin"], [0, 0, 0.22]) and vnear(sec["plane"]["normal"], [0, 0, 1]), "section normalized plane")
+    need(sec["contour_segments"] == 16, f"section segments {sec['contour_segments']}")
+    need(near(sec["contour_length_m"], 2.16, 1e-4), f"section contour length {sec['contour_length_m']}")
+    need(sec["contour_pixels"] > 0 and sec["kept_pixels"] > 0, "section pixels")
+    orange = count_orange(sec["path"])
+    need(orange > 0 and sec["contour_pixels"] == orange, f"section contour_pixels {sec['contour_pixels']} != PNG unique orange {orange}")
+    rgb, alpha = rgb_at(sec["path"], 90, 100)
+    need(rgb == [0, 0, 0] and alpha == 255, f"section clipped top pixel {rgb}")
+    rgb, alpha = rgb_at(sec["path"], 90, 150)
+    need(rgb != [0, 0, 0] and rgb[0] == rgb[1] == rgb[2] and alpha == 255, f"section kept pixel {rgb}")
+    rgb, alpha = rgb_at(sec["path"], 128, 127)
+    need(rgb == [0, 0, 0] and alpha == 255, f"section far top pixel {rgb}")
+
     pos = ok_result(out + "/section_positive.out.json", "preview")
-    sec = pos["passes"]["section"]
-    need(sec["keep"] == "positive", "section positive keep")
-    need(sec["contour_segments"] == 16 and near(sec["contour_length_m"], 2.16, 1e-4), "positive contour")
-    rgb, alpha = rgb_at(sec["path"], 45, 50)
+    psec = pos["passes"]["section"]
+    need(pos["state"]["preview_kind"] == "section" and pos["state"]["pickable"] is False and psec["keep"] == "positive", "section positive keep")
+    need(psec["contour_segments"] == 16 and near(psec["contour_length_m"], 2.16, 1e-4), "positive contour")
+    need(psec["contour_pixels"] == count_orange(psec["path"]) > 0, "positive contour unique count")
+    rgb, alpha = rgb_at(psec["path"], 45, 50)
     need(rgb != [0, 0, 0] and alpha == 255, f"positive kept top {rgb}")
-    rgb, alpha = rgb_at(sec["path"], 45, 75)
+    rgb, alpha = rgb_at(psec["path"], 45, 75)
     need(rgb == [0, 0, 0] and alpha == 255, f"positive clipped bottom {rgb}")
-    print("ok section variants")
+
+    yneg = ok_result(out + "/section_yneg.out.json", "preview")
+    ypos = ok_result(out + "/section_ypos.out.json", "preview")
+    yn, yp = yneg["state"], ypos["state"]
+    need(yn["preview_kind"] == yp["preview_kind"] == "section" and yn["pickable"] is False and yp["pickable"] is False, "y=0 section kind")
+    need(yn["section"]["keep"] == "negative" and yp["section"]["keep"] == "positive", "y=0 keeps")
+    need(vnear(yn["section"]["plane"]["origin"], [0, 0, 0]) and vnear(yp["section"]["plane"]["origin"], [0, 0, 0]), "y=0 plane origin")
+    need(vnear(yn["section"]["plane"]["normal"], [0, 1, 0]) and vnear(yp["section"]["plane"]["normal"], [0, 1, 0]), "y=0 plane normal")
+    need(yn["token"] != yp["token"], "y=0 opposite section keeps shared state token")
+    need(yn["section_token"] != yp["section_token"], "y=0 opposite section keeps shared section_token")
+    need(yn["projection_token"] == yp["projection_token"] and yn["geometry_token"] == yp["geometry_token"], "y=0 section changed unrelated tokens")
+
+    rejected = [
+        ("sec_pick_yneg.out.json", "pick"),
+        ("sec_pick_ypos.out.json", "pick"),
+        ("sec_box_ypos.out.json", "box"),
+        ("sec_sel_ypos.out.json", "selection"),
+    ]
+    for name, action in rejected:
+        r = error_result(out + "/" + name, action, "SECTION_PICK_UNSUPPORTED")
+        d = r["error"]["details"]
+        need(d.get("preview_kind") == "section" and d.get("pickable") is False, f"{name}: section rejection details")
+    print("ok section variants and section pick rejection")
+
 
 
 def modifier_checks(a):
@@ -443,6 +480,22 @@ def modifier_checks(a):
     print("ok modifier one-shot vs semantic rejection")
 
 
+def plate_checks(a):
+    out = a[0]
+    prev = ok_result(out + "/plate_preview.json", "preview")
+    need(prev["state"]["preview_kind"] == "geometry" and prev["state"]["pickable"] is True, "plate preview state")
+    pick = ok_result(out + "/plate_pick.out.json", "pick")
+    need(pick["hit"] is True and pick["part"]["id"] == "plate" and pick["face"]["polygon"] == 0, f"plate pick {pick.get('part')} {pick.get('face')}")
+    need(vnear(pick["point_m"], [0.17578125, 0, -0.17578125], 1e-6), f"plate point {pick['point_m']}")
+    err = error_result(out + "/plate_selection.out.json", "selection", "INEXACT_REGION_SELECTION")
+    parts = err["error"]["details"]["parts"]
+    need(len(parts) == 1 and parts[0]["target"] == "plate", f"plate selection details {parts}")
+    need(parts[0]["expected"] == {"vertices": 3, "edges": 3, "faces": 1}, f"plate expected {parts[0].get('expected')}")
+    need(parts[0]["actual"] == {"vertices": 4, "edges": 5, "faces": 2}, f"plate actual {parts[0].get('actual')}")
+    need(parts[0]["differences"]["faces"]["extra_samples"] == [1] and parts[0]["differences"]["vertices"]["extra_samples"] == [3], "plate exact differences")
+    print("ok exact region rejection on two-triangle plate")
+
+
 def validation_checks(a):
     out = a[0]
     error_result(out + "/err_unknown_action.out.json", None, "INVALID_PARAMS")
@@ -455,6 +508,9 @@ def validation_checks(a):
     error_result(out + "/err_section_missing.out.json", "preview", "INVALID_PARAMS")
     error_result(out + "/err_unknown_pass.out.json", "preview", "INVALID_PARAMS")
     error_result(out + "/err_no_outdir.out.json", "preview", "INVALID_PARAMS")
+    error_result(out + "/err_section_mixed.out.json", "preview", "INVALID_PARAMS")
+    error_result(out + "/err_tampered_clip.out.json", "pick", "INVALID_STATE")
+    error_result(out + "/err_tampered_parts.out.json", "pick", "INVALID_STATE")
     print("ok validation errors")
 
 
@@ -493,7 +549,8 @@ COMMANDS = {
     "stale": stale_checks,
     "selection": selection_checks,
     "perspective": perspective_checks,
-    "section": section_variants,
+    "section": section_checks,
+    "plate": plate_checks,
     "modifier": modifier_checks,
     "validation": validation_checks,
     "readonly": read_only_checks,
@@ -548,6 +605,23 @@ C.view_layer.update();
 return { objects: scene.objects.map((o) => [o.name, o.modifiers.length]) };
 JS
 
+cat > "$WORK/helpers/setup_plate.js" <<'JS'
+const scene = C.scene;
+for (const ob of [...D.objects]) D.objects.remove(ob, { do_unlink: true });
+const verts = [[-0.5, 0, -0.5], [0.5, 0, -0.5], [0.5, 0, 0.5], [-0.5, 0, 0.5]];
+const edges = [[0, 1], [1, 2], [0, 2], [2, 3], [0, 3]];
+const faces = [[0, 1, 2], [0, 2, 3]];
+const me = D.meshes.new("PlateMesh");
+me.from_pydata(verts, edges, faces);
+me.update();
+const ob = D.objects.new("Plate", me);
+scene.collection.objects.link(ob);
+ob["bk_id"] = "plate";
+ob["bk_label"] = "Plate";
+C.view_layer.update();
+return { verts: me.vertices.length, edges: me.edges.length, faces: me.polygons.length };
+JS
+
 # ---- Occlusion fixture: preview passes, picks, boxes, selection, stale checks ----
 ba session.reset --width 64 --height 64 >/dev/null
 ba script "$WORK/helpers/setup_occlusion.js" --root "$WORK" > "$WORK/out/setup_occlusion.json"
@@ -555,7 +629,7 @@ ba session.save --path "$WORK/fixtures/occlusion.blend" >/dev/null
 FIXTURE_SHA="$(sha256sum "$WORK/fixtures/occlusion.blend" | awk '{print $1}')"
 ba snapshot.save --name before-round >/dev/null
 
-PREVIEW_PARAMS='{"action":"preview","view":"front","target":[0.04,0,0.22],"ortho_scale":0.8,"resolution":256,"out_dir":"'"$WORK"'/out","passes":["id","depth","normal","silhouette","section"],"section":{"axis":"z","value":0.22}}'
+PREVIEW_PARAMS='{"action":"preview","view":"front","target":[0.04,0,0.22],"ortho_scale":0.8,"resolution":256,"out_dir":"'"$WORK"'/out","passes":["id","depth","normal","silhouette"]}'
 pick "$PREVIEW_PARAMS" "$WORK/out/preview.json"
 check state "$WORK/out/preview.json" "$WORK/out/state.json"
 check preview "$WORK/out/preview.json" "$WORK/out" 256
@@ -563,6 +637,30 @@ ba snapshot.diff --name before-round > "$WORK/out/diff_preview.json"
 ba script "$INSPECT" --root "$WORK" > "$WORK/out/inspect.json"
 sha256sum "$WORK/fixtures/occlusion.blend" | awk '{print $1}' > "$WORK/out/sha_after_preview.txt"
 test "$(cat "$WORK/out/sha_after_preview.txt")" = "$FIXTURE_SHA"
+
+# Section previews are separate non-pickable states bound to plane and keep.
+pick '{"action":"preview","view":"front","target":[0.04,0,0.22],"ortho_scale":0.8,"resolution":256,"out_dir":"'"$WORK"'/out","passes":["section"],"section":{"axis":"z","value":0.22}}' "$WORK/out/section.out.json"
+check state "$WORK/out/section.out.json" "$WORK/out/section_state.json"
+pick '{"action":"preview","view":"front","target":[0.04,0,0.22],"ortho_scale":0.8,"resolution":128,"out_dir":"'"$WORK"'/out","prefix":"secyneg","passes":["section"],"section":{"axis":"y","value":0,"keep":"negative"}}' "$WORK/out/section_yneg.out.json"
+check state "$WORK/out/section_yneg.out.json" "$WORK/out/section_yneg_state.json"
+pick '{"action":"preview","view":"front","target":[0.04,0,0.22],"ortho_scale":0.8,"resolution":128,"out_dir":"'"$WORK"'/out","prefix":"secypos","passes":["section"],"section":{"axis":"y","value":0,"keep":"positive"}}' "$WORK/out/section_ypos.out.json"
+check state "$WORK/out/section_ypos.out.json" "$WORK/out/section_ypos_state.json"
+python3 - "$WORK/out" <<'PY'
+import json, sys
+out = sys.argv[1]
+yn = json.load(open(out + "/section_yneg_state.json"))
+yp = json.load(open(out + "/section_ypos_state.json"))
+for name, obj in {
+    "sec_pick_yneg": {"action": "pick", "state": yn, "point": [45.5, 65.5]},
+    "sec_pick_ypos": {"action": "pick", "state": yp, "point": [45.5, 65.5]},
+    "sec_box_ypos": {"action": "box", "state": yp, "rect": [30, 50, 60, 80]},
+    "sec_sel_ypos": {"action": "selection", "state": yp, "point": [85.5, 65.5]},
+}.items():
+    open(f"{out}/{name}.params.json", "w").write(json.dumps(obj))
+PY
+for name in sec_pick_yneg sec_pick_ypos sec_box_ypos sec_sel_ypos; do
+  pick "$(cat "$WORK/out/$name.params.json")" "$WORK/out/$name.out.json"
+done
 
 # Same fixture repeated preview must produce the same token.
 ST_STATE="$(cat "$WORK/out/state.json")"
@@ -661,8 +759,15 @@ open(out + "/err_bad_rect.params.json", "w").write(json.dumps({"action": "box", 
 open(out + "/err_section_missing.params.json", "w").write(json.dumps({"action": "preview", "view": "front", "target": [0,0,0], "ortho_scale": 1, "resolution": 64, "out_dir": out, "passes": ["section"]}))
 open(out + "/err_unknown_pass.params.json", "w").write(json.dumps({"action": "preview", "view": "front", "target": [0,0,0], "ortho_scale": 1, "resolution": 64, "out_dir": out, "passes": ["beauty"]}))
 open(out + "/err_no_outdir.params.json", "w").write(json.dumps({"action": "preview", "view": "front", "target": [0,0,0], "ortho_scale": 1, "resolution": 64, "passes": ["id"]}))
+open(out + "/err_section_mixed.params.json", "w").write(json.dumps({"action": "preview", "view": "front", "target": [0,0,0], "ortho_scale": 1, "resolution": 64, "out_dir": out, "passes": ["id", "section"], "section": {"axis": "z", "value": 0}}))
+tamper_clip = json.loads(json.dumps(st))
+tamper_clip["camera"]["clip_start"] = tamper_clip["camera"]["clip_start"] + 0.5
+open(out + "/err_tampered_clip.params.json", "w").write(json.dumps({"action": "pick", "state": tamper_clip, "point": [90.5, 130.5]}))
+tamper_parts = json.loads(json.dumps(st))
+tamper_parts["geometry"]["parts"] = tamper_parts["geometry"]["parts"] + 1
+open(out + "/err_tampered_parts.params.json", "w").write(json.dumps({"action": "pick", "state": tamper_parts, "point": [90.5, 130.5]}))
 PY
-for name in err_bad_state err_out_of_frame err_bad_rect err_section_missing err_unknown_pass err_no_outdir; do
+for name in err_bad_state err_out_of_frame err_bad_rect err_section_missing err_unknown_pass err_no_outdir err_section_mixed err_tampered_clip err_tampered_parts; do
   pick "$(cat "$WORK/out/$name.params.json")" "$WORK/out/$name.out.json"
 done
 
@@ -716,5 +821,25 @@ for name in mod_pick_generated mod_sel_generated mod_sel_box mod_pick_number mod
   pick "$(cat "$WORK/out/$name.params.json")" "$WORK/out/$name.out.json"
 done
 check modifier "$WORK/out"
+
+# ---- Two-triangle plate: semantic region must be exact or reject ----
+ba session.reset --width 64 --height 64 >/dev/null
+ba script "$WORK/helpers/setup_plate.js" --root "$WORK" > "$WORK/out/setup_plate.json"
+pick '{"action":"preview","view":"front","target":[0,0,0],"ortho_scale":2,"resolution":256,"passes":[]}' "$WORK/out/plate_preview.json"
+check state "$WORK/out/plate_preview.json" "$WORK/out/plate_state.json"
+python3 - "$WORK/out" <<'PY'
+import json, sys
+out = sys.argv[1]
+st = json.load(open(out + "/plate_state.json"))
+for name, obj in {
+    "plate_pick": {"action": "pick", "state": st, "point": [150.5, 150.5]},
+    "plate_selection": {"action": "selection", "state": st, "point": [150.5, 150.5]},
+}.items():
+    open(f"{out}/{name}.params.json", "w").write(json.dumps(obj))
+PY
+for name in plate_pick plate_selection; do
+  pick "$(cat "$WORK/out/$name.params.json")" "$WORK/out/$name.out.json"
+done
+check plate "$WORK/out"
 
 printf 'picking.sh: all checks passed\n'

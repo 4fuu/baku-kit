@@ -1,8 +1,11 @@
 # Picking and preview passes
 
-`scripts/picking.js` is the Phase 2 first sample for ID, depth, normal, silhouette and section previews plus visible point and box picking. It is one Psychoscript program for `ba script.run --params JSON` on the pinned Baku 0.7.5 runtime. Rust commands and the viewer are not changed; callers invoke this script, store the returned state object and pass preview paths to the user or viewer. The script is read-only for the scene, selection flags and history. It only writes the requested preview PNGs.
+`scripts/picking.js` generates ID, depth, normal, silhouette and section previews, one-shot visible point and box picks, and exact semantic selectors for base meshes. It is one Psychoscript program for `ba script.run --params JSON` on the pinned Baku 0.7.5 runtime. It is read-only for the scene, selection flags and history; it only writes the requested preview PNGs.
+
+Ordinary previews and section previews are separate operations:
 
 ```sh
+# Ordinary pickable preview passes.
 ba --session demo script scripts/picking.js --root "$WORK" --params '{
   "action": "preview",
   "view": "front",
@@ -10,7 +13,18 @@ ba --session demo script scripts/picking.js --root "$WORK" --params '{
   "ortho_scale": 0.8,
   "resolution": 256,
   "out_dir": "/abs/work/out",
-  "passes": ["id", "depth", "normal", "silhouette", "section"],
+  "passes": ["id", "depth", "normal", "silhouette"]
+}'
+
+# Section pass must be requested alone and returns a non-pickable state.
+ba --session demo script scripts/picking.js --root "$WORK" --params '{
+  "action": "preview",
+  "view": "front",
+  "target": [0.04, 0, 0.22],
+  "ortho_scale": 0.8,
+  "resolution": 256,
+  "out_dir": "/abs/work/out",
+  "passes": ["section"],
   "section": {"axis": "z", "value": 0.22}
 }'
 ```
@@ -29,7 +43,7 @@ All user-input failures return a structured object instead of throwing:
 
 ## Coordinates and part conventions
 
-The script deliberately reuses [preview.js](../scripts/preview.js) and [inspect.js](../scripts/inspect.js):
+The script reuses the physical conventions of [preview.js](../scripts/preview.js) and [inspect.js](../scripts/inspect.js):
 
 - Physical values and returned coordinates are metres, Z is up and the front view looks toward +Y from -Y.
 - `view` is one of `front`, `back`, `left`, `right`, `top`, `bottom`, `isometric`.
@@ -37,23 +51,27 @@ The script deliberately reuses [preview.js](../scripts/preview.js) and [inspect.
 - The camera basis, orthographic camera distance `max(2, 10 * ortho_scale)`, frame span `distance * 36 / lens`, clip range `clip_start = max(0.001, distance * 0.001)` and `clip_end = distance * 100 + 1000` match `preview.js`. `distance` in returned camera settings is the camera-to-target distance in metres for both modes.
 - Scene METRIC `scale_length` converts translated world positions, matrices and geometry to metres exactly as `inspect.js` does. `matrix` and the 16-hex `geometry` fingerprint use the same evaluated-mesh conventions as `inspect.js`.
 - Parts are evaluated visible `MESH` objects in the active scene sorted by object name. `id` comes from `bk_id`, `label` from `bk_label` (falling back to the object name), and `parent` is the parent `bk_id`. `focus` uses strict `bk_id` equality for strings and numbers, like `preview.js`.
-- `hide_render` objects are excluded. Non-mesh geometry types supported by `preview.js` (curves, surfaces, text, metas, volumes, point clouds, grease pencil) are out of scope for this first sample.
+- `hide_render` objects are excluded. Non-mesh geometry types supported by `preview.js` (curves, surfaces, text, metas, volumes, point clouds, grease pencil) are not included.
 
-## State binding and stale picks
+## State binding and integrity
 
-`action: "preview"` returns:
+Every `preview` returns a `bk-picking-state/2` state:
 
 ```json
 {
-  "schema": "bk-picking-state/1",
+  "schema": "bk-picking-state/2",
+  "preview_kind": "geometry",
+  "pickable": true,
+  "section": null,
+  "section_token": "16 lowercase hex characters",
   "token": "16 lowercase hex characters",
   "frame": 1,
   "subframe": 0,
   "resolution": 256,
-  "projection_token": "...",
-  "geometry_token": "...",
-  "camera_token": "...",
-  "camera": { "view": "...", "target": [...], "mode": "...", "...": "preview settings" },
+  "projection_token": "16 lowercase hex characters",
+  "geometry_token": "16 lowercase hex characters",
+  "camera_token": "16 lowercase hex characters",
+  "camera": {"view": "...", "target": [], "mode": "...", "...": "preview settings"},
   "geometry": {
     "unit_scale_length": 1,
     "focus": null,
@@ -64,38 +82,48 @@ The script deliberately reuses [preview.js](../scripts/preview.js) and [inspect.
 }
 ```
 
-The token binds all of the following at preview time:
+The tokens bind:
 
 | Field | Bound values |
 | --- | --- |
-| `frame`, `subframe` | Actual active-scene frame `frame_current` and `frame_subframe` used to evaluate the scene. |
+| `frame`, `subframe` | Active-scene `frame_current` and `frame_subframe` used for evaluation. |
 | `resolution` | Preview square pixel resolution. |
 | `projection_token` | View, target, mode, orthographic scale or lens/distance, sensor width, shift, derived clip start/end, frame span, camera location and Euler rotation. |
 | `geometry_token` | Unit scale, focus, sorted evaluated visible MESH parts with names, typed IDs, labels, parents, types, `inspect.js` geometry fingerprints, modifier names, base-mesh mappability and world matrix columns. |
+| `section`, `section_token` | For section previews, the normalized section plane (`origin`, `normal`) and `keep` (`negative` or `positive`). Geometry previews have `section: null` and `preview_kind: "geometry"`. |
 
-`camera_token` combines frame/subframe, resolution and `projection_token`; `token` combines schema, `camera_token` and `geometry_token`. These are deterministic non-cryptographic hashes for invalidation, not security signatures.
+`camera_token` hashes frame, subframe, resolution, `projection_token`, `section_token`, and the canonical full `state.camera` settings object. `token` hashes the schema, `camera_token`, `geometry_token` and the canonical `state.geometry` summary. These are deterministic non-cryptographic invalidation hashes, not security signatures.
 
-`pick`, `box` and `selection` require the exact `state` object from `preview`. Before mapping any point or rectangle the script rebuilds the camera, evaluates the current scene and recomputes the tokens. Any difference returns `STALE_PICK` with `error.details.changed` listing the changed categories (`frame`, `resolution`, `projection`, `geometry`) and the expected/current tokens:
+State validation rejects edited state fields before any scene work:
 
-- Changing camera view, target, framing or clipping without changing geometry rejects with `projection`, even when the history sequence is unchanged. This includes the same sequence after an unsynced camera change because the state does not trust history alone.
-- Changing resolution alone rejects with `resolution`.
-- Advancing the scene frame rejects with `frame` even for static geometry.
+- `preview_kind`, `pickable`, `section` or `section_token` changes return `INVALID_STATE`.
+- Editing any `state.camera` field, including `clip_start`, `clip_end`, `location` or `rotation_euler`, changes the canonical camera hash and returns `INVALID_STATE`.
+- Editing any `state.geometry` field, including `parts`, `triangles` or `visible_objects`, changes the canonical geometry summary hash and returns `INVALID_STATE`.
+- Editing any token or token mismatch returns `INVALID_STATE`.
+
+For geometry states, `pick`, `box` and `selection` require the exact state from `preview`, reconstruct the camera and evaluated scene, and recompute the tokens. A difference returns `STALE_PICK` with `error.details.changed` listing the changed categories (`frame`, `resolution`, `projection`, `section`, `geometry`) and expected/current token values:
+
+- A camera view, target, framing or clipping change rejects with `projection`, even when the history sequence is unchanged.
+- A resolution change rejects with `resolution`.
+- An active frame or subframe change rejects with `frame` even for static geometry.
 - An unsynced native script mesh edit, transform change, modifier result change, topology change, visibility/focus change or unit-scale change rejects with `geometry`.
 
-If a caller supplies camera parameters (`view`, `target`, framing, optional `resolution`/`focus`) to `pick`, `box` or `selection`, they replace the state camera and must be a complete preview camera specification. Omitting all camera keys reuses `state.camera`. Regenerate `preview` and use its new state after any camera, frame, resolution or geometry change.
+If camera keys (`view`, `target`, framing, optional `resolution`/`focus`) are supplied to `pick`, `box` or `selection`, they replace the state camera and must be a complete preview camera specification. Omitting all camera keys reuses `state.camera`. Regenerate `preview` and use its new state after any camera, frame, resolution or geometry change.
 
-Malformed, edited or mismatched state objects return `INVALID_STATE` before scene work.
+Section previews are never pickable. Calls to `pick`, `box` or `selection` with a section state return `SECTION_PICK_UNSUPPORTED` with `error.details` carrying `preview_kind`, `pickable: false` and the bound `section`. A section image is clipped by its plane and cannot share a state with the full geometry used by ray and box picking. To pick kept geometry, request an ordinary preview and account for the section plane outside this script.
+
+State validation checks internal consistency and stale state against the current scene; it does not track which diagnostic frame was most recently displayed. Callers must pair each state with the diagnostic frame it came from.
 
 ## Previews
 
 `action: "preview"` inputs:
 
 - `view`, `target`, `ortho_scale` or `lens` + `distance`, optional `resolution` (integer 16 through 8192, default 1024), optional `focus`.
-- `passes`: subset of `id`, `depth`, `normal`, `silhouette`, `section`. Default is `["id", "depth", "normal", "silhouette"]`. Duplicate or unknown names fail with `INVALID_PARAMS`.
+- `passes`: either an ordinary subset of `id`, `depth`, `normal`, `silhouette`, or exactly `["section"]`. Ordinary passes default to `["id", "depth", "normal", "silhouette"]`. Mixing `section` with ordinary passes fails with `INVALID_PARAMS`. Duplicate or unknown names fail with `INVALID_PARAMS`.
 - `out_dir`: required when `passes` is non-empty. `prefix` defaults to `picking` and must match `[A-Za-z0-9._-]+`. Each pass writes `<out_dir>/<prefix>-<pass>.png` and returns its actual `path`, `width`, `height` and `bytes`.
-- `section`: required for the section pass, forbidden otherwise.
+- `section`: required for the section pass and forbidden for ordinary previews.
 
-Previews use a CPU software rasterizer on the same evaluated visible geometry and camera projection used by picking. Every image is square `resolution × resolution`, 8-bit RGBA with opaque alpha, saved raw through a temporary Image datablock that is removed afterwards. Pixels sample pixel centres with no anti-aliasing and no colour management. Pass results are keyed under `passes`; the response also contains `camera` (preview.js-compatible settings) and `state`.
+Previews use a CPU software rasterizer on the same evaluated visible geometry and camera projection used by picking. Every image is square `resolution × resolution`, 8-bit RGBA with opaque alpha, saved raw through a temporary Image datablock that is removed afterwards. Pixels sample pixel centres with no anti-aliasing and no colour management. Pass results are keyed under `passes`; the response also contains `camera` and `state`.
 
 | Pass | Encoding and metadata |
 | --- | --- |
@@ -112,11 +140,11 @@ Previews use a CPU software rasterizer on the same evaluated visible geometry an
 - `{"plane": {"origin": [x, y, z], "normal": [x, y, z]}}` in world metres, or
 - `{"axis": "x" | "y" | "z", "value": number}` in world metres.
 
-Optional `keep` is `"negative"` (default) or `"positive"`. Signed side is `dot(point - origin, normal)`. `"negative"` keeps `side <= 0`; `"positive"` keeps `side >= 0`. The plane normal is normalized before use. The section result reports the normalized `plane`, `keep`, optional `axis`/`value`, `contour_segments`, world-space `contour_length_m`, drawn `contour_pixels` and `kept_pixels`. The preview clips triangles but does not cap the cut into a closed solid; contours are triangle-plane segments, not `spatial.section` loops with area and holes.
+Optional `keep` is `"negative"` (default) or `"positive"`. Signed side is `dot(point - origin, normal)`. `"negative"` keeps `side <= 0`; `"positive"` keeps `side >= 0`. The plane normal is normalized before use and stored with `keep` in the section state and section token, so changing plane or keep changes `section_token` and `token`. The section result reports the normalized `plane`, `keep`, optional `axis`/`value`, `contour_segments`, world-space `contour_length_m`, unique drawn `contour_pixels` and `kept_pixels`. `contour_pixels` counts unique final contour-coloured pixels, not line-sampling draw events. The preview clips triangles but does not cap the cut into a closed solid; contours are triangle-plane segments, not `spatial.section` loops with area and holes.
 
 ## One-shot visible picking
 
-`pick` and `box` are one-shot read-only queries over the evaluated visible geometry. They never change the scene, object/mesh selection flags, history or files, and they still work on modifier-generated geometry.
+`pick` and `box` are one-shot read-only queries over the evaluated visible geometry of ordinary preview states. They never change the scene, object/mesh selection flags, history or files, and they work on modifier-generated geometry. Section states reject them with `SECTION_PICK_UNSUPPORTED`.
 
 ### Point picking
 
@@ -144,9 +172,9 @@ The script rasterizes a depth buffer over that pixel region with the same camera
 
 Occlusion is evaluated per pixel, not by part bounding boxes: a hidden part contributes nothing behind a visible front part.
 
-## Semantic selection for existing commands
+## Exact semantic selection for existing commands
 
-`action: "selection"` is separate from one-shot `pick`/`box`. It accepts `state` and exactly one of `point` or `rect`, performs the same fresh-state check and visible pick, then returns existing-command-compatible selectors:
+`action: "selection"` is separate from one-shot `pick`/`box`. It accepts `state` from an ordinary preview and exactly one of `point` or `rect`, performs the same fresh-state check and visible pick, then returns existing-command-compatible selectors only if a region selector is proven exact:
 
 ```json
 {
@@ -156,7 +184,7 @@ Occlusion is evaluated per pixel, not by part bounding boxes: a hidden part cont
   "selections": [
     {
       "target": "front-block",
-      "selection": {"by": "region", "min": [...], "max": [...], "space": "world"},
+      "selection": {"by": "region", "min": [], "max": [], "space": "world"},
       "part": {"id": "front-block", "label": "Front Block", "name": "FrontBlock"},
       "polygons": {"count": 1, "samples": [3]}
     }
@@ -164,14 +192,15 @@ Occlusion is evaluated per pixel, not by part bounding boxes: a hidden part cont
 }
 ```
 
-Each `selections[]` entry can be passed directly to `bk select TARGET --selection JSON` or `scripts/edit.js` (`{"action": "preview", "target": ..., "selection": ...}`). `selection` is the world-space axis-aligned region bounding the visible base-mesh polygons with a `1e-6` m pad, so it selects the picked face's vertices, edges and face on unmodified meshes. `selections` is sorted by target ID. The script does not save or apply a selection itself.
+Each `selections[]` entry can be passed directly to `bk select TARGET --selection JSON` or `scripts/edit.js` (`{"action": "preview", "target": ..., "selection": ...}`). The script does not save or apply a selection itself.
 
-Semantic selection is deliberately narrower than one-shot picking:
+A candidate selector is an axis-aligned world region around the picked/visible base polygons with a `1e-6` m pad. Before returning it, the script evaluates the region on the base mesh exactly as `scripts/edit.js` does and compares the resulting vertex, edge and face sets against the visible base polygons, their vertices and their boundary edges:
 
-- If any visible picked part's evaluated mesh differs from its base mesh (modifiers such as Array/Subdivision/Boolean, shape keys or deformation), the script rejects the whole request with `UNMAPPABLE_BASE_SELECTION`. `error.details.parts` lists each part's ID, name, label, modifiers and `base_mesh_mappable: false`. One-shot `pick`/`box` still succeed on those parts. Apply/remove modifiers or edit the base mesh before creating a saved semantic selection.
+- All three sets must match exactly. If the region box would include any extra vertex, edge or face, or miss any expected one, the entire request returns `INEXACT_REGION_SELECTION`. `error.details.parts` lists each failing target with `expected` and `actual` counts, `bounds`, `differences` and `reason`. For example, a point in one triangle of an XZ square split into two triangles has a face bounding box covering the fourth corner, so the region would select 2 faces, 4 vertices and 5 edges instead of 1 face, 3 vertices and 3 edges, and is rejected.
+- If any visible picked part's evaluated mesh differs from its base mesh (modifiers such as Array/Subdivision/Boolean, shape keys or deformation), the script rejects the whole request with `UNMAPPABLE_BASE_SELECTION`. `error.details.parts` lists each part's ID, name, label, modifiers and `base_mesh_mappable: false`. One-shot `pick`/`box` still succeed on those parts.
 - Targets must obey `edit.js`: a unique non-empty string `bk_id` on the MESH part. Missing/non-string/unresolvable IDs return `INVALID_TARGET_ID`; duplicate IDs return `DUPLICATE_TARGET_ID`.
 - Background or empty rectangles return `EMPTY_SELECTION`.
-- The region selector is an axis-aligned box around visible base polygons, not an arbitrary face set; another vertex of the same part inside that box could be included. Supporting exact visible face subsets needs a future selector/command outside this first sample.
+- The region selector is an axis-aligned box, not an arbitrary face set. `selection` rejects approximate ranges and never treats them as exact edits.
 
 ## Verification
 
@@ -181,24 +210,26 @@ Semantic selection is deliberately narrower than one-shot picking:
 BK_BA=/path/to/ba tests/picking.sh
 ```
 
-The test creates an asymmetric occlusion fixture: `FrontBlock` (front, left, protruding) overlaps `BackPanel` (back, wider and taller) in the front orthographic view at 256 px. It verifies:
+The test creates an asymmetric occlusion fixture (`FrontBlock` front, left and protruding; `BackPanel` back, wider and taller) in a front orthographic view at 256 px and verifies:
 
-- All five passes, exact legend/background/normal/depth/section pixel values and expected opaque output.
+- Ordinary `id`, `depth`, `normal`, `silhouette` passes and separate section previews, exact legend/background/normal/depth pixels and opaque output.
 - Point picks hit `FrontBlock` in the overlap and `BackPanel` where the front part does not cover it, in orthographic and perspective cameras, with expected world point, normal and depth. Background and out-of-frame cases are checked.
-- Box counts exclude occluded back pixels (for example the front-only box selects 7,387 pixels and no `BackPanel`), and a mixed box reports 3,400 front plus 2,600 back visible pixels.
+- Box counts exclude occluded back pixels (the front-only box selects 7,387 pixels and no `BackPanel`; the mixed box reports 3,400 front plus 2,600 back visible pixels).
 - Baku's own `camera.project({exact: true, occlusion: true})` independently reports the same projected bounds and pixel counts; a CPU Cycles reference render also runs on the pinned runtime.
-- `selection` output round-trips through `scripts/edit.js` (`4` vertices, `4` edges, `1` face for the picked cube face), and selected box/point targets are consistent with occlusion.
+- Section state binding: `y = 0` negative and positive keeps produce different `section_token` and `token`, section states are non-pickable (`SECTION_PICK_UNSUPPORTED` for pick, box and selection), mixing section with ordinary passes is `INVALID_PARAMS`, and `contour_pixels` equals the unique orange pixel count in the PNG.
+- State integrity: editing `state.camera.clip_start` or `state.geometry.parts` returns `INVALID_STATE`.
+- Exact semantic selection: selectors on unmodified cube faces round-trip through `scripts/edit.js` (`4` vertices, `4` edges, `1` face); a point in one triangle of a two-triangle XZ plate hits face 0 in one-shot `pick` but `selection` returns `INEXACT_REGION_SELECTION` with expected 1 face/3 vertices/3 edges and actual 2 faces/4 vertices/5 edges.
 - `STALE_PICK` rejects changed camera view/framing at the same sequence, changed resolution, changed scene frame and an unsynced native script mesh edit, with the right `changed` category and unchanged tokens where expected.
 - A modifier fixture confirms one-shot `pick`/`box` work on Array-generated geometry while `selection` returns `UNMAPPABLE_BASE_SELECTION`; numeric target IDs are rejected for semantic selection.
 - Snapshot diffs show preview/pick/box/selection leave scene datablocks unchanged; temporary image datablocks are removed and repeated preview returns the same token.
 
-Observed on Baku 0.7.5 Linux x64 in the orb: the 256 px asymmetric fixture generated 24 triangles, silhouette 21,974 px (7,387 front, 14,587 back visible), section contour 16 segments / 2.16 m, and the generated default chair (10 evaluated visible parts, 10,892 triangles) ran five 256 px passes in about 1.1 s, a point pick in 0.16 s and a box in 0.47 s. Resolutions above 512 were not benchmarked; pass memory and time grow with `resolution²`.
+Observed on Baku 0.7.5 Linux x64 in the orb: the 256 px asymmetric fixture generated 24 triangles, silhouette 21,974 px (7,387 front, 14,587 back visible), section contour 16 segments / 2.16 m and 168 unique contour pixels. The two-triangle plate test confirms the exact-region rejection. The generated default chair (10 evaluated visible parts, 10,892 triangles) ran four 256 px ordinary passes plus a separate section pass in about 1.2 s total (0.82 s ordinary, 0.40 s section), a point pick in 0.16 s and a box in 0.47 s. Resolutions above 512 were not benchmarked; pass memory and time grow with `resolution²`.
 
-## Gaps for review and extension
+## Limitations
 
-- Scope is active-scene visible MESH only; curves/surfaces/text/metas/volumes/point clouds and other preview geometry types are excluded. Evaluated visibility follows the inspected depsgraph and `hide_render`, not render-only modifier visibility switches.
+- Only active-scene evaluated visible MESH geometry is supported; curves, surfaces, text, metas, volumes, point clouds, grease pencil and other preview geometry types are excluded. Evaluated visibility follows the inspected depsgraph and `hide_render`, not render-only modifier visibility switches.
 - Preview images are un-antialiased software pixel-centre samples. Depth is 8-bit grayscale normalized to the in-frame visible depth range, and normals are flat evaluated geometric normals. Shared triangle-edge ties are not specified.
-- Section views clip geometry and draw triangle-plane contour segments; they are not filled/capped solid sections or loop/area/perimeter measurements.
-- Semantic selection is a per-target world AABB region for base-mesh identity geometry. Exact visible face sets across modifiers, multiple targets in one selector, and saving/applying selection are deferred to the Rust/viewer side.
-- Custom camera clipping/shift beyond `preview.js` framing, animated camera objects/markers, lens distortion, batch multi-state previews and persistence of selection state are not implemented yet. State hashes are deterministic invalidation keys, not cryptographic authentication.
-- No Rust CLI command or Viewer integration is included; consumers call `scripts/picking.js`, retain `state`, and wire pass paths and selection results into their own UI/history.
+- Section previews are clipped cutaway views with depth-tested triangle-plane contour segments; they are not filled/capped solid sections or loop/area/perimeter measurements, and they are never pickable. Ordinary and section previews cannot be mixed in one state.
+- Semantic selection is a single per-target world AABB region for base-mesh identity geometry only. It supports only selections whose region box matches all selected base vertices, edges and faces exactly; modified/deformed geometry, arbitrary face subsets and multiple targets in one selector are rejected or unsupported, and the script does not persist or apply selections.
+- State tokens are deterministic non-cryptographic invalidation keys, not signatures. State validation checks internal state consistency and scene freshness; it does not record the latest diagnostic frame, so callers must pair a state with the diagnostic frame it came from.
+- Custom camera clipping or shift beyond `preview.js` framing, animated camera objects/markers, lens distortion, batch multi-state previews and very high resolutions are not supported or not verified. State hashes are computed over canonicalized values with 1e-9 numeric precision.

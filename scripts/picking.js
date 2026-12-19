@@ -9,26 +9,29 @@
 // action: "preview" | "pick" | "box" | "selection"
 // preview params: view, target, ortho_scale OR lens + distance, optional
 //   resolution (16..8192, default 1024), focus (string|number bk_id), passes
-//   (subset of id, depth, normal, silhouette, section; default all but
-//   section), out_dir (required when passes is non-empty), prefix (default
-//   "picking"), section ({plane:{origin,normal}|axis+value, keep:"negative"|
-//   "positive"} required for the section pass).
+//   (ordinary subset of id, depth, normal, silhouette; or section alone),
+//   out_dir (required when passes is non-empty), prefix (default "picking"),
+//   section ({plane:{origin,normal}|axis+value, keep:"negative"|"positive"}
+//   required and only allowed for the section pass).
 // pick params: state from preview, optional complete camera override
 //   (view,target,ortho_scale OR lens+distance,resolution?,focus?), point [x,y]
 //   in top-left continuous pixel coordinates.
 // box params: state, optional camera override, rect [x0,y0,x1,y1] top-left
 //   half-open pixel rectangle, sampled at pixel centres.
 // selection params: state, optional camera override, and either point or rect;
-//   returns one world region selector per visible base-mesh part compatible
-//   with scripts/edit.js / `bk select`. Modifier-deformed or otherwise
-//   non-identity evaluated meshes are rejected with UNMAPPABLE_BASE_SELECTION.
+//   returns world region selector(s) only when the region provably selects the
+//   exact picked/visible base faces, their edges and vertices, and is accepted
+//   by scripts/edit.js / `bk select`. Modifier-deformed geometry rejects with
+//   UNMAPPABLE_BASE_SELECTION; approximate region matches reject with
+//   INEXACT_REGION_SELECTION.
 //
-// Preview returns state {schema, token, frame, subframe, resolution,
-// projection_token, geometry_token, camera_token, camera, geometry}. Pick, box
-// and selection verify it before use and reject any frame/subframe,
-// resolution, projection/clip or evaluated-geometry change with STALE_PICK.
+// Preview returns state {schema, preview_kind, pickable, section,
+// section_token, token, frame, subframe, resolution, projection_token,
+// geometry_token, camera_token, camera, geometry}. Section previews are never
+// pickable and bind plane plus keep in their tokens. Pick, box and selection
+// verify state integrity and staleness before use.
 
-const STATE_SCHEMA = "bk-picking-state/1";
+const STATE_SCHEMA = "bk-picking-state/2";
 const PASS_NAMES = ["id", "depth", "normal", "silhouette", "section"];
 const ACTIONS = ["preview", "pick", "box", "selection"];
 const CAMERA_KEYS = ["view", "target", "ortho_scale", "lens", "distance", "resolution", "focus"];
@@ -137,6 +140,120 @@ function canonNum(value) {
 
 function canonVec(value) {
   return "[" + canonNum(value[0]) + "," + canonNum(value[1]) + "," + canonNum(value[2]) + "]";
+}
+
+const CAMERA_SETTING_KEYS = [
+  "view", "target", "mode", "camera_type", "location", "rotation_euler",
+  "ortho_scale", "lens_mm", "distance", "sensor_width_mm", "shift_x", "shift_y",
+  "clip_start", "clip_end", "resolution", "resolution_x", "resolution_y",
+  "frame_m", "pixels_per_meter", "focus",
+];
+const GEOMETRY_SUMMARY_KEYS = ["unit_scale_length", "focus", "parts", "triangles", "visible_objects"];
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function hasExactKeys(object, keys) {
+  if (!isObj(object)) return false;
+  const own = Object.keys(object);
+  if (own.length !== keys.length) return false;
+  for (const key of keys) {
+    if (!hasOwn(object, key)) return false;
+  }
+  return true;
+}
+
+function focusKeyForHash(focus) {
+  if (focus === null) return "null";
+  if (typeof focus === "string") return "s:" + focus;
+  return "n:" + canonNum(focus);
+}
+
+function canonicalCameraSettings(settings) {
+  if (!hasExactKeys(settings, CAMERA_SETTING_KEYS)) return null;
+  if (typeof settings.view !== "string" || typeof settings.mode !== "string" || typeof settings.camera_type !== "string") return null;
+  if (!isVec3(settings.target) || !isVec3(settings.location) || !isVec3(settings.rotation_euler)) return null;
+  if (settings.ortho_scale !== null && !isNum(settings.ortho_scale)) return null;
+  if (settings.lens_mm !== null && !isNum(settings.lens_mm)) return null;
+  for (const key of ["distance", "sensor_width_mm", "shift_x", "shift_y", "clip_start", "clip_end", "frame_m", "pixels_per_meter"]) {
+    if (!isNum(settings[key])) return null;
+  }
+  if (!(settings.clip_start > 0) || !(settings.clip_end > settings.clip_start)) return null;
+  if (!(settings.frame_m > 0) || !(settings.pixels_per_meter > 0)) return null;
+  for (const key of ["resolution", "resolution_x", "resolution_y"]) {
+    if (!Number.isInteger(settings[key]) || settings[key] < 1) return null;
+  }
+  if (settings.focus !== null && typeof settings.focus !== "string" && !isNum(settings.focus)) return null;
+  const numOrNull = (value) => (value === null ? null : canonNum(value));
+  return JSON.stringify([
+    settings.view,
+    settings.mode,
+    settings.camera_type,
+    canonVec(settings.target),
+    canonVec(settings.location),
+    canonVec(settings.rotation_euler),
+    numOrNull(settings.ortho_scale),
+    numOrNull(settings.lens_mm),
+    canonNum(settings.distance),
+    canonNum(settings.sensor_width_mm),
+    canonNum(settings.shift_x),
+    canonNum(settings.shift_y),
+    canonNum(settings.clip_start),
+    canonNum(settings.clip_end),
+    settings.resolution,
+    settings.resolution_x,
+    settings.resolution_y,
+    canonNum(settings.frame_m),
+    canonNum(settings.pixels_per_meter),
+    focusKeyForHash(settings.focus),
+  ]);
+}
+
+function canonicalGeometrySummary(geometry) {
+  if (!hasExactKeys(geometry, GEOMETRY_SUMMARY_KEYS)) return null;
+  if (!isNum(geometry.unit_scale_length) || !(geometry.unit_scale_length > 0)) return null;
+  if (geometry.focus !== null && typeof geometry.focus !== "string" && !isNum(geometry.focus)) return null;
+  if (!Number.isInteger(geometry.parts) || geometry.parts < 0) return null;
+  if (!Number.isInteger(geometry.triangles) || geometry.triangles < 0) return null;
+  if (!Array.isArray(geometry.visible_objects) || !geometry.visible_objects.every((name) => typeof name === "string")) return null;
+  return JSON.stringify([
+    canonNum(geometry.unit_scale_length),
+    focusKeyForHash(geometry.focus),
+    geometry.parts,
+    geometry.triangles,
+    geometry.visible_objects,
+  ]);
+}
+
+function canonicalSectionState(previewKind, pickable, section) {
+  if (previewKind === "geometry") {
+    if (pickable !== true || section !== null) return null;
+    return "geometry";
+  }
+  if (previewKind !== "section") return null;
+  if (pickable !== false || !isObj(section)) return null;
+  if (!hasExactKeys(section, ["plane", "keep"])) return null;
+  if (!hasExactKeys(section.plane, ["origin", "normal"])) return null;
+  if (!isVec3(section.plane.origin) || !isVec3(section.plane.normal)) return null;
+  const len = Math.sqrt(
+    section.plane.normal[0] * section.plane.normal[0] +
+    section.plane.normal[1] * section.plane.normal[1] +
+    section.plane.normal[2] * section.plane.normal[2]
+  );
+  if (!Number.isFinite(len) || Math.abs(len - 1) > 1e-5) return null;
+  if (section.keep !== "negative" && section.keep !== "positive") return null;
+  return JSON.stringify(["section", canonVec(section.plane.origin), canonVec(section.plane.normal), section.keep]);
+}
+
+function sectionStateFromInput(section) {
+  return {
+    plane: {
+      origin: [clean(section.origin[0]), clean(section.origin[1]), clean(section.origin[2])],
+      normal: [clean(section.normal[0]), clean(section.normal[1]), clean(section.normal[2])],
+    },
+    keep: section.keep,
+  };
 }
 
 function geometryFingerprint(coords, edgeVerts, loopVert, polyStart, polyTotal) {
@@ -352,6 +469,7 @@ function extractScene(camera) {
       loopVert: data.loopVert,
       triVerts: data.triVerts,
       triPoly: data.triPoly,
+      edgeVerts: data.edgeVerts,
       bounds: finite > 0 ? { min: [clean(minX), clean(minY), clean(minZ)], max: [clean(maxX), clean(maxY), clean(maxZ)] } : null,
     };
     parts.push(part);
@@ -622,7 +740,7 @@ function frameState() {
   return { frame, subframe: clean(subframe) };
 }
 
-function computeTokens(scene, cam) {
+function computeTokens(scene, cam, sectionInfo) {
   const frameInfo = frameState();
   const projectionParts = [
     "camera-v1",
@@ -662,11 +780,45 @@ function computeTokens(scene, cam) {
     );
   }
   const geometryToken = hashString(geoParts.join("|"));
-  const cameraToken = hashString([canonNum(frameInfo.frame), canonNum(frameInfo.subframe), String(cam.resolution), projectionToken].join("|"));
-  const token = hashString([STATE_SCHEMA, cameraToken, geometryToken].join("|"));
+
+  const stateSection = sectionInfo ? sectionStateFromInput(sectionInfo) : null;
+  const previewKind = sectionInfo ? "section" : "geometry";
+  const pickable = previewKind === "geometry";
+  const sectionCanon = canonicalSectionState(previewKind, pickable, stateSection);
+  if (sectionCanon === null) throw new Error("picking: invalid internal section state");
+  const sectionToken = hashString(sectionCanon);
+  const cameraCanon = canonicalCameraSettings(cam.settings);
+  if (cameraCanon === null) throw new Error("picking: invalid internal camera settings");
+  const cameraToken = hashString(JSON.stringify([
+    canonNum(frameInfo.frame),
+    canonNum(frameInfo.subframe),
+    String(cam.resolution),
+    projectionToken,
+    sectionToken,
+    hashString(cameraCanon),
+  ]));
+  const geometrySummary = {
+    unit_scale_length: scene.scale,
+    focus: scene.focus,
+    parts: scene.parts.length,
+    triangles: scene.totalTriangles,
+    visible_objects: scene.parts.map((part) => part.name),
+  };
+  const geometryCanon = canonicalGeometrySummary(geometrySummary);
+  if (geometryCanon === null) throw new Error("picking: invalid internal geometry summary");
+  const token = hashString(JSON.stringify([
+    STATE_SCHEMA,
+    cameraToken,
+    geometryToken,
+    hashString(geometryCanon),
+  ]));
   return {
     state: {
       schema: STATE_SCHEMA,
+      preview_kind: previewKind,
+      pickable,
+      section: stateSection,
+      section_token: sectionToken,
       token,
       frame: frameInfo.frame,
       subframe: frameInfo.subframe,
@@ -675,50 +827,80 @@ function computeTokens(scene, cam) {
       geometry_token: geometryToken,
       camera_token: cameraToken,
       camera: cam.settings,
-      geometry: {
-        unit_scale_length: scene.scale,
-        focus: scene.focus,
-        parts: scene.parts.length,
-        triangles: scene.totalTriangles,
-        visible_objects: scene.parts.map((part) => part.name),
-      },
+      geometry: geometrySummary,
     },
     frameInfo,
     projectionToken,
     geometryToken,
     cameraToken,
+    sectionToken,
   };
 }
 
 function validateStoredState(state, action) {
+  const invalid = (message, hint) => ({ error: errorResult(action, "INVALID_STATE", message, hint || "Pass the state object returned by preview unchanged") });
   if (!isObj(state)) {
-    return { error: errorResult(action, "INVALID_STATE", "state must be the object returned by action preview", "Run preview first and pass its state object unchanged") };
+    return invalid("state must be the object returned by action preview", "Run preview first and pass its state object unchanged");
   }
   if (state.schema !== STATE_SCHEMA) {
-    return { error: errorResult(action, "INVALID_STATE", "state schema must be " + JSON.stringify(STATE_SCHEMA), "Regenerate preview state with this script version") };
+    return invalid("state schema must be " + JSON.stringify(STATE_SCHEMA), "Regenerate preview state with this script version");
   }
   if (!Number.isInteger(state.frame) || !isNum(state.subframe) || !Number.isInteger(state.resolution) || state.resolution < 16 || state.resolution > 8192) {
-    return { error: errorResult(action, "INVALID_STATE", "state frame, subframe or resolution is malformed", "Pass the state object returned by preview unchanged") };
+    return invalid("state frame, subframe or resolution is malformed");
   }
-  for (const key of ["token", "projection_token", "geometry_token", "camera_token"]) {
+  for (const key of ["token", "section_token", "projection_token", "geometry_token", "camera_token"]) {
     if (typeof state[key] !== "string" || !/^[0-9a-f]{16}$/.test(state[key])) {
-      return { error: errorResult(action, "INVALID_STATE", "state." + key + " must be a 16-character lowercase hex token", "Pass the state object returned by preview unchanged") };
+      return invalid("state." + key + " must be a 16-character lowercase hex token");
     }
   }
-  if (!isObj(state.camera) || !isObj(state.geometry)) {
-    return { error: errorResult(action, "INVALID_STATE", "state.camera and state.geometry must be objects", "Pass the state object returned by preview unchanged") };
+  if (state.preview_kind !== "geometry" && state.preview_kind !== "section") {
+    return invalid("state.preview_kind must be 'geometry' or 'section'", "Regenerate preview state; do not edit state fields");
   }
-  const expectedToken = hashString([STATE_SCHEMA, state.camera_token, state.geometry_token].join("|"));
-  if (state.token !== expectedToken) {
-    return { error: errorResult(action, "INVALID_STATE", "state.token does not match its camera_token/geometry_token fields", "Do not edit picked state; regenerate it with preview") };
+  if (typeof state.pickable !== "boolean") {
+    return invalid("state.pickable must be a boolean", "Regenerate preview state; do not edit state fields");
   }
-  const expectedCameraToken = hashString([canonNum(state.frame), canonNum(state.subframe), String(state.resolution), state.projection_token].join("|"));
+  if (!hasOwn(state, "section")) {
+    return invalid("state.section is missing", "Regenerate preview state; do not edit state fields");
+  }
+  const sectionCanon = canonicalSectionState(state.preview_kind, state.pickable, state.section);
+  if (sectionCanon === null) {
+    return invalid("state.preview_kind, state.pickable or state.section is malformed", "Regenerate preview state; do not edit state fields");
+  }
+  const expectedSectionToken = hashString(sectionCanon);
+  if (state.section_token !== expectedSectionToken) {
+    return invalid("state.section fields do not match state.section_token", "Regenerate preview state; do not edit section fields");
+  }
+  const cameraCanon = canonicalCameraSettings(state.camera);
+  if (cameraCanon === null) {
+    return invalid("state.camera is malformed", "Regenerate preview state; do not edit camera fields");
+  }
+  const expectedCameraToken = hashString(JSON.stringify([
+    canonNum(state.frame),
+    canonNum(state.subframe),
+    String(state.resolution),
+    state.projection_token,
+    state.section_token,
+    hashString(cameraCanon),
+  ]));
   if (state.camera_token !== expectedCameraToken) {
-    return { error: errorResult(action, "INVALID_STATE", "state.camera_token does not match state.frame/subframe/resolution/projection_token", "Do not edit picked state; regenerate it with preview") };
+    return invalid("state.camera fields do not match state.camera_token", "Regenerate preview state; do not edit camera fields such as clip_start or clip_end");
+  }
+  const geometryCanon = canonicalGeometrySummary(state.geometry);
+  if (geometryCanon === null) {
+    return invalid("state.geometry is malformed", "Regenerate preview state; do not edit geometry fields");
+  }
+  const expectedToken = hashString(JSON.stringify([
+    STATE_SCHEMA,
+    state.camera_token,
+    state.geometry_token,
+    hashString(geometryCanon),
+  ]));
+  if (state.token !== expectedToken) {
+    return invalid("state.geometry fields or tokens do not match state.token", "Regenerate preview state; do not edit geometry fields or tokens");
   }
   const camInput = cameraInputFromStateCamera(state.camera);
   if (!camInput) {
-    return { error: errorResult(action, "INVALID_STATE", "state.camera cannot be reconstructed", "Regenerate preview state without editing state.camera") };
+    return invalid("state.camera cannot be reconstructed", "Regenerate preview state without editing state.camera");
   }
   return { cameraInput: camInput };
 }
@@ -736,6 +918,17 @@ function validatePickState(params, action) {
   }
   const stateInfo = validateStoredState(params.state, action);
   if (stateInfo.error) return { error: stateInfo.error };
+  if (params.state.preview_kind !== "geometry" || params.state.pickable !== true) {
+    return {
+      error: errorResult(
+        action,
+        "SECTION_PICK_UNSUPPORTED",
+        "section previews are not pickable",
+        "Render an ordinary preview without the section pass and pass that state to pick, box or selection; section views clip geometry and cannot share a pick state",
+        { preview_kind: params.state.preview_kind, pickable: params.state.pickable, section: params.state.section }
+      ),
+    };
+  }
   let camResult;
   if (cameraParamsProvided(params)) {
     camResult = buildCamera(params, action);
@@ -750,12 +943,13 @@ function validatePickState(params, action) {
     scene.error.read_only = true;
     return { error: scene.error };
   }
-  const current = computeTokens(scene, cam);
+  const current = computeTokens(scene, cam, null);
   const expected = params.state;
   const changed = [];
   if (expected.frame !== current.state.frame || canonNum(expected.subframe) !== canonNum(current.state.subframe)) changed.push("frame");
   if (expected.resolution !== current.state.resolution) changed.push("resolution");
   if (expected.projection_token !== current.projectionToken) changed.push("projection");
+  if (expected.section_token !== current.sectionToken) changed.push("section");
   if (expected.geometry_token !== current.geometryToken) changed.push("geometry");
   if (changed.length > 0) {
     return {
@@ -771,6 +965,7 @@ function validatePickState(params, action) {
             subframe: expected.subframe,
             resolution: expected.resolution,
             projection_token: expected.projection_token,
+            section_token: expected.section_token,
             geometry_token: expected.geometry_token,
           },
           current: {
@@ -778,6 +973,7 @@ function validatePickState(params, action) {
             subframe: current.state.subframe,
             resolution: current.state.resolution,
             projection_token: current.projectionToken,
+            section_token: current.sectionToken,
             geometry_token: current.geometryToken,
           },
         }
@@ -1183,6 +1379,7 @@ async function buildAndSavePass(name, scene, cam, buffers, legend, extra, outDir
       contourLength += bestLen;
     }
     let contourPixels = 0;
+    const contourSeen = new Uint8Array(width * height);
     const contourColor = [255, 136, 48];
     const tolerance = 1e-4 * Math.max(1.0, cam.distance);
     for (const seg of segments) {
@@ -1206,7 +1403,10 @@ async function buildAndSavePass(name, scene, cam, buffers, legend, extra, outDir
         const occluder = secBuffers.depth[idx];
         if (depth <= occluder + tolerance) {
           putRgba(rgba, width, height, x, y, contourColor[0] / 255, contourColor[1] / 255, contourColor[2] / 255);
-          contourPixels++;
+          if (!contourSeen[idx]) {
+            contourSeen[idx] = 1;
+            contourPixels++;
+          }
         }
       }
     }
@@ -1257,8 +1457,17 @@ async function actionPreview(params) {
     }
     passes = params.passes.slice();
   }
+  const hasSection = passes.indexOf("section") !== -1;
+  if (hasSection && passes.length > 1) {
+    return errorResult(
+      "preview",
+      "INVALID_PARAMS",
+      "the section pass must be requested alone and cannot be mixed with ordinary passes",
+      "Request passes:['section'] for a non-pickable section view, then request ordinary passes separately for a pickable state"
+    );
+  }
   let section = null;
-  if (passes.indexOf("section") !== -1) {
+  if (hasSection) {
     if (params.section === undefined || params.section === null) {
       return errorResult("preview", "INVALID_PARAMS", "the section pass requires params.section", "Pass section:{axis:'z',value:0.1} or section:{plane:{origin,normal}}");
     }
@@ -1266,7 +1475,7 @@ async function actionPreview(params) {
     if (sec.error) return sec.error;
     section = sec.section;
   } else if (params.section !== undefined && params.section !== null) {
-    return errorResult("preview", "INVALID_PARAMS", "section was supplied without requesting the section pass", "Add 'section' to passes or omit section");
+    return errorResult("preview", "INVALID_PARAMS", "section was supplied without requesting the section pass", "Request passes:['section'] with section, or omit section for ordinary previews");
   }
   let outDir = null;
   let prefix = "picking";
@@ -1292,10 +1501,10 @@ async function actionPreview(params) {
     scene.error.read_only = true;
     return scene.error;
   }
-  const tokens = computeTokens(scene, cam);
+  const tokens = computeTokens(scene, cam, section);
   const legend = assignLegendColors(scene.parts);
   let buffers = null;
-  if (passes.some((name) => name !== "section")) {
+  if (!hasSection && passes.length > 0) {
     buffers = makeBuffers(cam.resolution, cam.resolution, 0, 0);
     rasterizeScene(scene, cam, buffers, null);
   }
@@ -1619,6 +1828,128 @@ function polygonSetBounds(part, polygons) {
   };
 }
 
+
+function sameIndexList(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function listDifference(expected, actual) {
+  const expectedSet = new Set(expected);
+  const actualSet = new Set(actual);
+  const extra = actual.filter((value) => !expectedSet.has(value));
+  const missing = expected.filter((value) => !actualSet.has(value));
+  return {
+    extra_count: extra.length,
+    missing_count: missing.length,
+    extra_samples: extra.slice(0, 8),
+    missing_samples: missing.slice(0, 8),
+  };
+}
+
+function verifyExactRegionSelection(part, polygons, bounds) {
+  const EPSILON = 1e-9;
+  const nv = Math.floor(part.world.length / 3);
+  const selected = new Uint8Array(nv);
+  const actualVertices = [];
+  for (let i = 0; i < nv; i++) {
+    const x = part.world[3 * i], y = part.world[3 * i + 1], z = part.world[3 * i + 2];
+    if (
+      x >= bounds.min[0] - EPSILON && x <= bounds.max[0] + EPSILON &&
+      y >= bounds.min[1] - EPSILON && y <= bounds.max[1] + EPSILON &&
+      z >= bounds.min[2] - EPSILON && z <= bounds.max[2] + EPSILON
+    ) {
+      selected[i] = 1;
+      actualVertices.push(i);
+    }
+  }
+  const edgeVerts = part.edgeVerts;
+  const ne = Math.floor(edgeVerts.length / 2);
+  const actualEdges = [];
+  const edgeMap = new Map();
+  for (let ei = 0; ei < ne; ei++) {
+    const a = edgeVerts[2 * ei], b = edgeVerts[2 * ei + 1];
+    if (a < 0 || b < 0 || a >= nv || b >= nv) continue;
+    const key = edgeKey(a, b);
+    if (!edgeMap.has(key)) edgeMap.set(key, ei);
+    if (selected[a] && selected[b]) actualEdges.push(ei);
+  }
+  const nf = part.polyStart.length;
+  const actualFaces = [];
+  for (let fi = 0; fi < nf; fi++) {
+    const start = part.polyStart[fi];
+    const total = part.polyTotal[fi];
+    if (!(start >= 0 && total > 0 && start + total <= part.loopVert.length)) continue;
+    let inside = true;
+    for (let k = 0; k < total; k++) {
+      const vi = part.loopVert[start + k];
+      if (vi < 0 || vi >= nv || !selected[vi]) { inside = false; break; }
+    }
+    if (inside) actualFaces.push(fi);
+  }
+
+  const expectedVertexSet = new Set();
+  const expectedEdgeSet = new Set();
+  const expectedFaceSet = new Set();
+  let missingEdge = null;
+  for (const poly of polygons) {
+    const start = part.polyStart[poly];
+    const total = part.polyTotal[poly];
+    if (start === undefined || total === undefined || start < 0 || total <= 0 || start + total > part.loopVert.length) {
+      return { exact: false, reason: "invalid visible polygon index " + poly };
+    }
+    expectedFaceSet.add(poly);
+    for (let k = 0; k < total; k++) expectedVertexSet.add(part.loopVert[start + k]);
+    for (let k = 0; k < total; k++) {
+      const a = part.loopVert[start + k];
+      const b = part.loopVert[start + ((k + 1) % total)];
+      if (a === b) continue;
+      const ei = edgeMap.get(edgeKey(a, b));
+      if (ei === undefined) {
+        missingEdge = { polygon: poly, vertices: [a, b] };
+        break;
+      }
+      expectedEdgeSet.add(ei);
+    }
+    if (missingEdge) break;
+  }
+  const expectedVertices = Array.from(expectedVertexSet).sort((a, b) => a - b);
+  const expectedEdges = Array.from(expectedEdgeSet).sort((a, b) => a - b);
+  const expectedFaces = Array.from(expectedFaceSet).sort((a, b) => a - b);
+  const exact =
+    missingEdge === null &&
+    sameIndexList(actualVertices, expectedVertices) &&
+    sameIndexList(actualEdges, expectedEdges) &&
+    sameIndexList(actualFaces, expectedFaces);
+  if (exact) return { exact: true };
+  return {
+    exact: false,
+    details: {
+      expected: {
+        vertices: expectedVertices.length,
+        edges: expectedEdges.length,
+        faces: expectedFaces.length,
+      },
+      actual: {
+        vertices: actualVertices.length,
+        edges: actualEdges.length,
+        faces: actualFaces.length,
+      },
+      differences: {
+        vertices: listDifference(expectedVertices, actualVertices),
+        edges: listDifference(expectedEdges, actualEdges),
+        faces: listDifference(expectedFaces, actualFaces),
+      },
+      reason: missingEdge !== null
+        ? "a visible face boundary edge is missing from the base mesh edge list"
+        : "the world region box selects different base vertices, edges or faces than the visible polygons",
+    },
+  };
+}
+
 function actionSelection(params) {
   const unknown = checkKeys(params, ALLOWED_KEYS.selection, "selection", "for action selection", "selection");
   if (unknown) return unknown;
@@ -1686,6 +2017,7 @@ function actionSelection(params) {
   }
 
   const targetErrors = [];
+  const inexactErrors = [];
   const mapped = [];
   for (const item of selected) {
     const target = selectionTargetForPart(item.part);
@@ -1696,6 +2028,18 @@ function actionSelection(params) {
     const bounds = polygonSetBounds(item.part, item.polygons);
     if (!bounds) {
       targetErrors.push({ code: "EMPTY_SELECTION", message: "visible polygons on part '" + item.part.name + "' have no usable vertices", part: { id: item.part.id, name: item.part.name, label: item.part.label } });
+      continue;
+    }
+    const exactness = verifyExactRegionSelection(item.part, item.polygons, bounds);
+    if (!exactness.exact) {
+      const detail = exactness.details || { reason: exactness.reason };
+      inexactErrors.push({
+        target: target.target,
+        name: item.part.name,
+        label: item.part.label,
+        bounds: { min: bounds.min, max: bounds.max },
+        ...detail,
+      });
       continue;
     }
     mapped.push({
@@ -1716,6 +2060,16 @@ function actionSelection(params) {
       first.message,
       "Existing semantic selection targets need one unique nonempty string bk_id on the base-mesh MESH part",
       { parts: targetErrors },
+      { kind, ...source }
+    );
+  }
+  if (inexactErrors.length > 0) {
+    return errorResult(
+      "selection",
+      "INEXACT_REGION_SELECTION",
+      "the world region box does not exactly match the picked base faces, edges and vertices for part(s): " + inexactErrors.map((item) => item.name).join(", "),
+      "Use one-shot pick/box results, or choose a face set whose world region box selects exactly those base vertices, edges and faces; approximate region selections are rejected",
+      { parts: inexactErrors, reason: "region selection must match all selected faces, edges and vertices exactly" },
       { kind, ...source }
     );
   }
