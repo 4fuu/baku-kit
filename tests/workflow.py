@@ -61,6 +61,9 @@ def workflow(root):
     wide = parts(0.5)
     comparison = run('compare', 'original', 'wide', '--no-preset', '--view', 'front',
                      '--resolution', '128', '--samples', '1')['data']
+    for side, expected in [('left', initial), ('right', wide)]:
+        measured = comparison['measurements'][side]['parts']
+        assert {p['id'].split('/')[-1]: p for p in measured} == expected
     for key in ('left', 'right', 'overlay', 'difference'):
         assert Path(comparison['paths'][key]).is_file()
         assert (root / 'scenes/default/viewer' / frame()['comparison'][key]).is_file()
@@ -81,7 +84,15 @@ def workflow(root):
     run('sync')
     assert not frame()['glb']
     run('import', root / 'chair.glb')
-    assert parts(0.4).keys() == initial.keys()
+    imported = parts(0.4)
+    assert imported.keys() == initial.keys()
+    for key, original in initial.items():
+        assert imported[key]['parent'] == original['parent'], key
+        assert imported[key]['triangles'] == original['triangles'], key
+        if original['bounds']:
+            for end in ('min', 'max'):
+                for axis, value in enumerate(original['bounds'][end]):
+                    assert abs(imported[key]['bounds'][end][axis] - value) < 1e-5, key
 
 
 if __name__ == '__main__':
