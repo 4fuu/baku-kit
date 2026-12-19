@@ -38,7 +38,8 @@ S_EDGE="bkchair-edge-$$"
 S_VAR="bkchair-var-$$"
 S_GLB="bkchair-glb-$$"
 S_IMPORT="bkchair-import-$$"
-SESSIONS="$S_MAIN $S_REOPEN $S_EDGE $S_VAR $S_GLB $S_IMPORT"
+S_METRIC="bkchair-metric-$$"
+SESSIONS="$S_MAIN $S_REOPEN $S_EDGE $S_VAR $S_GLB $S_IMPORT $S_METRIC"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -118,7 +119,9 @@ for (const pair of [["object", D.objects], ["mesh", D.meshes], ["material", D.ma
     if (p.bk_id) bk_ids.push(pair[0] + ":" + item.name + ":" + p.bk_id);
   }
 }
+const unit = C.scene.unit_settings;
 return {
+  unit: { system: unit.system, scale_length: unit.scale_length },
   objects: objects, materials: materials, collections: collections, bk_ids: bk_ids,
   counts: { objects: D.objects.length, meshes: D.meshes.length, materials: D.materials.length }
 };
@@ -199,7 +202,8 @@ assert obs["BK_Chair_Backrest_Pivot"]["parent"] == "BK_Chair_Root"
 assert obs["BK_Chair_Backrest_Shell"]["parent"] == "BK_Chair_Backrest_Pivot"
 assert obs["BK_Chair_Backrest_Frame"]["parent"] == "BK_Chair_Backrest_Pivot"
 for n, role in roles.items():
-    assert obs[n]["props"]["bk_role"] == role and obs[n]["props"].get("bk_id") and obs[n]["props"].get("label"), n
+    assert obs[n]["props"]["bk_role"] == role and obs[n]["props"].get("bk_id") and obs[n]["props"].get("bk_label"), n
+    assert "label" not in obs[n]["props"], n
     if n not in ("BK_Chair_Root", "BK_Chair_Backrest_Pivot", "BK_Chair_Backrest_Shell", "BK_Chair_Backrest_Frame"):
         assert obs[n]["parent"] == "BK_Chair_Root", n
 ids = [x.split(":")[-1] for x in reopened["bk_ids"]]
@@ -225,6 +229,9 @@ assert obs["BK_Chair_Seat_Apron"]["slots"] == ["BK_Chair_Wood_Frame"]
 assert obs["BK_Chair_Leg_FL"]["slots"] == ["BK_Chair_Wood_Frame", "BK_Chair_Wood_Hardware"]
 assert set(obs["BK_Chair_Seat_Cushion"]["mat_faces"]) == {"0", "1"}
 assert obs["BK_Chair_Backrest_Shell"]["slots"] == ["BK_Chair_Wood_Upholstery", "BK_Chair_Wood_Hardware"]
+assert all("bk_label" in m["props"] and "label" not in m["props"] for m in reopened["materials"])
+assert "bk_label" in colls[0]["props"] and "label" not in colls[0]["props"]
+assert all("bk_label" in o["mesh_props"] and "label" not in o["mesh_props"] for o in reopened["objects"] if o["type"] == "MESH" and o["name"].startswith("BK_Chair_"))
 # Collision leaves the scene untouched.
 msg = err("collide_reopen.json")
 assert "refusing collision" in msg and "BK_Chair_Seat_Cushion" in msg, msg
@@ -433,13 +440,13 @@ assert ctype == b"JSON"
 gltf = json.loads(blob[20:20 + clen])
 nodes = {n["name"]: n for n in gltf["nodes"]}
 assert len(nodes) == 12 and len(gltf["meshes"]) == 10 and len(gltf["materials"]) == 3
-assert all(n.get("extras", {}).get("bk_id") and n.get("extras", {}).get("label") for n in gltf["nodes"])
+assert all(n.get("extras", {}).get("bk_id") and n.get("extras", {}).get("bk_label") and "label" not in n.get("extras", {}) for n in gltf["nodes"])
 idx = lambda name: next(i for i, n in enumerate(gltf["nodes"]) if n.get("name") == name)
 assert idx("BK_Chair_Backrest_Pivot") in nodes["BK_Chair_Root"]["children"]
 assert idx("BK_Chair_Backrest_Shell") in nodes["BK_Chair_Backrest_Pivot"]["children"]
 assert idx("BK_Chair_Backrest_Frame") in nodes["BK_Chair_Backrest_Pivot"]["children"]
 assert json.loads(nodes["BK_Chair_Root"]["extras"]["bk_params"])["seat_width"] == 0.46
-assert all("bk_id" in m.get("extras", {}) for m in gltf["materials"])
+assert all("bk_id" in m.get("extras", {}) and "bk_label" in m.get("extras", {}) and "label" not in m.get("extras", {}) for m in gltf["materials"])
 
 src, imp = res("glb_source.json"), res("glb_import.json")
 s, i = {o["name"]: o for o in src["objects"]}, {o["name"]: o for o in imp["objects"]}
@@ -467,6 +474,70 @@ if abs(mats_i["BK_Chair_Wood_Upholstery"]["sheen"] - mats_s["BK_Chair_Wood_Uphol
 if any(s[n]["vertices"] != i[n]["vertices"] for n in s if s[n]["type"] == "MESH"): losses.append("triangulation/seam splitting changes vertex counts")
 print("ok: GLB exports extras and restores hierarchy, params, slots, bounds and triangles")
 print("GLB losses: " + "; ".join(losses))
+PY
+
+# 7. Actual scripts/inspect.js integration in a metric scene (scale_length = 0.01).
+log "7. Inspector integration in metric scene (scale_length=0.01)"
+reset "$S_METRIC"
+"$BA" --session "$S_METRIC" script --json '{"code":"C.scene.unit_settings.system=\"METRIC\"; C.scene.unit_settings.scale_length=0.01; return true;"}' > /dev/null
+add_cube "$S_METRIC" '{"name":"Metric_Sentinel","location":[1.25,-0.8,0.35],"owner":"keep"}'
+probe "$S_METRIC" "$WORK/metric_before.json"
+build "$S_METRIC" '{"seat_width":0.40}' "$WORK/metric_build.json"
+probe "$S_METRIC" "$WORK/metric_after.json"
+"$BA" --session "$S_METRIC" script "$ROOT/scripts/inspect.js" > "$WORK/metric_inspect.json"
+probe "$S_METRIC" "$WORK/metric_after_inspect.json"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+def load(n):
+    with open(os.path.join(w, n)) as f: return json.load(f)
+def res(n):
+    d = load(n); assert "result" in d, (n, d); return d["result"]
+
+build = res("metric_build.json")
+assert abs(build["params"]["seat_width"] - 0.40) < 1e-9 and build["params"]["seat_height"] == 0.46
+before, after, after_inspect = res("metric_before.json"), res("metric_after.json"), res("metric_after_inspect.json")
+assert before["unit"]["system"] == "METRIC" and abs(before["unit"]["scale_length"] - 0.01) < 1e-9
+assert after["unit"] == before["unit"] and after_inspect["unit"] == before["unit"], "generator/inspector changed scene units"
+sb = {o["name"]: o for o in before["objects"]}["Metric_Sentinel"]
+sa = {o["name"]: o for o in after["objects"]}["Metric_Sentinel"]
+sai = {o["name"]: o for o in after_inspect["objects"]}["Metric_Sentinel"]
+assert sb == sa == sai, "unrelated sentinel changed"
+assert after["objects"] == after_inspect["objects"], "inspector mutated the scene"
+root = {o["name"]: o for o in after["objects"]}["BK_Chair_Root"]
+assert abs(root["props"]["bk_param_seat_width"] - 0.40) < 1e-6
+assert abs(json.loads(root["props"]["bk_params"])["seat_width"] - 0.40) < 1e-6
+
+raw = load("metric_inspect.json")
+assert raw.get("truncated") is False, raw
+insp = raw["result"]
+assert abs(insp["scale"] - 0.01) < 1e-6 and insp["complete"] is True
+assert insp["duplicate_ids"] == []
+parts = {p["name"]: p for p in insp["parts"]}
+assert len(parts) == 13, len(parts)
+cushion = parts["BK_Chair_Seat_Cushion"]
+assert cushion["id"] == "baku-kit/chair/v1/object/seat.cushion"
+assert cushion["label"] == "Seat Cushion", cushion["label"]
+assert cushion["parent"] == "baku-kit/chair/v1/object/root"
+c = cushion["bounds"]
+assert abs((c["max"][0] - c["min"][0]) - 0.40) < 1e-5, c
+assert abs(c["max"][0] + c["min"][0]) < 1e-5, c
+assert abs(c["max"][2] - 0.46) < 1e-5, c
+assert abs(c["min"][2] - 0.39) < 1e-5, c
+shell = parts["BK_Chair_Backrest_Shell"]
+assert shell["label"] == "Backrest Shell" and shell["parent"] == "baku-kit/chair/v1/object/backrest.pivot"
+assert parts["BK_Chair_Root"]["label"] == "Baku Chair"
+assert parts["BK_Chair_Backrest_Pivot"]["label"] == "Backrest Hinge"
+assert parts["Metric_Sentinel"]["label"] == "Metric_Sentinel"
+for name, part in parts.items():
+    if name == "Metric_Sentinel":
+        continue
+    assert part["evaluated"] is True, name
+    if part["type"] == "MESH":
+        for issue in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+            assert part["issues"][issue]["count"] == 0, (name, issue, part["issues"][issue])
+print("ok: actual inspector reads bk_label and reports 0.40 m width, 0.46 m seat height at scale_length=0.01 without mutation")
 PY
 
 log "PASS: chair generator tests passed"

@@ -442,7 +442,7 @@ function bkMakeMaterial(def) {
   }
 
   mat["bk_id"] = BK_ID_BASE + "/material/" + def.idSuffix;
-  mat["label"] = def.label;
+  mat["bk_label"] = def.label;
   mat["bk_role"] = def.role;
   mat["bk_preset"] = def.preset;
   return mat;
@@ -969,7 +969,7 @@ function bkAttachMeshObject(spec) {
   mesh.shade_smooth();
   mesh.update();
   mesh["bk_id"] = spec.meshBkId;
-  mesh["label"] = spec.label + " Mesh";
+  mesh["bk_label"] = spec.label + " Mesh";
   mesh["bk_object_id"] = spec.bkId;
 
   const ob = D.objects.new(spec.name, mesh);
@@ -978,7 +978,7 @@ function bkAttachMeshObject(spec) {
   ob.location = spec.location || [0, 0, 0];
   if (spec.rotation) ob.rotation_euler = spec.rotation;
   ob["bk_id"] = spec.bkId;
-  ob["label"] = spec.label;
+  ob["bk_label"] = spec.label;
   ob["bk_role"] = spec.role;
   if (spec.extraProps) {
     const extraKeys = Object.keys(spec.extraProps);
@@ -1032,7 +1032,6 @@ function bkBuild(rawParams) {
         { name: "BK_Chair_Stretcher_L", suffix: "stretcher.l" },
         { name: "BK_Chair_Stretcher_R", suffix: "stretcher.r" }
       ];
-  const legNames = legInventory.map((item) => item.name);
   const baseParts = [
     { name: NAME.cushion, suffix: "seat.cushion" },
     { name: NAME.apron, suffix: "seat.apron" },
@@ -1048,11 +1047,7 @@ function bkBuild(rawParams) {
   const ids = [
     BK_ID_BASE + "/collection/chair",
     BK_ID_BASE + "/object/root",
-    BK_ID_BASE + "/object/seat.cushion",
-    BK_ID_BASE + "/object/seat.apron",
-    BK_ID_BASE + "/object/backrest.pivot",
-    BK_ID_BASE + "/object/backrest.shell",
-    BK_ID_BASE + "/object/backrest.frame"
+    BK_ID_BASE + "/object/backrest.pivot"
   ];
   for (const part of baseParts) {
     ids.push(BK_ID_BASE + "/object/" + part.suffix);
@@ -1077,10 +1072,23 @@ function bkBuild(rawParams) {
   const matHardware = matsByKey.hardware;
   const allMaterials = [matFrame, matUpholstery, matHardware];
 
+  const unitSettings = C.scene.unit_settings;
+  let worldScale = 1;
+  if (
+    unitSettings !== null &&
+    unitSettings !== undefined &&
+    unitSettings.system === "METRIC" &&
+    bkIsFiniteNumber(unitSettings.scale_length) &&
+    unitSettings.scale_length > 0
+  ) {
+    worldScale = unitSettings.scale_length;
+  }
+  const rootScale = 1 / worldScale;
+
   // Collection.
   const collection = D.collections.new(NAME.collection);
   collection["bk_id"] = BK_ID_BASE + "/collection/chair";
-  collection["label"] = "Baku Chair";
+  collection["bk_label"] = "Baku Chair";
   collection["bk_preset"] = p.material;
   collection["bk_leg_style"] = p.leg_style;
   C.scene.collection.children.link(collection);
@@ -1091,8 +1099,9 @@ function bkBuild(rawParams) {
   root.empty_display_type = "PLAIN_AXES";
   root.empty_display_size = 0.12;
   root.location = [0, 0, 0];
+  root.scale = [rootScale, rootScale, rootScale];
   root["bk_id"] = BK_ID_BASE + "/object/root";
-  root["label"] = "Baku Chair";
+  root["bk_label"] = "Baku Chair";
   root["bk_role"] = "root";
   root["bk_kind"] = "chair";
   root["bk_generator"] = BK_GENERATOR;
@@ -1315,7 +1324,7 @@ function bkBuild(rawParams) {
   pivot.location = [0, hingeY, hingeZ];
   pivot.rotation_euler = [-angleRad, 0, 0];
   pivot["bk_id"] = BK_ID_BASE + "/object/backrest.pivot";
-  pivot["label"] = "Backrest Hinge";
+  pivot["bk_label"] = "Backrest Hinge";
   pivot["bk_role"] = "backrest.pivot";
   createdObjects.push({
     name: NAME.pivot,
