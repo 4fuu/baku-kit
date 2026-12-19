@@ -1,6 +1,6 @@
 # Controlled studio capture and material comparison
 
-Phase 3 rendering starts with one controlled, reproducible product close-up of the reopened final GLB and one same-lighting material comparison. `scripts/studio.js` is the Baku-side capture; `src/studio.rs` is the Rust orchestration and evidence writer. The capture runs on real standalone Baku 0.7.5 CPU and needs no user Node dependency. This sample intentionally ships one locked rig, one controlled material pair, raw GLB fidelity checks, backface-culling handling and target visibility/contribution proofs; the full render list (extra views, lens/DOF presets, HDRI, transparent backgrounds, batches and turntables) is deferred until review.
+Phase 3 rendering starts with one controlled, reproducible product close-up of the reopened final GLB and one same-lighting material comparison. `scripts/studio.js` is the Baku-side capture; `src/studio.rs` is the Rust orchestration and evidence writer. The capture runs on real standalone Baku 0.7.5 CPU and needs no user Node dependency. This sample intentionally ships one locked rig, one controlled material pair, raw GLB fidelity checks, backface-culling handling and target visibility/contribution proofs; this `bk.studio/1` product contract and its seven files under `renders/` stay fixed. The callable general renderer (`bk studio`, with extra views, lens/DOF, lighting presets, HDRI, transparent backgrounds, batches and turntables) is documented separately in [render.md](render.md) and writes its own `bk.studio.render/1` outputs under `<out>/<mode>/`.
 
 The product defaults are a normalized isometric `(1,-1,1)` view at `1024 × 1024`, 16 samples and seed `20261219`. The opaque-only policy rejects targets and visible scene materials that are transparent, cut out/clipped or transmissive, because their appearance cannot be proved from the opaque studio comparison.
 
@@ -27,6 +27,8 @@ let report = studio::render_product(
 ```
 
 Product wiring should pass `None` for resolution, samples and seed to use those fixed defaults. The optional fields remain available for small fixture captures in tests.
+
+The same module also exports the general callable renderer (`StudioArgs`, `StudioRenderRequest`, `render_studio`, `run_studio`) without changing `render_product` or the `bk.studio/1` evidence contract. Its CLI wiring, parameters, evidence and tests are documented in [render.md](render.md).
 
 `render_product`:
 
@@ -186,11 +188,11 @@ Measured on this Linux x64 orb with Baku `0.7.5 (9664773 2026-12-18)`, 2 vCPU, n
 
 - Default 1024 px / 16-sample main fixture: target `shell`, bounds `0.04 × 0.06 × 0.08 m`, 188 triangles; visible mask `187,016` pixels (`17.84%`), bbox `[295, 218, 710, 789]`, A/B changed `187,762` pixels, control SHA-256 exactly equal to A; source GLB, fixture directory and reopened scene restored unchanged.
 - Zero-slot target fixture at 128 px: target `bare` with no material slots restored to zero slots, temporary mesh copy removed, mask `5,339` pixels, bbox `[21, 22, 106, 113]`, A/B changed `5,918` pixels, all material and mask thresholds passed, source unchanged.
-- `tests/studio.sh` covers all seven sections, real Baku captures and negative guards in about 55 seconds including the 1024 px case. Rust module checked with temporary `pub mod studio;` wiring: `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed and `cargo test --locked studio` passed all 10 tests.
+- `tests/studio.sh` covers all seven sections, real Baku captures and negative guards in about 55 seconds including the 1024 px case. Rust module checked with temporary `pub mod studio;` wiring: `cargo fmt --check` passed, `cargo clippy --locked --all-targets -- -D warnings` passed and `cargo test --locked studio` passed all 15 studio tests (10 product/helper tests plus 5 general-renderer tests); general-renderer end-to-end coverage is in `tests/render_studio.sh` and [render.md](render.md).
 
 ## Current limits and deferred work
 
-- This is the minimal review sample: one locked camera/lighting rig and one fixed material pair. Additional view presets, focal lengths, depth of field, HDRI, transparent backgrounds, batch renders and turntables are not implemented yet. It does not approve a product delivery profile or the full render list; those await review.
+- This product API remains the fixed minimal evidence sample: one locked camera/lighting rig, one fixed material pair and seven `renders/` files. Additional views, focal lengths, depth of field, HDRI, transparent backgrounds, batch renders and turntables are implemented by the separate general renderer in [render.md](render.md); they do not alter this product contract. It does not approve a product delivery profile or the full render list; those await review.
 - The opaque-only policy covers materials actually used by visible mesh polygons and raw GLB material metadata. It rejects transparent/cutout/transmissive targets and visible occluders rather than attempting to validate them. The target-removed contribution pass and isolated target mask are implemented for opaque scenes.
 - Raw GLB fidelity is deliberately strict: external dependency URIs, instancing, skinning, active-node animation, morph targets/weights, non-TRIANGLES geometry and compressed primitives are rejected instead of approximated. The importer must preserve the raw contract; a mismatch fails with `GLB_CONTRACT_MISMATCH` or a fidelity error rather than being repaired.
 - The Rust wrapper is not wired into `src/main.rs`, the `bk` CLI or `src/delivery` here; that shared wiring is owned by the CLI/delivery change. Its module compiles and was verified end-to-end through temporary scratch wiring.

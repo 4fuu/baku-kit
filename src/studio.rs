@@ -39,6 +39,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod render;
+#[allow(unused_imports)]
+pub use render::{
+    render_studio, run_studio, StudioArgs, StudioLighting, StudioMode, StudioRenderRequest,
+    StudioView, STUDIO_RENDER_SCHEMA,
+};
+
 pub const STUDIO_SCHEMA: &str = "bk.studio/1";
 const STUDIO_CAPTURE_SCHEMA: &str = "bk.studio.capture/1";
 const STUDIO_LOCKED_SCHEMA: &str = "bk.studio.locked/1";
