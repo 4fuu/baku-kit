@@ -1070,6 +1070,14 @@ function collisionOccupancy(bounds, measured, gridN) {
   return { rays: rays, hits: hits, distances: distances, fingerprint: hashStrings(keys) };
 }
 
+function collisionRatio(numerator, denominator) {
+  return denominator > 0 ? clean(numerator / denominator) : null;
+}
+
+function collisionRatioWithin(ratio, applicable, threshold) {
+  return !applicable || (ratio !== null && ratio <= threshold + 1e-12);
+}
+
 function compareCollisionOccupancy(sourcePart, artifactPart, sourceOcc, artifactOcc, threshold, depthToleranceM) {
   const total = sourceOcc.rays.length;
   let sourceHits = 0;
@@ -1089,18 +1097,35 @@ function compareCollisionOccupancy(sourcePart, artifactPart, sourceOcc, artifact
     }
   }
   const holeRays = total - sourceHits;
-  const mismatchRatio = total > 0 ? (solidMisses + holeFalseHits) / total : 0;
-  const holeFalseHitRatio = total > 0 ? holeFalseHits / total : 0;
-  const solidMissRatio = total > 0 ? solidMisses / total : 0;
-  const depthMismatchRatio = total > 0 ? depthMismatches / total : 0;
-  const passed = mismatchRatio <= threshold && holeFalseHitRatio <= threshold &&
-    solidMissRatio <= threshold && depthMismatchRatio <= threshold;
+  const commonHits = sourceHits - solidMisses;
+  const mismatchRatio = collisionRatio(solidMisses + holeFalseHits, total);
+  const holeFalseHitRatio = collisionRatio(holeFalseHits, holeRays);
+  const solidMissRatio = collisionRatio(solidMisses, sourceHits);
+  const depthMismatchRatio = collisionRatio(depthMismatches, commonHits);
+  const applicable = {
+    mismatch: total > 0,
+    hole_false_hit: holeRays > 0,
+    solid_miss: sourceHits > 0,
+    depth_mismatch: commonHits > 0,
+  };
+  const unprovenReasons = [];
+  if (total <= 0) unprovenReasons.push("no_rays");
+  if (sourceHits <= 0) unprovenReasons.push("no_solid_rays");
+  if (commonHits <= 0) unprovenReasons.push("no_common_hits");
+  const proven = unprovenReasons.length === 0;
+  const passed = proven &&
+    collisionRatioWithin(mismatchRatio, applicable.mismatch, threshold) &&
+    collisionRatioWithin(holeFalseHitRatio, applicable.hole_false_hit, threshold) &&
+    collisionRatioWithin(solidMissRatio, applicable.solid_miss, threshold) &&
+    collisionRatioWithin(depthMismatchRatio, applicable.depth_mismatch, threshold);
   return {
     source_id: sourcePart.id,
     output_id: artifactPart.id,
     source_name: sourcePart.name,
     output_name: artifactPart.name,
     type: sourcePart.type,
+    source_triangles: sourcePart.triangles,
+    artifact_triangles: artifactPart.triangles,
     ray_grid: COLLISION_RAY_GRID,
     axes: ["X", "Y", "Z"],
     rays: total,
@@ -1108,14 +1133,23 @@ function compareCollisionOccupancy(sourcePart, artifactPart, sourceOcc, artifact
     artifact_hits: artifactHits,
     solid_rays: sourceHits,
     hole_rays: holeRays,
+    common_hits: commonHits,
     solid_misses: solidMisses,
     hole_false_hits: holeFalseHits,
     depth_mismatches: depthMismatches,
     depth_tolerance_m: clean(depthToleranceM),
-    mismatch_ratio: clean(mismatchRatio),
-    hole_false_hit_ratio: clean(holeFalseHitRatio),
-    solid_miss_ratio: clean(solidMissRatio),
-    depth_mismatch_ratio: clean(depthMismatchRatio),
+    mismatch_denominator: total,
+    hole_false_hit_denominator: holeRays,
+    solid_miss_denominator: sourceHits,
+    depth_mismatch_denominator: commonHits,
+    mismatch_ratio: mismatchRatio,
+    hole_false_hit_ratio: holeFalseHitRatio,
+    solid_miss_ratio: solidMissRatio,
+    depth_mismatch_ratio: depthMismatchRatio,
+    applicable: applicable,
+    proven: proven,
+    proof_status: proven ? "proven" : unprovenReasons[0],
+    unproven_reasons: unprovenReasons,
     tolerance_ratio: threshold,
     source_occupancy_fingerprint: sourceOcc.fingerprint,
     artifact_occupancy_fingerprint: artifactOcc.fingerprint,
@@ -1201,6 +1235,96 @@ function zeroSurfaceDirection(samples) {
     vertex_samples: samples.vertex_samples,
     interior_samples: samples.interior_samples,
   };
+}
+
+function ratioNullableEqual(actual, expected) {
+  if (expected === null) return actual === null;
+  return finiteNumber(actual) && Math.abs(actual - expected) <= 1e-12;
+}
+
+function collisionPartCountCheck(entry, threshold, label, multiPart) {
+  const errors = [];
+  const push = (message) => errors.push((label || "collision_hit") + ": " + message);
+  const intFields = [
+    "rays", "source_hits", "artifact_hits", "solid_rays", "hole_rays", "common_hits",
+    "solid_misses", "hole_false_hits", "depth_mismatches",
+    "mismatch_denominator", "hole_false_hit_denominator", "solid_miss_denominator",
+    "depth_mismatch_denominator",
+  ];
+  for (const field of intFields) {
+    if (!Number.isInteger(entry[field]) || entry[field] < 0) {
+      push(field + " must be a non-negative integer");
+    }
+  }
+  if (errors.length > 0) return { errors: errors, computedPass: false, proven: false };
+  if (!multiPart && entry.rays !== 3 * COLLISION_RAY_GRID * COLLISION_RAY_GRID) {
+    push("rays must equal 3 * grid^2 for a mesh part");
+  }
+  if (multiPart && entry.rays % (3 * COLLISION_RAY_GRID * COLLISION_RAY_GRID) !== 0) {
+    push("summary rays must be a sum of full per-part ray grids");
+  }
+  if (entry.source_hits + entry.hole_rays !== entry.rays) push("source_hits + hole_rays must equal rays");
+  if (entry.solid_rays !== entry.source_hits) push("solid_rays must equal source_hits");
+  if (entry.solid_misses > entry.solid_rays) push("solid_misses cannot exceed solid_rays");
+  if (entry.hole_false_hits > entry.hole_rays) push("hole_false_hits cannot exceed hole_rays");
+  if (entry.common_hits !== entry.solid_rays - entry.solid_misses) {
+    push("common_hits must equal solid_rays - solid_misses");
+  }
+  if (entry.artifact_hits !== entry.common_hits + entry.hole_false_hits) {
+    push("artifact_hits must equal common_hits + hole_false_hits");
+  }
+  if (entry.depth_mismatches > entry.common_hits) push("depth_mismatches cannot exceed common_hits");
+  if (entry.mismatch_denominator !== entry.rays) push("mismatch_denominator must equal rays");
+  if (entry.hole_false_hit_denominator !== entry.hole_rays) {
+    push("hole_false_hit_denominator must equal hole_rays");
+  }
+  if (entry.solid_miss_denominator !== entry.solid_rays) {
+    push("solid_miss_denominator must equal solid_rays");
+  }
+  if (entry.depth_mismatch_denominator !== entry.common_hits) {
+    push("depth_mismatch_denominator must equal common_hits");
+  }
+  const expectedRatios = {
+    mismatch: collisionRatio(entry.solid_misses + entry.hole_false_hits, entry.rays),
+    hole_false_hit: collisionRatio(entry.hole_false_hits, entry.hole_rays),
+    solid_miss: collisionRatio(entry.solid_misses, entry.solid_rays),
+    depth_mismatch: collisionRatio(entry.depth_mismatches, entry.common_hits),
+  };
+  if (!ratioNullableEqual(entry.mismatch_ratio, expectedRatios.mismatch)) {
+    push("mismatch_ratio does not equal (solid_misses + hole_false_hits) / rays");
+  }
+  if (!ratioNullableEqual(entry.hole_false_hit_ratio, expectedRatios.hole_false_hit)) {
+    push("hole_false_hit_ratio does not equal hole_false_hits / hole_rays");
+  }
+  if (!ratioNullableEqual(entry.solid_miss_ratio, expectedRatios.solid_miss)) {
+    push("solid_miss_ratio does not equal solid_misses / solid_rays");
+  }
+  if (!ratioNullableEqual(entry.depth_mismatch_ratio, expectedRatios.depth_mismatch)) {
+    push("depth_mismatch_ratio does not equal depth_mismatches / (solid_rays - solid_misses)");
+  }
+  const expectedApplicable = {
+    mismatch: entry.rays > 0,
+    hole_false_hit: entry.hole_rays > 0,
+    solid_miss: entry.solid_rays > 0,
+    depth_mismatch: entry.common_hits > 0,
+  };
+  if (!isObject(entry.applicable)) {
+    push("applicable must be an object");
+  } else {
+    for (const key of Object.keys(expectedApplicable)) {
+      if (entry.applicable[key] !== expectedApplicable[key]) {
+        push("applicable." + key + " is inconsistent with its denominator");
+      }
+    }
+  }
+  const proven = entry.rays > 0 && entry.solid_rays > 0 && entry.common_hits > 0;
+  if (entry.proven !== proven) push("proven must be true only with rays, solid_rays and common_hits");
+  const computedPass = proven &&
+    collisionRatioWithin(expectedRatios.mismatch, expectedApplicable.mismatch, threshold) &&
+    collisionRatioWithin(expectedRatios.hole_false_hit, expectedApplicable.hole_false_hit, threshold) &&
+    collisionRatioWithin(expectedRatios.solid_miss, expectedApplicable.solid_miss, threshold) &&
+    collisionRatioWithin(expectedRatios.depth_mismatch, expectedApplicable.depth_mismatch, threshold);
+  return { errors: errors, computedPass: computedPass, proven: proven, ratios: expectedRatios };
 }
 
 function collisionScope() {
@@ -2365,12 +2489,34 @@ async function runDerive(raw) {
         totalDepthMismatches += partCheck.depth_mismatches;
         if (!partCheck.passed) hitPassed = false;
       }
+      const totalHoleRays = totalRays - totalSourceHits;
+      const totalCommonHits = totalSourceHits - totalSolidMisses;
+      const threshold = parameterValues.max_collision_hit_mismatch_ratio;
+      const mismatchRatio = collisionRatio(totalSolidMisses + totalHoleFalseHits, totalRays);
+      const holeFalseHitRatio = collisionRatio(totalHoleFalseHits, totalHoleRays);
+      const solidMissRatio = collisionRatio(totalSolidMisses, totalSourceHits);
+      const depthMismatchRatio = collisionRatio(totalDepthMismatches, totalCommonHits);
+      const applicable = {
+        mismatch: totalRays > 0,
+        hole_false_hit: totalHoleRays > 0,
+        solid_miss: totalSourceHits > 0,
+        depth_mismatch: totalCommonHits > 0,
+      };
+      const unprovenReasons = [];
+      if (totalRays <= 0) unprovenReasons.push("no_rays");
+      if (totalSourceHits <= 0) unprovenReasons.push("no_solid_rays");
+      if (totalCommonHits <= 0) unprovenReasons.push("no_common_hits");
+      const proven = unprovenReasons.length === 0;
+      const ratiosOk = collisionRatioWithin(mismatchRatio, applicable.mismatch, threshold) &&
+        collisionRatioWithin(holeFalseHitRatio, applicable.hole_false_hit, threshold) &&
+        collisionRatioWithin(solidMissRatio, applicable.solid_miss, threshold) &&
+        collisionRatioWithin(depthMismatchRatio, applicable.depth_mismatch, threshold);
       collisionHit = {
         method: "axis_ray_triangle_hit_comparison",
         promise: COLLISION_PROMISE,
         grid_resolution: COLLISION_RAY_GRID,
         axes: ["X", "Y", "Z"],
-        tolerance_ratio: parameterValues.max_collision_hit_mismatch_ratio,
+        tolerance_ratio: threshold,
         depth_tolerance_basis: "max_surface_error_ratio times each part's own diagonal",
         parts: hitParts,
         totals: {
@@ -2378,19 +2524,34 @@ async function runDerive(raw) {
           source_hits: totalSourceHits,
           artifact_hits: totalArtifactHits,
           solid_rays: totalSourceHits,
-          hole_rays: totalRays - totalSourceHits,
+          hole_rays: totalHoleRays,
+          common_hits: totalCommonHits,
           solid_misses: totalSolidMisses,
           hole_false_hits: totalHoleFalseHits,
           depth_mismatches: totalDepthMismatches,
         },
-        mismatch_ratio: totalRays > 0 ? clean((totalSolidMisses + totalHoleFalseHits) / totalRays) : 0,
-        hole_false_hit_ratio: totalRays > 0 ? clean(totalHoleFalseHits / totalRays) : 0,
-        solid_miss_ratio: totalRays > 0 ? clean(totalSolidMisses / totalRays) : 0,
-        depth_mismatch_ratio: totalRays > 0 ? clean(totalDepthMismatches / totalRays) : 0,
-        passed: hitPassed,
-        notes: "Per-part ray hit/miss comparison separate from part coverage; static simplified triangle mesh candidate only, no solid/watertight/convex/rigid-body promise.",
+        denominators: {
+          mismatch: totalRays,
+          hole_false_hit: totalHoleRays,
+          solid_miss: totalSourceHits,
+          depth_mismatch: totalCommonHits,
+        },
+        mismatch_denominator: totalRays,
+        hole_false_hit_denominator: totalHoleRays,
+        solid_miss_denominator: totalSourceHits,
+        depth_mismatch_denominator: totalCommonHits,
+        mismatch_ratio: mismatchRatio,
+        hole_false_hit_ratio: holeFalseHitRatio,
+        solid_miss_ratio: solidMissRatio,
+        depth_mismatch_ratio: depthMismatchRatio,
+        applicable: applicable,
+        proven: proven,
+        proof_status: proven ? "proven" : unprovenReasons[0],
+        unproven_reasons: unprovenReasons,
+        passed: hitPassed && proven && ratiosOk,
+        notes: "Per-part ray hit/miss comparison separate from part coverage; static simplified triangle mesh candidate only, no solid/watertight/convex/rigid-body promise. Ratios use class denominators; null means that class has no samples, and collision is unproven without solid rays and common hits.",
       };
-      collisionHitOk = hitPassed;
+      collisionHitOk = collisionHit.passed;
     }
     const checks = {
       supported_content: true,
@@ -2779,25 +2940,106 @@ function requireExpectedShape(expected, kind) {
       const hit = expected.measurements && expected.measurements.collision_hit;
       if (!isObject(hit) || hit.method !== "axis_ray_triangle_hit_comparison" ||
           hit.promise !== COLLISION_PROMISE || hit.grid_resolution !== COLLISION_RAY_GRID ||
-          hit.passed !== true || !Array.isArray(hit.parts)) {
+          hit.passed !== true || !Array.isArray(hit.parts) || !isObject(hit.totals)) {
         fail("expected.measurements.collision_hit is missing or not passed");
       } else if (isObject(p)) {
         if (hit.tolerance_ratio !== p.max_collision_hit_mismatch_ratio) {
           fail("expected collision_hit tolerance does not match parameters");
         }
+        const threshold = p.max_collision_hit_mismatch_ratio;
+        const meshSourceIds = source.parts.filter((part) => part.type === "MESH").map((part) => part.id);
+        const seenHitIds = new Set();
+        const totals = {
+          rays: 0, source_hits: 0, artifact_hits: 0, solid_rays: 0, hole_rays: 0,
+          common_hits: 0, solid_misses: 0, hole_false_hits: 0, depth_mismatches: 0,
+        };
         for (const hitPart of hit.parts) {
           if (!isObject(hitPart) || typeof hitPart.source_id !== "string" ||
               typeof hitPart.source_occupancy_fingerprint !== "string" ||
               typeof hitPart.artifact_occupancy_fingerprint !== "string" ||
-              hitPart.passed !== true || hitPart.rays !== 3 * COLLISION_RAY_GRID * COLLISION_RAY_GRID) {
+              hitPart.passed !== true) {
             fail("expected collision_hit part entry is invalid for " + (isObject(hitPart) ? String(hitPart.source_id) : "?"));
             continue;
           }
-          if (!finiteNumber(hitPart.mismatch_ratio) || hitPart.mismatch_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
-              !finiteNumber(hitPart.hole_false_hit_ratio) || hitPart.hole_false_hit_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
-              !finiteNumber(hitPart.solid_miss_ratio) || hitPart.solid_miss_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
-              !finiteNumber(hitPart.depth_mismatch_ratio) || hitPart.depth_mismatch_ratio > p.max_collision_hit_mismatch_ratio + 1e-12) {
-            fail("expected collision_hit part ratios exceed tolerance for " + hitPart.source_id);
+          if (seenHitIds.has(hitPart.source_id)) fail("expected collision_hit has duplicate part " + hitPart.source_id);
+          seenHitIds.add(hitPart.source_id);
+          const countCheck = collisionPartCountCheck(hitPart, threshold, "hit part " + hitPart.source_id, false);
+          for (const message of countCheck.errors) fail("expected " + message);
+          if (!countCheck.computedPass) {
+            fail("expected collision_hit part " + hitPart.source_id + " counts are unproven or exceed tolerance");
+          }
+          if (hitPart.proof_status !== undefined && hitPart.proof_status !== "proven") {
+            fail("expected collision_hit part " + hitPart.source_id + " must be proven");
+          }
+          if (hitPart.hole_false_hit_ratio === null && hitPart.hole_rays !== 0) {
+            fail("expected collision_hit part " + hitPart.source_id + " null hole ratio requires zero hole_rays");
+          }
+          if (hitPart.depth_mismatch_ratio === null && hitPart.common_hits !== 0) {
+            fail("expected collision_hit part " + hitPart.source_id + " null depth ratio requires zero common_hits");
+          }
+          for (const field of ["rays", "source_hits", "artifact_hits", "solid_rays", "hole_rays",
+            "common_hits", "solid_misses", "hole_false_hits", "depth_mismatches"]) {
+            totals[field] += hitPart[field];
+          }
+        }
+        if (seenHitIds.size !== meshSourceIds.length ||
+            !meshSourceIds.every((id) => seenHitIds.has(id))) {
+          fail("expected collision_hit parts must cover every source MESH part exactly once");
+        }
+        for (const field of Object.keys(totals)) {
+          if (hit.totals[field] !== totals[field]) {
+            fail("expected collision_hit totals." + field + " must equal the sum of part counts");
+          }
+        }
+        const expectedDenominators = {
+          mismatch: totals.rays,
+          hole_false_hit: totals.hole_rays,
+          solid_miss: totals.solid_rays,
+          depth_mismatch: totals.common_hits,
+        };
+        if (!isObject(hit.denominators)) {
+          fail("expected collision_hit.denominators is missing");
+        } else {
+          for (const key of Object.keys(expectedDenominators)) {
+            if (hit.denominators[key] !== expectedDenominators[key]) {
+              fail("expected collision_hit.denominators." + key + " is inconsistent with totals");
+            }
+          }
+        }
+        const summaryEntry = {
+          rays: totals.rays,
+          source_hits: totals.source_hits,
+          artifact_hits: totals.artifact_hits,
+          solid_rays: totals.solid_rays,
+          hole_rays: totals.hole_rays,
+          common_hits: totals.common_hits,
+          solid_misses: totals.solid_misses,
+          hole_false_hits: totals.hole_false_hits,
+          depth_mismatches: totals.depth_mismatches,
+          mismatch_denominator: hit.mismatch_denominator,
+          hole_false_hit_denominator: hit.hole_false_hit_denominator,
+          solid_miss_denominator: hit.solid_miss_denominator,
+          depth_mismatch_denominator: hit.depth_mismatch_denominator,
+          mismatch_ratio: hit.mismatch_ratio,
+          hole_false_hit_ratio: hit.hole_false_hit_ratio,
+          solid_miss_ratio: hit.solid_miss_ratio,
+          depth_mismatch_ratio: hit.depth_mismatch_ratio,
+          applicable: hit.applicable,
+          proven: hit.proven,
+          passed: hit.passed,
+        };
+        const summaryCheck = collisionPartCountCheck(summaryEntry, threshold, "hit summary", true);
+        for (const message of summaryCheck.errors) fail("expected " + message);
+        if (!summaryCheck.computedPass || hit.passed !== true) {
+          fail("expected collision_hit summary counts are unproven or exceed tolerance");
+        }
+        if (hit.proof_status !== undefined && hit.proof_status !== "proven") {
+          fail("expected collision_hit summary must be proven");
+        }
+        for (const field of ["mismatch_denominator", "hole_false_hit_denominator",
+          "solid_miss_denominator", "depth_mismatch_denominator"]) {
+          if (hit[field] !== expectedDenominators[field.replace("_denominator", "")]) {
+            fail("expected collision_hit." + field + " is inconsistent with totals");
           }
         }
       }
@@ -3519,8 +3761,14 @@ async function runVerify(raw) {
     for (const part of expectedHit.parts) expectedHitParts.set(part.source_id, part);
     const actualHitParts = [];
     let occupancyMatch = true;
+    let countMatch = true;
     let summaryPassed = expectedHit.passed === true &&
       expectedHit.tolerance_ratio === expected.parameters.max_collision_hit_mismatch_ratio;
+    const summaryTotals = {
+      rays: 0, source_hits: 0, artifact_hits: 0, solid_rays: 0, hole_rays: 0,
+      common_hits: 0, solid_misses: 0, hole_false_hits: 0, depth_mismatches: 0,
+    };
+    let actualArtifactHitsTotal = 0;
     for (const sourcePart of source.parts) {
       if (sourcePart.type !== "MESH") continue;
       const actualMeshData = actualScene.meshData.get(sourcePart.id);
@@ -3528,6 +3776,7 @@ async function runVerify(raw) {
       const expectedPartHit = expectedHitParts.get(sourcePart.id);
       if (!actualMeasured || !expectedPartHit) {
         occupancyMatch = false;
+        countMatch = false;
         failures.push({
           code: "COLLISION_HIT_MISMATCH",
           message: "cannot recompute collision occupancy for part " + JSON.stringify(sourcePart.name),
@@ -3536,24 +3785,37 @@ async function runVerify(raw) {
         continue;
       }
       const occ = collisionOccupancy(sourcePart.bounds, actualMeasured, COLLISION_RAY_GRID);
-      const match = occ.fingerprint === expectedPartHit.artifact_occupancy_fingerprint;
-      if (!match) occupancyMatch = false;
-      if (!match) {
+      let actualArtifactHits = 0;
+      for (let i = 0; i < occ.hits.length; i++) if (occ.hits[i] === 1) actualArtifactHits++;
+      actualArtifactHitsTotal += actualArtifactHits;
+      const fingerprintMatchPart = occ.fingerprint === expectedPartHit.artifact_occupancy_fingerprint;
+      const artifactHitsMatch = actualArtifactHits === expectedPartHit.artifact_hits;
+      const partCountCheck = collisionPartCountCheck(expectedPartHit,
+        expected.parameters.max_collision_hit_mismatch_ratio, "hit part " + sourcePart.id, false);
+      if (!fingerprintMatchPart) occupancyMatch = false;
+      if (!artifactHitsMatch || !partCountCheck.computedPass || partCountCheck.errors.length > 0) {
+        countMatch = false;
+      }
+      if (!fingerprintMatchPart || !artifactHitsMatch) {
         failures.push({
           code: "COLLISION_HIT_MISMATCH",
-          message: "artifact collision ray occupancy differs from the derived collision occupancy for part " + JSON.stringify(sourcePart.name),
+          message: "artifact collision ray occupancy or counts differ from the derived collision evidence for part " + JSON.stringify(sourcePart.name),
           details: {
             part: sourcePart.id,
             expected_artifact_occupancy_fingerprint: expectedPartHit.artifact_occupancy_fingerprint,
             actual_occupancy_fingerprint: occ.fingerprint,
             source_occupancy_fingerprint: expectedPartHit.source_occupancy_fingerprint,
             rays: expectedPartHit.rays,
+            expected_artifact_hits: expectedPartHit.artifact_hits,
+            actual_artifact_hits: actualArtifactHits,
             hole_false_hits: expectedPartHit.hole_false_hits,
             solid_misses: expectedPartHit.solid_misses,
+            count_check_errors: partCountCheck.errors,
           },
         });
       }
       if (expectedPartHit.passed !== true) summaryPassed = false;
+      for (const field of Object.keys(summaryTotals)) summaryTotals[field] += expectedPartHit[field];
       actualHitParts.push({
         source_id: sourcePart.id,
         output_id: expectedPartHit.output_id,
@@ -3561,32 +3823,95 @@ async function runVerify(raw) {
         rays: expectedPartHit.rays,
         expected_artifact_occupancy_fingerprint: expectedPartHit.artifact_occupancy_fingerprint,
         actual_occupancy_fingerprint: occ.fingerprint,
-        occupancy_match: match,
-        source_hits: expectedPartHit.source_hits,
+        occupancy_match: fingerprintMatchPart,
+        expected_artifact_hits: expectedPartHit.artifact_hits,
+        actual_artifact_hits: actualArtifactHits,
+        artifact_hits_match: artifactHitsMatch,
+        solid_rays: expectedPartHit.solid_rays,
         hole_rays: expectedPartHit.hole_rays,
+        common_hits: expectedPartHit.common_hits,
+        source_hits: expectedPartHit.source_hits,
         hole_false_hits: expectedPartHit.hole_false_hits,
         solid_misses: expectedPartHit.solid_misses,
+        depth_mismatches: expectedPartHit.depth_mismatches,
         mismatch_ratio: expectedPartHit.mismatch_ratio,
+        hole_false_hit_ratio: expectedPartHit.hole_false_hit_ratio,
+        solid_miss_ratio: expectedPartHit.solid_miss_ratio,
+        depth_mismatch_ratio: expectedPartHit.depth_mismatch_ratio,
+        mismatch_denominator: expectedPartHit.mismatch_denominator,
+        hole_false_hit_denominator: expectedPartHit.hole_false_hit_denominator,
+        solid_miss_denominator: expectedPartHit.solid_miss_denominator,
+        depth_mismatch_denominator: expectedPartHit.depth_mismatch_denominator,
+        applicable: expectedPartHit.applicable,
+        proven: expectedPartHit.proven,
+        counts_recheck_passed: partCountCheck.computedPass && artifactHitsMatch,
         passed_in_derive: expectedPartHit.passed,
       });
     }
-    collisionHitChecks = occupancyMatch && summaryPassed;
-    if (!summaryPassed) {
+    const summaryEntry = {
+      rays: summaryTotals.rays,
+      source_hits: summaryTotals.source_hits,
+      artifact_hits: summaryTotals.artifact_hits,
+      solid_rays: summaryTotals.solid_rays,
+      hole_rays: summaryTotals.hole_rays,
+      common_hits: summaryTotals.common_hits,
+      solid_misses: summaryTotals.solid_misses,
+      hole_false_hits: summaryTotals.hole_false_hits,
+      depth_mismatches: summaryTotals.depth_mismatches,
+      mismatch_denominator: expectedHit.mismatch_denominator,
+      hole_false_hit_denominator: expectedHit.hole_false_hit_denominator,
+      solid_miss_denominator: expectedHit.solid_miss_denominator,
+      depth_mismatch_denominator: expectedHit.depth_mismatch_denominator,
+      mismatch_ratio: expectedHit.mismatch_ratio,
+      hole_false_hit_ratio: expectedHit.hole_false_hit_ratio,
+      solid_miss_ratio: expectedHit.solid_miss_ratio,
+      depth_mismatch_ratio: expectedHit.depth_mismatch_ratio,
+      applicable: expectedHit.applicable,
+      proven: expectedHit.proven,
+      passed: expectedHit.passed,
+    };
+    const summaryCountCheck = collisionPartCountCheck(summaryEntry,
+      expected.parameters.max_collision_hit_mismatch_ratio, "hit summary", true);
+    if (!summaryCountCheck.computedPass || summaryCountCheck.errors.length > 0 ||
+        expectedHit.proven !== true || expectedHit.totals.artifact_hits !== actualArtifactHitsTotal) {
+      summaryPassed = false;
+      countMatch = false;
+      failures.push({
+        code: "COLLISION_HIT_CHECK_FAILED",
+        message: "expected collision hit counts do not recheck or actual artifact hit count differs from derived totals",
+        details: {
+          expected_passed: expectedHit.passed,
+          tolerance_ratio: expectedHit.tolerance_ratio,
+          summary_count_check_errors: summaryCountCheck.errors,
+          expected_artifact_hits_total: expectedHit.totals.artifact_hits,
+          actual_artifact_hits_total: actualArtifactHitsTotal,
+        },
+      });
+    } else if (!summaryPassed) {
       failures.push({
         code: "COLLISION_HIT_CHECK_FAILED",
         message: "expected collision hit check is not marked passed or uses a mismatched tolerance",
         details: { expected_passed: expectedHit.passed, tolerance_ratio: expectedHit.tolerance_ratio },
       });
     }
+    collisionHitChecks = occupancyMatch && countMatch && summaryPassed;
     collisionHitReport = {
       source: "expected_derived_hit_check_bound_to_actual_artifact_occupancy_fingerprint",
       promise: COLLISION_PROMISE,
       grid_resolution: COLLISION_RAY_GRID,
       axes: ["X", "Y", "Z"],
       tolerance_ratio: expectedHit.tolerance_ratio,
+      ratios_rechecked_from_counts: true,
       expected: expectedHit,
       parts: actualHitParts,
+      totals_recheck: {
+        expected_artifact_hits: expectedHit.totals.artifact_hits,
+        actual_artifact_hits: actualArtifactHitsTotal,
+        artifact_hits_match: expectedHit.totals.artifact_hits === actualArtifactHitsTotal,
+        summary_counts_valid: summaryCountCheck.computedPass && summaryCountCheck.errors.length === 0,
+      },
       actual_occupancy_match: occupancyMatch,
+      actual_counts_match: countMatch,
       passed: collisionHitChecks,
     };
   }
