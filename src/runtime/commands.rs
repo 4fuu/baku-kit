@@ -1415,6 +1415,13 @@ pub fn doctor(config: &Config) -> CommandResult {
             "reason": format!("{} is not writable", config.runtime_dir.display()),
         }));
     }
+    let socket_bytes = config.runtime_dir.as_os_str().len() + "/s/0000000000000000.sock".len();
+    if cfg!(unix) && socket_bytes > 100 {
+        missing.push(json!({
+            "name": "session_socket",
+            "reason": format!("Baku 0.7.5 needs a socket path of at most 100 bytes; this path needs {socket_bytes}. {}", super::protocol::SHORT_HOME_HINT),
+        }));
+    }
     let disk = disk_report(&config.runtime_dir);
     if disk.is_none() {
         warnings.push(json!({

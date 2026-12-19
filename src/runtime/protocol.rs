@@ -266,6 +266,8 @@ pub fn is_lost_reply(error: &Value) -> bool {
     message.contains("dropped") || message.contains("stopped responding")
 }
 
+pub const SHORT_HOME_HINT: &str = "Set BK_HOME to a short, private, writable directory in every shell. Changing BK_HOME selects a separate workspace.";
+
 pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
     let code = error
         .get("code")
@@ -277,10 +279,13 @@ pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
         .and_then(Value::as_str)
         .unwrap_or("Baku reported an error")
         .to_string();
-    let fix_hint = error
-        .get("fix_hint")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let fix_hint = match code.as_str() {
+        "CONNECTION_ERROR" if message.contains("socket path limit") => Some(SHORT_HOME_HINT.to_owned()),
+        "INVALID_STATE" if message.contains("scene has no camera") => Some(
+            "Use `bk preview` for a model review, or add an active camera and lighting in a review copy before `bk render`. Keep cameras and lights out of GLB exports.".to_owned(),
+        ),
+        _ => error.get("fix_hint").and_then(Value::as_str).map(str::to_string),
+    };
     let retryable = error
         .get("retryable")
         .and_then(Value::as_bool)

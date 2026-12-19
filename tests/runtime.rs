@@ -719,6 +719,14 @@ printf '{"sessions":[],"entries":[]}\n'
 "#,
     );
     let mismatch_json = fake_ok(home, &["--json", "doctor"], None, &mismatch, &[]);
+    let long_home = home.join("a".repeat(100));
+    let long = fake_ok(&long_home, &["--json", "doctor"], None, &mismatch, &[]);
+    assert!(long["data"]["missing_capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == "session_socket"
+            && item["reason"].as_str().unwrap().contains("BK_HOME")));
     assert_eq!(mismatch_json["data"]["version"]["verified"], true);
     assert_eq!(mismatch_json["data"]["version"]["matches"], false);
     assert_eq!(mismatch_json["data"]["release_gate"]["satisfied"], false);
@@ -1550,6 +1558,8 @@ fn release_gate_real_background_jobs_timeout_cancel_isolation_and_lock() {
         "INVALID_STATE",
     );
     assert_eq!(failed_render["preview"]["status"], "failed");
+    let hint = failed_render["error"]["fix_hint"].as_str().unwrap();
+    assert!(hint.contains("bk preview") && !hint.contains("view:"));
     assert_eq!(failed_render["commit"]["state"], "none");
     assert!(failed_render["job_id"]
         .as_str()

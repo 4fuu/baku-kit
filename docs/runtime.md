@@ -107,6 +107,52 @@ RT="$(mktemp -d "${TMPDIR:-/tmp}/baku-smoke.XXXXXX")"
 
 Stop and keep the previous runtime pin if the checksum or signature fails.
 
+## Install the Rust CLI and check the connection
+
+From the repository root, use a current stable Rust toolchain. The compiled viewer is included, so this step needs no Node.js installation.
+
+```sh
+cargo install --locked --path .
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export BK_BA="$BA"
+bk doctor
+```
+
+`BK_BA` selects the executable. If unset, `bk` finds `ba` on `PATH`. Keep `BK_HOME` (default `~/.baku-kit`) consistent across shells. It holds the live runtime, locks, history and previews. On Unix, the socket path including the runtime suffix must fit in 100 bytes. If `doctor` reports `session_socket`, choose a shorter private `BK_HOME`. A new home does not see the previous workspace. For temporary preview and export sessions, keep `TMPDIR` short too.
+
+Use a fresh session for this smoke test. `bk render` uses the scene's camera and lights. For a static GLB workflow, keep them in a separate review copy or use `bk preview`, which sets up its own copy.
+
+```sh
+export BAKU_GPU=0
+bk --session check session reset
+bk --session check script - <<'JS'
+bpy.ops.mesh.primitive_cube_add({location:[0,0,0]});
+const seat = C.active_object;
+seat["bk_id"] = "seat";
+seat.dimensions = [1.5, 0.8, 0.25];
+const camera = D.objects.new("Camera", D.cameras.new("Camera"));
+C.scene.collection.objects.link(camera);
+camera.location = [4,-4,3];
+camera.rotation_euler = [1.1,0,0.785];
+C.scene.camera = camera;
+const sun = D.objects.new("Sun", D.lights.new("Sun", "SUN"));
+C.scene.collection.objects.link(sun);
+sun.data.energy = 5;
+C.view_layer.update();
+return seat.name;
+JS
+bk --session check render --width 160 --height 120 --samples 4 --path "$WORK/check.png"
+bk --session check inspect
+```
+
+For native `ba` commands while the session is running, supply the same session name and the runtime directory from `bk --json doctor`. `bk` sets its own runtime directory regardless of `BAKU_RUNTIME_DIR`.
+
+```sh
+RT=$(bk --json doctor | jq -r .data.runtime_dir)
+"$BK_BA" --runtime-dir "$RT" --session check --no-start session.info
+bk --session check session close
+```
+
 ## Measured environment
 
 - Orb: Debian GNU/Linux 13 (trixie), Linux 6.1.190+ x86_64
