@@ -8,6 +8,7 @@ mod live;
 mod modeling;
 mod runtime;
 mod scene;
+pub mod studio;
 mod viewer;
 
 use clap::{error::ErrorKind, ArgAction, Args, Parser, Subcommand};
@@ -74,6 +75,8 @@ enum Command {
     },
     /// Render CPU views and a contact sheet from a copy of the live scene
     Preview(compare::CompareArgs),
+    /// Render review or final views and turntables from a GLB on CPU
+    Studio(studio::StudioArgs),
     /// Compare with an image, repeat the saved reference, or compare two variants
     Compare {
         /// A reference image, or two branch, revision or snapshot names
@@ -225,6 +228,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Inspect => "inspect",
         Command::Viewer { .. } => "viewer",
         Command::Preview(_) => "preview",
+        Command::Studio(_) => "studio",
         Command::Compare { .. } => "compare",
         Command::Model(command) => command.name(),
         Command::Export { .. } => "export",
@@ -530,6 +534,7 @@ fn dispatch(
         Command::Inspect => commands::inspect(config),
         Command::Viewer { port, refresh } => live::run(config, port, refresh, json_mode),
         Command::Preview(options) => scene::review(config, None, &options),
+        Command::Studio(args) => studio::run_studio(config, args),
         Command::Compare { inputs, options } => scene::review(config, Some(&inputs), &options),
         Command::Model(command) => modeling::run(config, command, expected),
         Command::Export { path } => scene::export(config, &path),
