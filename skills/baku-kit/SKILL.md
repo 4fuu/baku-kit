@@ -37,7 +37,7 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 - Chair parameters use metres and degrees: `bk chair --seat-width 0.4` also accepts `--seat-height` (0.36 to 0.56), `--backrest-angle` (0 to 30), `--leg-style splayed|straight|sled`, `--material wood|metal|solid`, and `--rebuild-as NAME`. `bk chair --help` lists ranges and defaults. `--rebuild-as` creates a new branch from recorded parameters and keeps freeform edits on the original branch.
 - Change only the backrest with an absolute angle from vertical: `bk backrest 20` (0 to 30 degrees). Run `bk inspect` to confirm the backrest hinge, shell and frame moved while the seat, legs and other parts kept their dimensions and IDs.
 - Compare variants from a common baseline with `bk compare main wide` under one locked camera, lighting rig and framing. Comparison leaves the working scene untouched and returns image paths plus changed parts, dimensions and triangle counts. Compare a reference with `bk compare ./refs/chair-side.png --view right`; later calls reuse the saved reference path, camera and framing, and a missing reference prompts for a new path without blocking modeling.
-- Start `bk viewer --port 7400` to show the same scene to the user and the agent on one loopback port; use platform port forwarding in a sandbox. Closing the page leaves the modeling session running. Show the scene revision, flag stale frames, reconnect after interruptions, and treat an empty GLB URL or manifest error as a failed frame until the next good one. If live updates are unavailable, label the view refresh-after-edit.
+- Start `bk viewer --port 7400` in a separate shell for the same session. Forward that loopback port in a sandbox. The browser refreshes after published edits and reconnects automatically. Closing it leaves the session running. An empty scene has no GLB. If an edit committed but the preview failed, check the displayed revision and retry only `bk viewer --refresh`, never the edit.
 
 ## Export and GLB limits
 
@@ -46,6 +46,8 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 - Reopen the `.blend` or reimport the exported GLB to verify dimensions, part identity, hierarchy and any lost materials.
 
 ## Example
+
+Use a fresh session name and output path. Reset replaces the live scene.
 
 ```sh
 bk --session chair session reset
