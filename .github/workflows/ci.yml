@@ -58,12 +58,14 @@ jobs:
           "$bin/ba" --version
           echo "$bin" >> "$GITHUB_PATH"
           echo "BK_BA=$bin/ba" >> "$GITHUB_ENV"
+      - name: Install ImageMagick and software Vulkan for mesh remeshing
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y imagemagick libvulkan1 mesa-vulkan-drivers
       - run: cargo test --locked
       - run: python3 tests/workflow.py
       - name: Run Baku script suites
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y imagemagick
           for suite in tests/*.sh; do
             echo "::group::$suite"
             bash "$suite"
