@@ -825,12 +825,51 @@ jq -e '
   .measurements.collision_hit.totals.rays == 2400 and
   .measurements.collision_hit.totals.hole_rays > 0 and
   .measurements.collision_hit.totals.solid_rays > 0 and
+  .measurements.collision_hit.totals.common_hits ==
+    (.measurements.collision_hit.totals.solid_rays - .measurements.collision_hit.totals.solid_misses) and
+  .measurements.collision_hit.mismatch_denominator == 2400 and
+  .measurements.collision_hit.hole_false_hit_denominator == .measurements.collision_hit.totals.hole_rays and
+  .measurements.collision_hit.solid_miss_denominator == .measurements.collision_hit.totals.solid_rays and
+  .measurements.collision_hit.depth_mismatch_denominator == .measurements.collision_hit.totals.common_hits and
+  .measurements.collision_hit.denominators.mismatch == 2400 and
+  .measurements.collision_hit.denominators.hole_false_hit == .measurements.collision_hit.totals.hole_rays and
+  .measurements.collision_hit.denominators.solid_miss == .measurements.collision_hit.totals.solid_rays and
+  .measurements.collision_hit.denominators.depth_mismatch == .measurements.collision_hit.totals.common_hits and
+  .measurements.collision_hit.proven == true and .measurements.collision_hit.proof_status == "proven" and
+  .measurements.collision_hit.applicable.mismatch == true and
+  .measurements.collision_hit.applicable.hole_false_hit == true and
+  .measurements.collision_hit.applicable.solid_miss == true and
+  .measurements.collision_hit.applicable.depth_mismatch == true and
   .measurements.collision_hit.mismatch_ratio <= 0.05 and
+  ((.measurements.collision_hit.mismatch_ratio -
+    ((.measurements.collision_hit.totals.solid_misses + .measurements.collision_hit.totals.hole_false_hits) /
+      .measurements.collision_hit.totals.rays)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.hole_false_hit_ratio -
+    (.measurements.collision_hit.totals.hole_false_hits / .measurements.collision_hit.totals.hole_rays)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.solid_miss_ratio -
+    (.measurements.collision_hit.totals.solid_misses / .measurements.collision_hit.totals.solid_rays)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.depth_mismatch_ratio -
+    (.measurements.collision_hit.totals.depth_mismatches / .measurements.collision_hit.totals.common_hits)) | fabs) < 1e-12 and
   (.measurements.collision_hit.parts | map(.source_id) | sort) == ["bracket","shell"] and
   (.measurements.collision_hit.parts[] | select(.source_id == "bracket") |
-    .solid_rays == 1200 and .hole_rays == 0 and .solid_misses == 0 and .hole_false_hits == 0) and
+    .solid_rays == 1200 and .hole_rays == 0 and .common_hits == 1200 and
+    .solid_misses == 0 and .hole_false_hits == 0 and
+    .mismatch_ratio == 0 and .hole_false_hit_ratio == null and
+    .hole_false_hit_denominator == 0 and .applicable.hole_false_hit == false and
+    .solid_miss_ratio == 0 and .depth_mismatch_ratio == 0 and
+    .proven == true and .passed == true) and
   (.measurements.collision_hit.parts[] | select(.source_id == "shell") |
-    .solid_rays > 0 and .hole_rays > 0 and .passed == true and
+    .solid_rays > 0 and .hole_rays > 0 and .passed == true and .proven == true and
+    .artifact_triangles == 410 and .source_triangles == 2048 and
+    .mismatch_denominator == 1200 and
+    .hole_false_hit_denominator == .hole_rays and
+    .solid_miss_denominator == .solid_rays and
+    .depth_mismatch_denominator == (.solid_rays - .solid_misses) and
+    .common_hits == (.solid_rays - .solid_misses) and
+    ((.mismatch_ratio - ((.solid_misses + .hole_false_hits) / .rays)) | fabs) < 1e-12 and
+    ((.hole_false_hit_ratio - (.hole_false_hits / .hole_rays)) | fabs) < 1e-12 and
+    ((.solid_miss_ratio - (.solid_misses / .solid_rays)) | fabs) < 1e-12 and
+    ((.depth_mismatch_ratio - (.depth_mismatches / (.solid_rays - .solid_misses))) | fabs) < 1e-12 and
     (.source_occupancy_fingerprint | length) > 0 and (.artifact_occupancy_fingerprint | length) > 0)
 ' "$WORK/reports/collision.derive.json" >/dev/null || fail "collision derive report fields wrong"
 
@@ -913,6 +952,9 @@ jq -e '.checks.chain_decreasing == true and .measurements.chain.previous_triangl
 jq -e '.kind == "collision" and .level == null and .checks.chain_decreasing == null and
   .measurements.chain == null and .checks.alignment == true and .checks.part_coverage == true and
   .checks.collision_hit_checks == true and .measurements.collision_hit.actual_occupancy_match == true and
+  .measurements.collision_hit.actual_counts_match == true and
+  .measurements.collision_hit.ratios_rechecked_from_counts == true and
+  .measurements.collision_hit.totals_recheck.artifact_hits_match == true and
   .measurements.collision_hit.passed == true and
   .collision_scope.promise == "static_simplified_triangle_mesh" and
   .checks.complexity == true and .checks.not_duplicate_of_base_glb == true
@@ -1381,6 +1423,8 @@ derive_torus_case torus_005 torus 0.05 "$TORUS_PRESERVE" fail SURFACE_ERROR_EXCE
 derive_torus_case torus_plate_005 torus_plate 0.05 "$TORUS_PRESERVE" fail SURFACE_ERROR_EXCEEDED
 derive_torus_case torus_0025 torus 0.025 "$TORUS_PRESERVE" fail BOUNDS_MISALIGNED
 derive_torus_case torus_plate_0025 torus_plate 0.025 "$TORUS_PRESERVE" fail BOUNDS_MISALIGNED
+derive_torus_case torus_010 torus 0.10 "$TORUS_PRESERVE" fail COLLISION_HIT_CHECK_FAILED
+derive_torus_case torus_plate_010 torus_plate 0.10 "$TORUS_PRESERVE" fail COLLISION_HIT_CHECK_FAILED
 derive_torus_case torus_020 torus 0.20 "$TORUS_PRESERVE" ok
 derive_torus_case torus_plate_020 torus_plate 0.20 "$TORUS_PRESERVE" ok
 derive_torus_case torus_plate_005_loose torus_plate 0.05 "$TORUS_LOOSE" fail COLLISION_HIT_CHECK_FAILED
@@ -1429,6 +1473,30 @@ jq -e '
   "$(jq -r '.error.details.failing_parts[] | select(.source_id == "ring") | .bounds_tolerance_m' "$WORK/reports/torus_plate_0025.derive.json")" ] \
   || fail "unrelated plate changed the torus bounds tolerance"
 
+for ratio10_label in torus_010 torus_plate_010; do
+  jq -e '
+    .ok == false and .changed == false and .error.code == "COLLISION_HIT_CHECK_FAILED" and
+    .error.details.collision_hit.passed == false and
+    .error.details.collision_hit.proven == true and
+    .error.details.collision_hit.proof_status == "proven" and
+    (.error.details.collision_hit.parts[] | select(.source_id == "ring") |
+      .artifact_triangles == 78 and .source_triangles == 768 and
+      .rays == 1200 and .solid_rays == 956 and .hole_rays == 244 and
+      .solid_misses == 37 and .hole_false_hits == 23 and
+      .common_hits == 919 and .artifact_hits == 942 and
+      .mismatch_denominator == 1200 and .hole_false_hit_denominator == 244 and
+      .solid_miss_denominator == 956 and .depth_mismatch_denominator == 919 and
+      .hole_false_hit_ratio > 0.05 and .passed == false and
+      ((.mismatch_ratio - (60 / 1200)) | fabs) < 1e-12 and
+      ((.hole_false_hit_ratio - (23 / 244)) | fabs) < 1e-12 and
+      ((.solid_miss_ratio - (37 / 956)) | fabs) < 1e-12 and
+      ((.depth_mismatch_ratio - (.depth_mismatches / 919)) | fabs) < 1e-12 and
+      .applicable.hole_false_hit == true and .applicable.solid_miss == true and
+      .applicable.depth_mismatch == true)
+    ' "$WORK/reports/${ratio10_label}.derive.json" >/dev/null \
+    || { cat "$WORK/reports/${ratio10_label}.derive.json" >&2; fail "$ratio10_label ratio 0.10 was not rejected by 23/244 hole ratio"; }
+done
+
 jq -e '
   .ok == true and .artifact.triangles == 154 and
   .collision_scope.promise == "static_simplified_triangle_mesh" and
@@ -1445,15 +1513,53 @@ jq -e '
   .collision_scope.solid_body == false and .collision_scope.watertight_required == false and
   .collision_scope.convex_required == false and .collision_scope.rigid_body_physics == false and
   .measurements.collision_hit.passed == true and
+  .measurements.collision_hit.proven == true and
   .measurements.collision_hit.totals.rays == 2400 and
+  .measurements.collision_hit.totals.source_hits == 2156 and
+  .measurements.collision_hit.totals.artifact_hits == 2146 and
+  .measurements.collision_hit.totals.solid_misses == 18 and
+  .measurements.collision_hit.totals.hole_false_hits == 8 and
+  .measurements.collision_hit.totals.hole_rays == 244 and
+  .measurements.collision_hit.totals.common_hits == 2138 and
+  .measurements.collision_hit.totals.depth_mismatches == 13 and
+  .measurements.collision_hit.mismatch_denominator == 2400 and
+  .measurements.collision_hit.hole_false_hit_denominator == 244 and
+  .measurements.collision_hit.solid_miss_denominator == 2156 and
+  .measurements.collision_hit.depth_mismatch_denominator == 2138 and
+  .measurements.collision_hit.denominators == {mismatch:2400,hole_false_hit:244,solid_miss:2156,depth_mismatch:2138} and
+  ((.measurements.collision_hit.mismatch_ratio - (26 / 2400)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.hole_false_hit_ratio - (8 / 244)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.solid_miss_ratio - (18 / 2156)) | fabs) < 1e-12 and
+  ((.measurements.collision_hit.depth_mismatch_ratio - (13 / 2138)) | fabs) < 1e-12 and
   .measurements.collision_hit.mismatch_ratio <= 0.05 and
+  .measurements.collision_hit.hole_false_hit_ratio <= 0.05 and
+  .measurements.collision_hit.solid_miss_ratio <= 0.05 and
+  .measurements.collision_hit.depth_mismatch_ratio <= 0.05 and
   (.measurements.collision_hit.parts[] | select(.source_id == "ring") |
-    .hole_rays > 0 and .solid_rays > 0 and .hole_false_hits >= 0 and .solid_misses >= 0 and
-    .passed == true and (.source_occupancy_fingerprint | length) > 0 and
+    .source_triangles == 768 and .artifact_triangles == 154 and
+    .rays == 1200 and .solid_rays == 956 and .hole_rays == 244 and
+    .solid_misses == 18 and .hole_false_hits == 8 and
+    .common_hits == 938 and .artifact_hits == 946 and
+    .mismatch_denominator == 1200 and .hole_false_hit_denominator == 244 and
+    .solid_miss_denominator == 956 and .depth_mismatch_denominator == 938 and
+    .depth_mismatches == 13 and .passed == true and .proven == true and
+    ((.mismatch_ratio - (26 / 1200)) | fabs) < 1e-12 and
+    ((.hole_false_hit_ratio - (8 / 244)) | fabs) < 1e-12 and
+    ((.solid_miss_ratio - (18 / 956)) | fabs) < 1e-12 and
+    ((.depth_mismatch_ratio - (13 / 938)) | fabs) < 1e-12 and
+    .applicable == {mismatch:true,hole_false_hit:true,solid_miss:true,depth_mismatch:true} and
+    (.source_occupancy_fingerprint | length) > 0 and
     (.artifact_occupancy_fingerprint | length) > 0) and
   (.measurements.collision_hit.parts[] | select(.source_id == "plate") |
-    .solid_rays == 1200 and .hole_rays == 0 and .solid_misses == 0 and
-    .hole_false_hits == 0 and .passed == true) and
+    .source_triangles == 12 and .artifact_triangles == 12 and
+    .solid_rays == 1200 and .hole_rays == 0 and .common_hits == 1200 and
+    .solid_misses == 0 and .hole_false_hits == 0 and .depth_mismatches == 0 and
+    .mismatch_ratio == 0 and .hole_false_hit_ratio == null and
+    .hole_false_hit_denominator == 0 and .solid_miss_denominator == 1200 and
+    .depth_mismatch_denominator == 1200 and .solid_miss_ratio == 0 and
+    .depth_mismatch_ratio == 0 and
+    .applicable == {mismatch:true,hole_false_hit:false,solid_miss:true,depth_mismatch:true} and
+    .proven == true and .passed == true) and
   (.part_mapping[] | select(.source_id == "ring") |
     .bounds_tolerance_m > 0.0035 and .bounds_tolerance_m < 0.0036 and
     .surface_tolerance_m > 0.0088 and .surface_tolerance_m < 0.0089 and
@@ -1470,8 +1576,20 @@ jq -e '
 jq -e '
   .ok == false and .changed == false and .error.code == "COLLISION_HIT_CHECK_FAILED" and
   .error.details.collision_hit.passed == false and
+  .error.details.collision_hit.proven == true and
   (.error.details.collision_hit.parts[] | select(.source_id == "ring") |
-    .passed == false and (.mismatch_ratio > 0.05 or .solid_miss_ratio > 0.05 or .hole_false_hit_ratio > 0.05))
+    .artifact_triangles == 38 and .hole_rays == 244 and .solid_rays == 956 and
+    .solid_misses == 60 and .hole_false_hits == 43 and
+    .common_hits == 896 and .depth_mismatches == 0 and
+    .passed == false and .proven == true and
+    ((.mismatch_ratio - (103 / 1200)) | fabs) < 1e-12 and
+    ((.hole_false_hit_ratio - (43 / 244)) | fabs) < 1e-12 and
+    ((.solid_miss_ratio - (60 / 956)) | fabs) < 1e-12 and
+    ((.depth_mismatch_ratio - 0) | fabs) < 1e-12 and
+    .hole_false_hit_denominator == 244 and .solid_miss_denominator == 956 and
+    .depth_mismatch_denominator == 896 and
+    (.mismatch_ratio > 0.05 or .hole_false_hit_ratio > 0.05 or
+      .solid_miss_ratio > 0.05 or .depth_mismatch_ratio > 0.05))
   ' "$WORK/reports/torus_plate_005_loose.derive.json" >/dev/null \
   || fail "loose-tolerance 0.05 torus collision was not rejected by actual hit/miss check"
 
@@ -1482,14 +1600,25 @@ jq -e '
   .checks.part_coverage == true and
   .measurements.collision_hit.passed == true and
   .measurements.collision_hit.actual_occupancy_match == true and
+  .measurements.collision_hit.actual_counts_match == true and
+  .measurements.collision_hit.ratios_rechecked_from_counts == true and
+  .measurements.collision_hit.totals_recheck.artifact_hits_match == true and
+  all(.measurements.collision_hit.parts[]; .artifact_hits_match == true and .counts_recheck_passed == true) and
   .measurements.collision_hit.expected.totals.hole_rays > 0 and
   .collision_scope.promise == "static_simplified_triangle_mesh" and
   .measurements.image_fidelity.decoded_pixels_verified == false
   ' "$WORK/reports/torus_plate_020.verify.json" >/dev/null || fail "torus+plate 0.20 verify report wrong"
 jq -e '
   .ok == true and .checks.collision_hit_checks == true and
-  .measurements.collision_hit.actual_occupancy_match == true
+  .measurements.collision_hit.actual_occupancy_match == true and
+  .measurements.collision_hit.actual_counts_match == true and
+  .measurements.collision_hit.ratios_rechecked_from_counts == true
   ' "$WORK/reports/torus_020.verify.json" >/dev/null || fail "torus 0.20 verify report wrong"
+
+jq '.measurements.collision_hit.parts |= map(if .source_id == "ring" then .hole_false_hit_ratio = 0.01 else . end)' \
+  "$WORK/reports/torus_plate_020.derive.json" > "$WORK/candidates/torus_plate_020_forged_ratio.json"
+verify_candidate collision_ratio_forged "$WORK/out/torus_plate_020.glb" collision \
+  "$WORK/candidates/torus_plate_020_forged_ratio.json" null INVALID_EXPECTED
 
 cat > "$WORK/candidates/sealed_hole.js" <<'JS'
 const ring = D.objects.get("Ring");
