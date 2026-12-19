@@ -1776,6 +1776,17 @@ fn baseline_insufficient(reason: &str) -> BaselineStart {
     }
 }
 
+fn valid_scene_digest(digest: &Value) -> bool {
+    let Some(object) = digest.as_object() else {
+        return false;
+    };
+    object
+        .get("scene")
+        .and_then(Value::as_str)
+        .is_some_and(|scene| !scene.is_empty())
+        && object.get("cameras").is_some_and(Value::is_object)
+}
+
 fn valid_fresh_fingerprint(fingerprint: &Value) -> bool {
     let Some(object) = fingerprint.as_object() else {
         return false;
@@ -1786,7 +1797,7 @@ fn valid_fresh_fingerprint(fingerprint: &Value) -> bool {
             .and_then(Value::as_object)
             .is_some_and(|session| {
                 session.get("filepath").and_then(Value::as_str) == Some("")
-                    && session.get("digest").is_some_and(Value::is_object)
+                    && session.get("digest").is_some_and(valid_scene_digest)
             })
         && object.get("scene").is_some_and(Value::is_object)
 }
@@ -3489,6 +3500,23 @@ mod tests {
             insufficient.store.mark_fresh_empty(&lock3, &missing_digest),
             "INVALID_START_FINGERPRINT",
         );
+        for malformed in [
+            json!({}),
+            json!({"scene": "", "cameras": {}}),
+            json!({"scene": "abc", "cameras": []}),
+        ] {
+            let mut bad_digest = empty_fingerprint(&empty_inspection());
+            bad_digest["session"]["digest"] = malformed;
+            expect_err(
+                insufficient.store.mark_fresh_empty(&lock3, &bad_digest),
+                "INVALID_START_FINGERPRINT",
+            );
+            let start = insufficient
+                .store
+                .baseline_start(&lock3, &empty_inspection(), &bad_digest)
+                .unwrap();
+            assert_eq!(start.evidence.kind(), "insufficient");
+        }
 
         let mut bad_fresh = empty_fingerprint(&empty_inspection());
         bad_fresh["session"]["filepath"] = json!("/tmp/not-fresh.blend");

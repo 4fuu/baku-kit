@@ -2127,3 +2127,106 @@ esac
         "NOT_PENDING",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn reset_claim_downgrades_missing_or_malformed_digest_without_blocking() {
+    let temp = TempDir::new("digest-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" session.info "*)
+    case "${FAKE_DIGEST_MODE:-valid}" in
+      missing) printf '{"filepath":"","snapshots":[]}\n' ;;
+      empty) printf '{"filepath":"","snapshots":[],"digest":{}}\n' ;;
+      empty_scene) printf '{"filepath":"","snapshots":[],"digest":{"scene":"","cameras":{}}}\n' ;;
+      bad_cameras) printf '{"filepath":"","snapshots":[],"digest":{"scene":"abc","cameras":[]}}\n' ;;
+      *) printf '{"filepath":"","snapshots":[],"digest":{"scene":"fake-digest","cameras":{}}}\n' ;;
+    esac
+    ;;
+  *" script.run "*)
+    printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let snap = snaps.to_str().unwrap();
+    for (mode, trusted) in [
+        ("valid", true),
+        ("missing", false),
+        ("empty", false),
+        ("empty_scene", false),
+        ("bad_cameras", false),
+    ] {
+        let session = format!("digest-{mode}");
+        let envs = [("FAKE_SNAP", snap), ("FAKE_DIGEST_MODE", mode)];
+        let reset = fake_ok(
+            &home,
+            &["--json", "--session", &session, "session", "reset"],
+            None,
+            &fake,
+            &envs,
+        );
+        if trusted {
+            assert_eq!(reset["warnings"], serde_json::json!([]));
+        } else {
+            assert!(
+                reset["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| { warning["code"] == "EMPTY_START_NOT_RECORDED" }),
+                "malformed digest mode {mode} should warn: {reset}"
+            );
+        }
+        let branched = fake_ok(
+            &home,
+            &["--json", "--session", &session, "branch", "alt"],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(branched["data"]["sequence"], 2, "mode {mode} was blocked");
+        let history = fake_ok(
+            &home,
+            &["--json", "--session", &session, "history"],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(
+            history["data"]["ancestry"][0]["operation"]["kind"],
+            "baseline"
+        );
+        assert_eq!(history["data"]["ancestry"][0]["recorded"], trusted);
+        if trusted {
+            assert_eq!(
+                history["data"]["ancestry"][0]["gaps"],
+                serde_json::json!([])
+            );
+            assert_eq!(history["data"]["start"]["kind"], "empty");
+            assert_eq!(history["data"]["empty_start"], true);
+        } else {
+            assert_eq!(
+                history["data"]["ancestry"][0]["gaps"][0]["kind"],
+                "external"
+            );
+            assert_eq!(history["data"]["start"]["kind"], "insufficient");
+            assert_eq!(history["data"]["empty_start"], false);
+        }
+    }
+}
