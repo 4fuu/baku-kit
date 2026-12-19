@@ -948,7 +948,7 @@ function resolveExplicitSelection(ctx, desc, stack) {
     domain = g.nf > 0 ? "faces" : g.ne > 0 ? "edges" : "verts";
     indices = [];
     for (let i = 0; i < domainCount(g, domain); i++) indices.push(i);
-    return { domain: domain, indices: indices, note: null };
+    return { domain: domain, indices: indices, note: null, wholePart: true };
   }
 
   if (desc.by === "region") {
@@ -1281,7 +1281,21 @@ function resolveSelection(g, rawM, scale, desc, worldPts, normals, adjacency, sl
   };
   const explicit = resolveExplicitSelection(ctx, desc, []);
   if (explicit.error) return explicit;
-  const expanded = expandExplicitSelection(g, explicit.domain, explicit.indices, adjacency);
+  let expanded;
+  if (explicit.wholePart) {
+    const allIndices = (count) => {
+      const out = [];
+      for (let i = 0; i < count; i++) out.push(i);
+      return out;
+    };
+    expanded = {
+      verts: allIndices(g.nv),
+      edges: allIndices(g.ne),
+      faces: allIndices(g.nf),
+    };
+  } else {
+    expanded = expandExplicitSelection(g, explicit.domain, explicit.indices, adjacency);
+  }
   return {
     verts: expanded.verts,
     edges: expanded.edges,

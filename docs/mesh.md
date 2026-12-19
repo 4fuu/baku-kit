@@ -24,7 +24,7 @@ BA="${BK_BA:-ba}"
 
 | Selector | Options | Explicit domain and matching rule |
 | --- | --- | --- |
-| `part` | none | Whole part. Uses faces when present, otherwise edges or vertices. |
+| `part` | none | Whole part. Selects every face, edge and vertex, including loose edges and isolated vertices. Inside `combine` or `invert`, its explicit domain is faces when present, otherwise edges or vertices. |
 | `region` | `min`, `max`, optional `space: "world"\|"local"` (default `world`) | Vertices inside the box in metres. |
 | `normal` | `normal`, optional `min_dot` in `[-1,1]` (default `0.7`), optional `space` | Faces whose direction dot product meets `min_dot`. |
 | `edge_angle` | `min_degrees` in `(0,180]` | Two-face edges whose local dihedral angle is at least the threshold. |
@@ -39,7 +39,7 @@ BA="${BK_BA:-ba}"
 | `invert` | `selection` | Complement inside the child selector's explicit domain. |
 | `saved` | `name` | Resolves a selector previously stored on the target by `save_selection`. |
 
-Boolean selection operations run on the explicit primitive domain first, then derive supporting lower-dimensional geometry. Face selections derive their edges and vertices. Edge selections derive endpoint vertices and no faces. Vertex selections derive edges whose endpoints are selected and faces whose corners are all selected.
+Boolean selection operations run on the explicit primitive domain first, then derive supporting lower-dimensional geometry. Face selections derive their edges and vertices. Edge selections derive endpoint vertices and no faces. Vertex selections derive edges whose endpoints are selected and faces whose corners are all selected. A top-level `part`, or a `saved` selection resolving directly to `part`, expands to all vertices, edges and faces. Inside `combine` or `invert`, `part` keeps its explicit domain above and does not acquire lower-dimensional loose geometry.
 
 For example, when `Steel` covers 7 of a part's 8 faces, inverting `Steel` complements in the face domain and derives one face, 6 edges and 6 vertices, matching the remaining material slot's face closure.
 

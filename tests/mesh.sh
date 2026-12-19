@@ -253,6 +253,24 @@ C.scene.collection.objects.link(uPrism);
 uPrism["bk_id"] = "probe/u-prism";
 uPrism.location = [0, 140, 0];
 
+function addLooseMesh(name, id, looseVerts, looseEdges, looseFaces) {
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata(looseVerts, looseEdges, looseFaces);
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  return ob;
+}
+addLooseMesh("MixedLoose", "probe/mixed-loose",
+  [[0,0,0],[1,0,0],[0,1,0],[2,0,0],[3,0,0],[4,0,0]], [[3,4]], [[0,1,2]]);
+addLooseMesh("EdgesOnly", "probe/edges-only",
+  [[0,0,0],[1,0,0],[2,0,0],[3,0,0]], [[0,1],[2,3]], []);
+addLooseMesh("EdgesIsolated", "probe/edges-isolated",
+  [[0,0,0],[1,0,0],[2,0,0],[3,0,0],[4,0,0]], [[0,1],[2,3]], []);
+addLooseMesh("IsolatedOnly", "probe/isolated",
+  [[0,0,0],[1,0,0],[2,0,0]], [], []);
+
 bpy.ops.object.select_all({action: "DESELECT"});
 bracket.select_set(true);
 C.view_layer.objects.active = bracket;
@@ -455,6 +473,45 @@ check "union edge selectors" "$WORK/sel-union-edges.json.res" '
   expect(.summary.faces == {selected:0,total:8}; "faces")
 '
 
+# ---------- whole-part selection includes loose edges and isolated vertices ----------
+run_edit mesh-test '{"action":"preview","target":"probe/mixed-loose","selection":{"by":"part"}}' "$WORK/preview-mixed-part.json"
+check "part selection includes faces, loose edges and isolated vertices" "$WORK/preview-mixed-part.json.res" '
+  expect(.ok == true and .selection == {by:"part"}; "envelope") |
+  expect(.summary.vertices == {selected:6,total:6}; "vertices") |
+  expect(.summary.edges == {selected:4,total:4}; "edges") |
+  expect(.summary.faces == {selected:1,total:1}; "faces") |
+  expect((.samples.vertices | length) == 6; "samples")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/edges-only","selection":{"by":"part"}}' "$WORK/preview-edges-only.json"
+check "part selection on a faceless edge mesh selects all vertices and edges" "$WORK/preview-edges-only.json.res" '
+  expect(.ok == true; "envelope") |
+  expect(.summary.vertices == {selected:4,total:4}; "vertices") |
+  expect(.summary.edges == {selected:2,total:2}; "edges") |
+  expect(.summary.faces == {selected:0,total:0}; "faces")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/edges-isolated","selection":{"by":"part"}}' "$WORK/preview-edges-isolated.json"
+check "part selection keeps isolated vertices alongside loose edges" "$WORK/preview-edges-isolated.json.res" '
+  expect(.ok == true; "envelope") |
+  expect(.summary.vertices == {selected:5,total:5}; "vertices") |
+  expect(.summary.edges == {selected:2,total:2}; "edges") |
+  expect(.summary.faces == {selected:0,total:0}; "faces")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/isolated","selection":{"by":"part"}}' "$WORK/preview-isolated.json"
+check "part selection on an isolated-vertex mesh selects every vertex" "$WORK/preview-isolated.json.res" '
+  expect(.ok == true; "envelope") |
+  expect(.summary.vertices == {selected:3,total:3}; "vertices") |
+  expect(.summary.edges == {selected:0,total:0}; "edges") |
+  expect(.summary.faces == {selected:0,total:0}; "faces")
+'
+expect_error "invert part keeps explicit face domain" EMPTY_SELECTION '{"action":"preview","target":"probe/mixed-loose","selection":{"by":"invert","selection":{"by":"part"}}}'
+run_edit mesh-test '{"action":"preview","target":"probe/mixed-loose","selection":{"by":"combine","op":"union","selections":[{"by":"part"},{"by":"area","min":0}]}}' "$WORK/sel-mixed-combine.json"
+check "combine part keeps explicit face closure semantics" "$WORK/sel-mixed-combine.json.res" '
+  expect(.ok == true; "ok") |
+  expect(.summary.vertices == {selected:3,total:6}; "vertices") |
+  expect(.summary.edges == {selected:3,total:4}; "edges") |
+  expect(.summary.faces == {selected:1,total:1}; "faces")
+'
+
 # ---------- validation and guard failures do not mutate the scene ----------
 expect_error "inset missing thickness" INVALID_OPTION '{"action":"inset","target":"enclosure/bracket","selection":{"by":"material","material":"Copper"}}'
 expect_error "inset zero thickness" INVALID_OPTION '{"action":"inset","target":"enclosure/bracket","selection":{"by":"material","material":"Copper"},"thickness":0}'
@@ -585,6 +642,20 @@ run_edit mesh-test '{"action":"preview","target":"probe/open-sheet","selection":
 check "saved B retains its previous value" "$WORK/preview-saved-B.json.res" '
   expect(.ok == true; "ok") |
   expect(.summary.edges == {selected:7,total:7} and .summary.faces == {selected:0,total:2}; "old B selection")
+'
+
+run_edit mesh-test '{"action":"save_selection","target":"probe/mixed-loose","name":"whole","selection":{"by":"part"}}' "$WORK/save-mixed-whole.json"
+check "save_selection by part stores and resolves loose mixed geometry" "$WORK/save-mixed-whole.json.res" '
+  expect(.ok == true and .result.name == "whole" and .result.selection == {by:"part"}; "envelope") |
+  expect(.summary.vertices == {selected:6,total:6}; "vertices") |
+  expect(.summary.edges == {selected:4,total:4}; "edges") |
+  expect(.summary.faces == {selected:1,total:1}; "faces")
+'
+run_edit mesh-test '{"action":"preview","target":"probe/mixed-loose","selection":{"by":"saved","name":"whole"}}' "$WORK/preview-mixed-saved.json"
+check_two "saved(part) matches the whole mixed selection" "$WORK/preview-mixed-part.json.res" "$WORK/preview-mixed-saved.json.res" '
+  ($a[0]) as $direct | ($b[0]) as $saved |
+  expect($saved.ok == true and $saved.selection == {by:"saved",name:"whole"}; "saved descriptor") |
+  expect($saved.summary == $direct.summary and $saved.samples == $direct.samples; "saved whole summary")
 '
 
 # ---------- inset on the material-selected face, verified in world metres ----------
