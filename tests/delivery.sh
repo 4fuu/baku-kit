@@ -1,0 +1,573 @@
+#!/usr/bin/env bash
+# Phase 3 delivery regression test for Baku 0.7.5 and the bk delivery command.
+#
+# Requires the shared CLI wiring for `bk deliver` (see docs/delivery.md), the
+# pinned Baku runtime, jq, python3 and ImageMagick (magick). Set BK to the bk
+# executable when it is not on PATH and BK_BA to the pinned ba executable.
+#
+# Covers: locked live freeze with pending/sequence/tip checks; explicit branch
+# and revision snapshots; external texture byte freezing and relocation;
+# missing/dirty/unsupported dependency failures; centimeter textured single
+# closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
+# independent raw parsing and fresh-session readback; preservation/loss
+# reporting; required skipped/failed check gating; retained diagnostics;
+# whole-package publication without damaging the previous output; readback
+# with original source resources unavailable.
+#
+# Environment:
+#   BK              bk executable (default: bk on PATH)
+#   BK_BA           path to the ba 0.7.5 executable
+#   DELIVERY_KEEP   set to 1 to keep the temporary directory
+
+set -euo pipefail
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+DELIVERY="$ROOT/scripts/delivery.js"
+GLB="$ROOT/scripts/glb.js"
+INSPECT="$ROOT/scripts/inspect.js"
+BK="${BK:-bk}"
+log() { printf '== %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "$1 is required"; }
+
+need jq
+need python3
+need magick
+command -v "$BK" >/dev/null 2>&1 || fail "bk executable not found: $BK (set BK)"
+if [[ -n "${BK_BA:-}" ]]; then
+  BA="$BK_BA"
+elif command -v ba >/dev/null 2>&1; then
+  BA=$(command -v ba)
+else
+  fail "Baku 0.7.5 not found: set BK_BA or put ba on PATH (see docs/runtime.md)"
+fi
+[[ -x "$BA" ]] || fail "Baku executable is not runnable: $BA"
+[[ "$("$BA" --version 2>&1 || true)" == *"0.7.5"* ]] || fail "Baku 0.7.5 required"
+[[ -f "$DELIVERY" && -f "$GLB" && -f "$INSPECT" ]] || fail "missing delivery scripts"
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
+export BK_HOME="$WORK/home"
+export BK_BA="$BA"
+mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
+SESSIONS="live two missing dirty packed"
+cleanup() {
+  local s
+  for s in $SESSIONS; do
+    "$BK" --session "$s" --json session close >/dev/null 2>&1 || true
+  done
+  BK_HOME="$WORK/rhome" "$BK" --session rg --json session close >/dev/null 2>&1 || true
+  BK_HOME="$WORK/rhome" "$BK" --session rs --json session close >/dev/null 2>&1 || true
+  BK_HOME="$WORK/rhome" "$BK" --session rf --json session close >/dev/null 2>&1 || true
+  if [[ "${DELIVERY_KEEP:-0}" == "1" ]]; then
+    printf 'Kept delivery test outputs: %s\n' "$WORK"
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+bk() { "$BK" --json "$@"; }
+bk_session() { local s="$1"; shift; "$BK" --session "$s" --json "$@"; }
+tree_hash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+
+# ---------------------------------------------------------------------------
+# 1. Centimeter fixture: external texture, parent EMPTY, one closed shell.
+# ---------------------------------------------------------------------------
+log "1. Build centimeter textured single-shell live fixture"
+magick -size 8x8 gradient:'#ff8000-#205080' "$WORK/src/tex.png"
+TEX_SHA=$(sha_of "$WORK/src/tex.png")
+bk_session live session reset --width 64 --height 64 >/dev/null
+bk_session live script - --params "{\"img\":\"$WORK/src/tex.png\"}" >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const root = D.objects.new("AssetRoot", null);
+C.scene.collection.objects.link(root);
+root.location = [1, 2, 4];
+root["bk_id"] = "asset-root";
+root["bk_label"] = "Asset Root";
+const x = 2, y = 3, z = 4;
+const me = D.meshes.new("ShellMesh");
+me.from_pydata(
+  [[-x,-y,-z],[x,-y,-z],[x,y,-z],[-x,y,-z],[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+me.update();
+const shell = D.objects.new("Shell", me);
+C.scene.collection.objects.link(shell);
+shell.parent = root;
+shell["bk_id"] = "shell";
+shell["bk_label"] = "Shell";
+const mat = D.materials.new("ShellPaint");
+mat.use_nodes = true;
+const nt = mat.node_tree;
+const bsdf = nt.nodes.get("Principled BSDF");
+const tex = nt.nodes.new("ShaderNodeTexImage");
+const img = bpy.data.images.load(params.img);
+img.colorspace_settings.name = "sRGB";
+tex.image = img;
+nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+bsdf.inputs.get("Roughness").default_value = 0.4;
+me.materials.append(mat);
+me.uv_layers.new({name:"UVMap"});
+for (let i = 0; i < me.loops.length; i++) {
+  me.uv_layers[0].data[i].uv = [((i % 4) < 2 ? 0 : 1), ((i % 4 === 0 || i % 4 === 3) ? 0 : 1)];
+}
+C.view_layer.update();
+return true;
+JS
+bk_session live session save "$WORK/src/base.blend" >/dev/null
+bk_session live session open "$WORK/src/base.blend" >/dev/null
+bk_session live script - >/dev/null <<'JS'
+const img = D.images[0];
+img.filepath = "//tex.png";
+img.filepath_raw = "//tex.png";
+img.reload();
+return true;
+JS
+bk_session live session save "$WORK/src/base.blend" >/dev/null
+bk_session live session open "$WORK/src/base.blend" >/dev/null
+bk_session live sync >/dev/null
+BASE_SHA=$(sha_of "$WORK/src/base.blend")
+LIVE_INSPECT_BEFORE=$(bk_session live inspect | jq -S '.data | {bounds,triangles,parts:[.parts[]|{name,id,parent,bounds}],scale}')
+LIVE_HISTORY_BEFORE=$(bk_session live history | jq -S '.data | {branch,head,sequence,ancestry}')
+jq -e '.head == "rev-000001" and .sequence == 1 and .branch == "main"' <<<"$LIVE_HISTORY_BEFORE" >/dev/null \
+  || fail "live fixture did not publish revision 1"
+
+# ---------------------------------------------------------------------------
+# 2. Default live freeze and dual-format delivery.
+# ---------------------------------------------------------------------------
+log "2. Deliver live package (metric GLB + millimeter Z-up STL)"
+PKG="$WORK/out/pkg"
+"$BK" --session live --expect-sequence 1 --json deliver "$PKG" > "$WORK/deliver1.json" \
+  || { cat "$WORK/deliver1.json" >&2; fail "first delivery failed"; }
+jq -e '
+  .ok == true and .data.status == "published" and .data.published == true and
+  .data.command_ok == true and .data.checks_passed == true and .data.allowed_to_publish == true and
+  .data.checks.fail == 0 and .data.checks.skipped == 0 and .data.checks.blocking == 0
+' "$WORK/deliver1.json" >/dev/null || fail "delivery result fields not separate/true"
+jq -e '
+  .result == {allowed_to_publish:true, checks_passed:true, command_ok:true, published:true} and
+  .freeze.source.kind == "live" and .freeze.source.session == "live" and
+  .freeze.source.tip == "rev-000001" and .freeze.source.sequence == 1 and
+  .freeze.source.expected_sequence == 1 and .freeze.source.expected_sequence_matched == true and
+  .freeze.source.tip_consistency.status == "matches_tip" and
+  .freeze.source.tip_consistency.matches_tip == true and
+  .freeze.source.tip_consistency.proof == "inspection_and_snapshot_diff" and
+  .freeze.source.tip_consistency.snapshot_diff == {added:0, changed:0, removed:0} and
+  .freeze.units.system == "METRIC" and ((.freeze.units.scale_length - 0.01) | fabs) < 1e-6 and
+  .freeze.frame.current == 1 and (.runtime_version | contains("0.7.5"))
+' "$PKG/manifest.json" >/dev/null || fail "freeze manifest source fields wrong"
+jq -e --arg sha "$TEX_SHA" '
+  .checks.records | length > 0 and
+  all(.[]; (.stage|type)=="string" and (.rule|type)=="string" and has("part") and
+    has("location") and has("measured") and has("unit") and has("threshold") and
+    has("evidence") and (.status=="pass") and (.severity=="required"))
+' "$PKG/manifest.json" >/dev/null || fail "check records missing fields or not passing"
+jq -e --arg sha "$TEX_SHA" --arg resolved "$WORK/src/tex.png" '
+  (.freeze.dependencies.images | length) == 1 and
+  (.freeze.dependencies.images[0] |
+    .storage == "file" and .source == "FILE" and .colorspace == "sRGB" and
+    .size == [8,8] and .dirty == false and .packed == false and
+    .original.raw == "//tex.png" and .original.resolved == $resolved and
+    .blend_path == ("//" + .package_path) and .sha256 == $sha and
+    .usages[0].part == "shell" and .usages[0].material == "ShellPaint" and
+    .usages[0].slot == 0 and .usages[0].channel == "Base Color") and
+  (.freeze.dependencies.files | length) == 1 and
+  .freeze.dependencies.files[0].sha256 == $sha and
+  .freeze.dependencies.files[0].bytes == 344
+' "$PKG/manifest.json" >/dev/null || fail "dependency freeze manifest wrong"
+jq -e '
+  .outputs.glb.raw.bounds_zup_meters.min == [-0.009999999776482582,-0.009999999776482582,0] and
+  (.outputs.glb.raw.bounds_zup_meters.max | map(. * 1000 | round) == [30,50,80]) and
+  .outputs.glb.raw.triangles == 12 and
+  .outputs.glb.raw.external_uris == [] and
+  .outputs.glb.raw.node_ids == ["asset-root","shell"] and
+  .outputs.glb.raw.materials[0].name == "ShellPaint" and
+  .outputs.glb.raw.images[0].stored == "embedded" and
+  .outputs.glb.raw.images[0].width == 8 and .outputs.glb.raw.images[0].height == 8 and
+  .outputs.glb.readback.import.parts[0].id == "asset-root" and
+  .outputs.glb.readback.import.parts[1].id == "shell" and
+  .outputs.glb.readback.import.parts[1].parent == "asset-root" and
+  .outputs.glb.readback.geometry.triangles == 12 and
+  .outputs.glb.readback.inventory.images[0].packed == true and
+  .outputs.glb.readback.inventory.materials[0].image_links[0].channel == "Base Color"
+' "$PKG/manifest.json" >/dev/null || fail "GLB measurements wrong"
+jq -e '
+  .outputs.glb.raw.images[0].sha256 == .freeze.dependencies.images[0].sha256 and
+  .outputs.stl.raw.bounds_mm.min == [-10,-10,0] and
+  .outputs.stl.raw.bounds_mm.max == [30,50,80] and
+  .outputs.stl.raw.dimensions_mm == [40,60,80] and
+  .outputs.stl.raw.triangles == 12 and .outputs.stl.raw.shells == 1 and
+  .outputs.stl.raw.open_edges == 0 and .outputs.stl.raw.non_manifold_edges == 0 and
+  .outputs.stl.raw.degenerate_triangles == 0 and .outputs.stl.raw.orientation_consistent == true and
+  (.outputs.stl.raw.signed_volume_mm3 - 192000 | fabs) < 1e-3 and
+  .outputs.stl.readback.import.global_scale == 0.001 and
+  .outputs.stl.readback.geometry.triangles == 12
+' "$PKG/manifest.json" >/dev/null || fail "STL measurements wrong"
+jq -e '
+  .preservation.glb.materials == "preserved" and .preservation.glb.hierarchy == "preserved" and
+  .preservation.glb.ids == "preserved" and .preservation.glb.textures == "preserved" and
+  .preservation.glb.skeleton == "not_present" and .preservation.glb.actions == "not_present" and
+  .preservation.stl.materials == "lost" and .preservation.stl.hierarchy == "lost" and
+  .preservation.stl.ids == "lost" and .preservation.stl.textures == "lost" and
+  .preservation.stl.skeleton == "not_present" and .preservation.stl.actions == "not_present" and
+  ([.losses[] | select(.format=="stl") | .kind] | sort) == ["hierarchy","ids","materials","textures"]
+' "$PKG/manifest.json" >/dev/null || fail "preservation/loss report wrong"
+jq -e --arg p "$PKG/print/asset.stl" '.outputs.stl.readback.import.path == $p' "$PKG/manifest.json" >/dev/null \
+  || fail "manifest readback path was not normalized to final output"
+
+# Independent raw parsing of the actual delivered files.
+python3 - "$PKG/web/asset.glb" "$PKG/print/asset.stl" "$TEX_SHA" <<'PY'
+import hashlib, json, struct, sys
+glb_path, stl_path, tex_sha = sys.argv[1:]
+blob = open(glb_path, "rb").read()
+magic, version, total = struct.unpack_from("<III", blob, 0)
+assert magic == 0x46546c67 and version == 2 and total == len(blob)
+jlen, jtype = struct.unpack_from("<II", blob, 12)
+assert jtype == 0x4e4f534a
+doc = json.loads(blob[20:20 + jlen])
+off = 20 + jlen
+blen, btype = struct.unpack_from("<II", blob, off)
+assert btype == 0x004e4942 and off + 8 + blen == len(blob)
+bin_start = off + 8
+assert all("uri" not in b for b in doc.get("buffers", []))
+assert all("uri" not in i for i in doc.get("images", []))
+img = doc["images"][0]
+bv = doc["bufferViews"][img["bufferView"]]
+data = blob[bin_start + bv.get("byteOffset", 0): bin_start + bv.get("byteOffset", 0) + bv["byteLength"]]
+assert hashlib.sha256(data).hexdigest() == tex_sha
+assert len(data) == 344
+extras = {n["name"]: n.get("extras", {}) for n in doc["nodes"]}
+assert extras["Shell"] == {"bk_id": "shell", "bk_label": "Shell"}
+assert extras["AssetRoot"] == {"bk_id": "asset-root", "bk_label": "Asset Root"}
+mat = doc["materials"][0]
+assert mat["name"] == "ShellPaint"
+assert "baseColorTexture" in mat["pbrMetallicRoughness"]
+stl = open(stl_path, "rb").read()
+count = struct.unpack_from("<I", stl, 80)[0]
+assert count == 12 and len(stl) == 84 + 50 * 12
+lo = [1e9] * 3
+hi = [-1e9] * 3
+for i in range(count):
+    vals = struct.unpack_from("<12f", stl, 84 + i * 50)
+    for v in range(3):
+        p = vals[3 + 3 * v: 6 + 3 * v]
+        for a in range(3):
+            lo[a] = min(lo[a], p[a])
+            hi[a] = max(hi[a], p[a])
+assert all(abs(a - b) < 1e-4 for a, b in zip(lo, [-10, -10, 0])), lo
+assert all(abs(a - b) < 1e-4 for a, b in zip(hi, [30, 50, 80])), hi
+print("independent GLB/STL raw parse ok")
+PY
+
+# Freeze package dependency bytes and frozen source relocation.
+DEP=$(find "$PKG/freeze/dependencies" -type f | head -1)
+[[ -f "$DEP" ]] || fail "frozen dependency file missing"
+[[ "$(sha_of "$DEP")" == "$TEX_SHA" ]] || fail "frozen dependency bytes differ"
+[[ "$(sha_of "$WORK/src/base.blend")" == "$BASE_SHA" ]] || fail "source blend changed"
+LIVE_INSPECT_AFTER=$(bk_session live inspect | jq -S '.data | {bounds,triangles,parts:[.parts[]|{name,id,parent,bounds}],scale}')
+LIVE_HISTORY_AFTER=$(bk_session live history | jq -S '.data | {branch,head,sequence,ancestry}')
+[[ "$LIVE_INSPECT_BEFORE" == "$LIVE_INSPECT_AFTER" ]] || fail "delivery mutated live scene"
+[[ "$LIVE_HISTORY_BEFORE" == "$LIVE_HISTORY_AFTER" ]] || fail "delivery mutated history"
+GOOD_HASH=$(tree_hash "$PKG")
+
+# ---------------------------------------------------------------------------
+# 3. Required skipped and failed external checks block publish.
+# ---------------------------------------------------------------------------
+log "3. Required skipped/failed checks block publish and retain diagnostics"
+cat > "$WORK/check-block.json" <<'JSON'
+{"schema":"bk.checks/1","required_rules":["validation.wall_thickness","validation.naming"],
+ "checks":[
+  {"stage":"validation","rule":"validation.wall_thickness","part":"shell","location":null,"measured":null,"unit":"mm","threshold":2.0,"evidence":{"reason":"not measured"},"status":"skipped","severity":"required","message":"thickness skipped"},
+  {"stage":"validation","rule":"validation.naming","part":"shell","location":null,"measured":1,"unit":"issues","threshold":0,"evidence":{"names":["bad"]},"status":"fail","severity":"required","message":"bad name"}
+ ]}
+JSON
+set +e
+"$BK" --session live --json deliver "$PKG" --check-report "$WORK/check-block.json" > "$WORK/deliver-block.json"
+BLOCK_CODE=$?
+set -e
+[[ $BLOCK_CODE -eq 5 ]] || fail "blocked delivery exit code $BLOCK_CODE"
+jq -e '
+  .ok == false and .error.code == "CHECKS_BLOCKED" and
+  .data.status == "blocked" and .data.command_ok == false and .data.checks_passed == false and
+  .data.allowed_to_publish == false and .data.published == false and
+  (.data.blocking | map(.rule) | sort) == ["validation.naming","validation.wall_thickness"] and
+  (.data.diagnostics | length) > 0
+' "$WORK/deliver-block.json" >/dev/null || fail "blocked result wrong"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "blocked delivery changed old output"
+DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-block.json")
+[[ -f "$DIAG/manifest.json" && -f "$DIAG/reports/checks.json" ]] || fail "diagnostics not retained"
+jq -e '.result == {allowed_to_publish:false, checks_passed:false, command_ok:false, published:false} and
+  .error.code == "CHECKS_BLOCKED" and
+  ([.checks.gate.blocking[].status] | sort) == ["fail","skipped"]' "$DIAG/manifest.json" >/dev/null \
+  || fail "diagnostics manifest wrong"
+
+# ---------------------------------------------------------------------------
+# 4. Second-format single-shell failure preserves the old output.
+# ---------------------------------------------------------------------------
+log "4. Two-shell scene passes web checks but print single-shell blocks publish"
+bk_session two session reset --width 64 --height 64 >/dev/null
+bk_session two script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+function cube(name, id, x) {
+  const me = D.meshes.new(name + "Mesh");
+  me.from_pydata([[-2,-2,-2],[2,-2,-2],[2,2,-2],[-2,2,-2],[-2,-2,2],[2,-2,2],[2,2,2],[-2,2,2]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob.location = [x, 0, 0];
+  ob["bk_id"] = id;
+  return ob;
+}
+cube("A", "a", -3);
+cube("B", "b", 3);
+C.view_layer.update();
+return true;
+JS
+set +e
+"$BK" --session two --json deliver "$PKG" > "$WORK/deliver-two.json"
+TWO_CODE=$?
+set -e
+[[ $TWO_CODE -eq 5 ]] || fail "two-shell delivery exit code $TWO_CODE"
+jq -e '.error.code == "CHECKS_BLOCKED" and (.data.blocking | map(.rule)) == ["print.single_shell"]' \
+  "$WORK/deliver-two.json" >/dev/null || fail "two-shell did not block on print.single_shell"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "two-shell failure changed old output"
+DIAG_TWO=$(jq -r '.data.diagnostics' "$WORK/deliver-two.json")
+jq -e '
+  (.result.published == false) and
+  any(.checks.records[]; .rule == "print.single_shell" and .status == "fail" and .measured == 2)
+' "$DIAG_TWO/manifest.json" >/dev/null || fail "two-shell diagnostics wrong"
+jq -e '
+  ([.checks.records[] | select(.rule | startswith("web.")) | .status] | length > 0 and all(. == "pass"))
+' "$DIAG_TWO/manifest.json" >/dev/null || fail "web checks did not pass before print failure"
+
+# ---------------------------------------------------------------------------
+# 5. Pending requests and stale expected sequence block freeze.
+# ---------------------------------------------------------------------------
+log "5. Pending request and stale sequence block live freeze"
+mkdir -p "$BK_HOME/scenes/live/intents"
+jq -n --arg session live --arg branch main --arg head rev-000001 '
+  {schema:"bk.history.intent/1", session:$session, request_id:"req-pending-freeze",
+   expected:{branch:$branch, head:$head, sequence:1}, operation:{kind:"test"},
+   gaps:[], started_at_unix_ms:1}
+' > "$BK_HOME/scenes/live/intents/req-pending-freeze.json"
+set +e
+"$BK" --session live --json deliver "$PKG" > "$WORK/deliver-pending.json"
+PEND_CODE=$?
+set -e
+[[ $PEND_CODE -eq 5 ]] || fail "pending exit code $PEND_CODE"
+jq -e '.error.code == "REQUEST_PENDING" and .data.published == false' "$WORK/deliver-pending.json" >/dev/null \
+  || fail "pending request not reported"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "pending failure changed old output"
+rm "$BK_HOME/scenes/live/intents/req-pending-freeze.json"
+set +e
+"$BK" --session live --expect-sequence 0 --json deliver "$PKG" > "$WORK/deliver-seq.json"
+SEQ_CODE=$?
+set -e
+[[ $SEQ_CODE -eq 5 ]] || fail "stale sequence exit code $SEQ_CODE"
+jq -e '.error.code == "STALE_HEAD" and .error.details.expected_sequence == 0 and .error.details.sequence == 1' \
+  "$WORK/deliver-seq.json" >/dev/null || fail "stale sequence not reported"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "stale sequence failure changed old output"
+
+# ---------------------------------------------------------------------------
+# 6. Explicit revision relative path cannot guess original base.
+# ---------------------------------------------------------------------------
+log "6. Explicit revision with relative external path fails without guessing"
+set +e
+"$BK" --session live --json deliver "$PKG" --revision rev-000001 > "$WORK/deliver-rel.json"
+REL_CODE=$?
+set -e
+[[ $REL_CODE -eq 5 ]] || fail "unresolved base exit code $REL_CODE"
+jq -e '.error.code == "DEPENDENCY_BASE_UNAVAILABLE" and .error.details.raw == "//tex.png"' \
+  "$WORK/deliver-rel.json" >/dev/null || fail "relative revision dependency did not fail explicitly"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "unresolved base failure changed old output"
+
+# ---------------------------------------------------------------------------
+# 7. Packed snapshot: explicit branch and revision ignore drifted live scene.
+# ---------------------------------------------------------------------------
+log "7. Explicit branch/revision use committed packed snapshot while live drifts"
+magick -size 8x8 xc:'#ffcc30' "$WORK/src/packed.png"
+bk_session packed session reset --width 64 --height 64 >/dev/null
+bk_session packed script - --params "{\"img\":\"$WORK/src/packed.png\"}" >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const me = D.meshes.new("PackedMesh");
+me.from_pydata([[-2,-3,-4],[2,-3,-4],[2,3,-4],[-2,3,-4],[-2,-3,4],[2,-3,4],[2,3,4],[-2,3,4]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("PackedShell", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "packed-shell";
+ob["bk_label"] = "Packed Shell";
+const mat = D.materials.new("PackedPaint");
+mat.use_nodes = true;
+const nt = mat.node_tree;
+const bsdf = nt.nodes.get("Principled BSDF");
+const tex = nt.nodes.new("ShaderNodeTexImage");
+const img = bpy.data.images.load(params.img);
+img.colorspace_settings.name = "sRGB";
+tex.image = img;
+nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+me.materials.append(mat);
+me.uv_layers.new({name:"UVMap"});
+img.pack();
+return {packed: !!img.packed_file};
+JS
+bk_session packed sync >/dev/null
+bk_session packed branch alt >/dev/null
+bk_session packed script - >/dev/null <<'JS'
+const ob = D.objects.get("PackedShell");
+ob.location = [2, 0, 0];
+C.view_layer.update();
+return true;
+JS
+LIVE_DRIFT=$(bk_session packed inspect | jq -c '.data.bounds')
+PACKED_BRANCH="$WORK/out/packed-branch"
+"$BK" --session packed --expect-sequence 2 --json deliver "$PACKED_BRANCH" --branch alt > "$WORK/deliver-branch.json" \
+  || { cat "$WORK/deliver-branch.json" >&2; fail "explicit branch delivery failed"; }
+jq -e '
+  .ok == true and .data.published == true and .data.freeze.source.kind == "branch" and
+  .data.freeze.source.explicit_selection == true and .data.freeze.source.tip == "rev-000001" and
+  .data.freeze.source.workspace_sequence == 2 and .data.freeze.source.expected_sequence_matched == true
+' "$WORK/deliver-branch.json" >/dev/null || fail "branch result wrong"
+jq -e '
+  .freeze.source.tip_consistency.status == "selected_snapshot" and
+  .freeze.dependencies.images[0].storage == "packed" and
+  .freeze.dependencies.images[0].packed_bytes > 0 and
+  (.freeze.dependencies.files | length) == 0 and
+  .outputs.glb.raw.bounds_zup_meters.min == [-0.019999999552965164,-0.029999999329447746,-0.03999999910593033] and
+  .outputs.stl.raw.bounds_mm.min == [-20,-30,-40] and
+  .outputs.stl.raw.bounds_mm.max == [20,30,40] and
+  .outputs.glb.readback.inventory.images[0].packed == true
+' "$PACKED_BRANCH/manifest.json" >/dev/null || fail "branch snapshot geometry/dependency wrong"
+[[ "$(bk_session packed inspect | jq -c '.data.bounds')" == "$LIVE_DRIFT" ]] || fail "branch delivery mutated live drift"
+PACKED_REV="$WORK/out/packed-rev"
+"$BK" --session packed --expect-sequence 2 --json deliver "$PACKED_REV" --revision rev-000001 > "$WORK/deliver-revpack.json" \
+  || { cat "$WORK/deliver-revpack.json" >&2; fail "explicit revision delivery failed"; }
+jq -e '.freeze.source.kind == "revision" and .freeze.source.tip == "rev-000001" and
+  .outputs.stl.raw.bounds_mm.max == [20,30,40]' "$PACKED_REV/manifest.json" >/dev/null \
+  || fail "revision snapshot geometry/source wrong"
+
+# ---------------------------------------------------------------------------
+# 8. Missing and dirty external dependencies fail explicitly.
+# ---------------------------------------------------------------------------
+log "8. Missing and dirty external dependencies fail explicitly"
+magick -size 6x6 xc:'#3080ff' "$WORK/src/missing.png"
+bk_session missing session reset --width 64 --height 64 >/dev/null
+bk_session missing script - --params "{\"img\":\"$WORK/src/missing.png\"}" >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const me = D.meshes.new("M");
+me.from_pydata([[-2,-3,-4],[2,-3,-4],[2,3,-4],[-2,3,-4],[-2,-3,4],[2,-3,4],[2,3,4],[-2,3,4]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("MissingShell", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "missing-shell";
+const mat = D.materials.new("MissingMat");
+mat.use_nodes = true;
+const nt = mat.node_tree;
+const bsdf = nt.nodes.get("Principled BSDF");
+const tex = nt.nodes.new("ShaderNodeTexImage");
+tex.image = bpy.data.images.load(params.img);
+nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+me.materials.append(mat);
+return true;
+JS
+rm "$WORK/src/missing.png"
+set +e
+"$BK" --session missing --json deliver "$PKG" > "$WORK/deliver-missing.json"
+MISS_CODE=$?
+set -e
+[[ $MISS_CODE -eq 5 ]] || fail "missing dependency exit code $MISS_CODE"
+jq -e '.error.code == "DEPENDENCY_MISSING" and (.error.message | contains("missing.png"))' \
+  "$WORK/deliver-missing.json" >/dev/null || fail "missing dependency not explicit"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "missing dependency changed old output"
+
+magick -size 6x6 xc:'#30ff80' "$WORK/src/dirty.png"
+DIRTY_SHA=$(sha_of "$WORK/src/dirty.png")
+bk_session dirty session reset --width 64 --height 64 >/dev/null
+bk_session dirty script - --params "{\"img\":\"$WORK/src/dirty.png\"}" >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const me = D.meshes.new("M");
+me.from_pydata([[-2,-3,-4],[2,-3,-4],[2,3,-4],[-2,3,-4],[-2,-3,4],[2,-3,4],[2,3,4],[-2,3,4]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("DirtyShell", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "dirty-shell";
+const mat = D.materials.new("DirtyMat");
+mat.use_nodes = true;
+const nt = mat.node_tree;
+const bsdf = nt.nodes.get("Principled BSDF");
+const tex = nt.nodes.new("ShaderNodeTexImage");
+const img = bpy.data.images.load(params.img);
+tex.image = img;
+nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+me.materials.append(mat);
+img.pixels[0] = 0.25;
+return true;
+JS
+set +e
+"$BK" --session dirty --json deliver "$PKG" > "$WORK/deliver-dirty.json"
+DIRTY_CODE=$?
+set -e
+[[ $DIRTY_CODE -eq 5 ]] || fail "dirty dependency exit code $DIRTY_CODE"
+jq -e '.error.code == "DEPENDENCY_DIRTY" and (.error.message | contains("dirty.png"))' \
+  "$WORK/deliver-dirty.json" >/dev/null || fail "dirty dependency not explicit"
+[[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "dirty dependency changed old output"
+[[ "$(sha_of "$WORK/src/dirty.png")" == "$DIRTY_SHA" ]] || fail "dirty source texture changed"
+
+# ---------------------------------------------------------------------------
+# 9. Fresh-session readback with original source resources unavailable.
+# ---------------------------------------------------------------------------
+log "9. Read back published GLB/STL/frozen source with original texture unavailable"
+mv "$WORK/src/tex.png" "$WORK/src/tex.png.hidden"
+BK_HOME="$WORK/rhome" "$BK" --session rg --json session reset --width 64 --height 64 >/dev/null
+BK_HOME="$WORK/rhome" "$BK" --session rg --json script "$GLB" \
+  --params "{\"action\":\"import\",\"path\":\"$PKG/web/asset.glb\"}" > "$WORK/rb-glb-import.json"
+jq -e '.ok == true and .data.result.parts[1].id == "shell" and .data.result.parts[1].parent == "asset-root"' \
+  "$WORK/rb-glb-import.json" >/dev/null || fail "source-unavailable GLB import failed"
+BK_HOME="$WORK/rhome" "$BK" --session rg --json script "$INSPECT" > "$WORK/rb-glb-inspect.json"
+python3 - "$WORK/rb-glb-inspect.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["data"]["result"]
+assert r["triangles"] == 12, r
+b = r["bounds"]
+for got, want in zip(b["min"], [-0.01, -0.01, 0.0]):
+    assert abs(got - want) < 1e-5, (b, want)
+for got, want in zip(b["max"], [0.03, 0.05, 0.08]):
+    assert abs(got - want) < 1e-5, (b, want)
+PY
+BK_HOME="$WORK/rhome" "$BK" --session rg --json script "$DELIVERY" --params '{"action":"inspect"}' > "$WORK/rb-glb-inv.json"
+jq -e '.data.result.images[0].packed == true and .data.result.images[0].size == [8,8] and
+  .data.result.materials[0].image_links[0].channel == "Base Color"' "$WORK/rb-glb-inv.json" >/dev/null \
+  || fail "source-unavailable GLB material/image readback wrong"
+BK_HOME="$WORK/rhome" "$BK" --session rs --json session reset --width 64 --height 64 >/dev/null
+BK_HOME="$WORK/rhome" "$BK" --session rs --json script "$DELIVERY" \
+  --params "{\"action\":\"import_stl\",\"path\":\"$PKG/print/asset.stl\"}" > "$WORK/rb-stl-import.json"
+BK_HOME="$WORK/rhome" "$BK" --session rs --json script "$INSPECT" > "$WORK/rb-stl-inspect.json"
+python3 - "$WORK/rb-stl-inspect.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))["data"]["result"]
+assert r["triangles"] == 12, r
+b = r["bounds"]
+for got, want in zip(b["min"], [-0.01, -0.01, 0.0]):
+    assert abs(got - want) < 1e-5, (b, want)
+for got, want in zip(b["max"], [0.03, 0.05, 0.08]):
+    assert abs(got - want) < 1e-5, (b, want)
+PY
+BK_HOME="$WORK/rhome" "$BK" --session rf --json session open "$PKG/freeze/source.blend" >/dev/null
+BK_HOME="$WORK/rhome" "$BK" --session rf --json script - > "$WORK/rb-freeze.json" <<'JS'
+const img = D.images[0];
+const before = img.filepath;
+img.reload();
+return {image_path: before, size: Array.from(img.size), packed: !!img.packed_file, dirty: img.is_dirty};
+JS
+jq -e '.ok == true and (.data.result.image_path | startswith("//dependencies/")) and
+  .data.result.size == [8,8] and .data.result.packed == false and .data.result.dirty == false' \
+  "$WORK/rb-freeze.json" >/dev/null || fail "frozen source is not self-contained"
+mv "$WORK/src/tex.png.hidden" "$WORK/src/tex.png"
+
+log "delivery contract assertions passed"
