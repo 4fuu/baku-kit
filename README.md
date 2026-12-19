@@ -2,7 +2,7 @@
 
 Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. It generates and edits procedural 3D assets, manages branchable history, and embeds its modeling scripts and a prebuilt viewer so you don't need Node.js to install or use it.
 
-**Status: Phase 1 chair workflow verified on Linux x64. Phase 2 commands are implemented and documented; Phase 2 milestone acceptance is pending.** The CLI uses the pinned Baku 0.7.5 runtime. See the [roadmap](ROADMAP.md) for acceptance criteria.
+**Verified on Linux x64 with Baku 0.7.5:** chair editing, general modeling and script reconstruction through Phase 2. See the [roadmap](ROADMAP.md) for acceptance criteria and [code generation](docs/codegen.md) for supported operations.
 
 ## Highlights
 

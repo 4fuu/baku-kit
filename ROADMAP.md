@@ -73,14 +73,14 @@ See the [review walkthrough](docs/review.md) and [CLI regression test](tests/wor
 
 ### Make precise edits without relying on vertex numbers
 
-- [ ] Build rounded solids, profiles, revolved surfaces, sweeps, lofts and meshes from curves. Support bridges, insets, radial and path arrays, and seeded surface scattering.
-- [ ] Bend, twist, taper, deform with lattices and conform to surfaces. Edit edge loops, subdivide locally, smooth, weld, remesh and sculpt.
-- [ ] Select by material, boundary, curvature, length and area. Combine, invert and save selections. Generate ID, depth, normal, silhouette and section views. Map a preview point or rectangle to visible geometry and reject stale picks after camera or topology changes.
-- [ ] Duplicate, instance, split, merge and replace parts. Organize a local library of reusable components such as hinges, handles, gears, screws, cables and railings.
+- [x] Build rounded solids, profiles, revolved surfaces, sweeps, lofts and meshes from curves. Support bridges, insets, radial and path arrays, and seeded surface scattering.
+- [x] Bend, twist, taper, deform with lattices and conform to surfaces. Edit edge loops, subdivide locally, smooth, weld, remesh and sculpt.
+- [x] Select by material, boundary, curvature, length and area. Combine, invert and save selections. Generate ID, depth, normal, silhouette and section views. Map a preview point or rectangle to visible geometry and reject stale picks after camera or topology changes.
+- [x] Duplicate, instance, split, merge and replace parts. Organize a local library of reusable components such as hinges, handles, gears, screws, cables and railings.
 
 ### The recipe is the script
 
-`bk codegen chair-a --out chair.js` should emit a readable Psychoscript module for the selected variant. Put parameters and defaults near the top. Group operations by named parts so an agent can change the backrest function without editing the legs. Avoid embedding an opaque replay log. Agents can also start with a handwritten script.
+`bk codegen chair-a --out chair.js` emits a readable Psychoscript module for [supported operations](docs/codegen.md#supported-operations) in the selected variant. Parameters and defaults appear near the top. Functions are grouped by named part so an agent can change the backrest without editing the legs. Agents can also start with a handwritten script.
 
 **Codegen has a strict boundary:** emit only recorded Baku Kit operations with a supported code generator. Never infer construction steps from an external model, a finished mesh, a scene diff or arbitrary edits. Do not synthesize replacements for unsupported steps.
 
@@ -93,7 +93,7 @@ See the [review walkthrough](docs/review.md) and [CLI regression test](tests/wor
 
 Keep the script as the source of truth after export. Never overwrite hand edits by default. Track units, parameter ranges, random seeds, relative input paths and dependency versions. Validate inputs before changing a scene. A command such as `bk run chair.js --set width=50cm` should override a parameter for one run. No reverse synchronization with the recording is required.
 
-**Acceptance:** Generate scripts for an enclosure and a vase. Run each in a clean session, comparing part IDs, dimensions and fixed-camera previews to the source. Edit a function by hand and rerun with two sizes. Verify that the edit survives and the original asset stays unchanged. Test an import-only scene and a mixed history with an unsupported edit. Neither may produce invented steps or a false claim of full reproduction.
+**Verified on Linux x64 with Baku 0.7.5:** [The modeling workflow](tests/modeling.py) rebuilt an enclosure and a vase in clean sessions with matching part IDs, dimensions and fixed-camera previews. A hand-edited function survived two sizes without changing the original asset. Import-only history produced no script, and mixed history reported omitted edits and blocked dependencies.
 
 ## Phase 3: Surfaces, rendering and delivery
 

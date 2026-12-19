@@ -13,7 +13,6 @@ pub mod commands;
 pub mod protocol;
 
 pub const DEFAULT_SESSION: &str = "default";
-pub const EXPECTED_BA_VERSION: &str = "0.7.5";
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn insert_some<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, value: Option<T>) {

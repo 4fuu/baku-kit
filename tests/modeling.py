@@ -840,6 +840,18 @@ def probe(root):
     stale = bk(session, 'picking', 'pick', json.dumps({'state': top['state'], 'point': [64.5, 64.5]}),
                error='STALE_PICK')['error']
     assert 'geometry' in stale['details']['changed']
+    bk(session, 'edit', 'transform', plate, json.dumps({
+        'selection': {'by': 'area', 'min': 0}, 'translate': [0, 0, 0.04],
+    }))
+    bk(session, 'edit', 'transform', plate, '{"translate":[0.02,0,0]}')
+    script = root / 'probe.js'
+    report = codegen(session, 'main', script)['report']
+    assert '// Required runtime: Baku 0.7.5\n' in script.read_text()
+    assert report['status'] == 'partial'
+    unsupported, blocked = report['omitted']
+    assert unsupported['reason_code'] == 'unsupported_selector'
+    assert blocked['reason_code'] == 'dependency_blocked'
+    assert blocked['blocked_by'] == [unsupported['revision']]
     bk(session, 'session', 'close')
     return {
         'picking_dir': str(out_dir), 'picking': front, 'picked': picked, 'box': box,

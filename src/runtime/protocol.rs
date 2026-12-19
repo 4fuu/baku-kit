@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
 pub const SCHEMA: &str = "bk.result/1";
+pub const EXPECTED_BA_VERSION: &str = "0.7.5";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
