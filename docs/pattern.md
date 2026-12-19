@@ -1,6 +1,6 @@
 # Pattern arrays and seeded surface scatter
 
-`scripts/pattern.js` builds radial arrays, path arrays and seeded surface scatter copies for Baku 0.7.5. The CLI interface is `bk pattern <op> <part> <options-json>`; the Rust command combines `op`, `part` and the options fields into the single `params` object read by the script. The same script exposes `bkRunPattern(params)` and the preflight/commit helpers below for generated Psychoscript sources.
+`scripts/pattern.js` builds radial arrays, path arrays and seeded surface scatter copies for Baku 0.7.5. The CLI interface is `bk pattern <op> <part> <options-json>`; the Rust command combines `op`, `part` and the options fields into the single `params` object read by the script, rejects `op` or `part` repeated inside the options object, and publishes successful writes as history revisions with `operation.kind: "pattern"`. The same script exposes `bkRunPattern(params)` and the preflight/commit helpers below for generated Psychoscript sources. Code generation does not support the `pattern` operation kind yet; see [codegen.md](codegen.md#supported-operations).
 
 ## Common contract
 
@@ -147,7 +147,7 @@ For generated sources or tests, the script exposes `bkPlanPattern(rawParams)`, `
 - Pattern copies use the source base mesh and mesh-level data only; source modifiers, constraints, children, animation, vertex groups/shape-key behavior outside the copied mesh data and object-linked material overrides are not applied or copied. Scatter surface reads its base mesh too (surface modifiers are not applied). Sheared or singular source world transforms are rejected with `UNSUPPORTED_SOURCE_TRANSFORM` before writing; the independent scatter surface is sampled in world space and may carry any finite transform.
 - Scatter samples flat surface triangle normals by world area with one origin per copy; it does not apply smooth vertex normals, texture/density masks, or seed-driven random yaw/scale variation. Generated names and IDs derive from the source `part` and `op` only, so a second scatter of the same source/op onto another surface collides in preflight.
 - Radial arrays are one-dimensional around a single axis; path sampling is piecewise linear with a required `up` direction when aligned and no per-copy scale/rotation ramp.
-- The Rust `bk pattern` command wiring and CLI help are provided by the CLI branch; this branch's tests invoke `ba script.run --path scripts/pattern.js --params ...` directly. GPU rendering and non-Linux platforms were not exercised.
+- The Rust `bk pattern` command is wired in the CLI with argument assembly, `--help`, `expect-sequence` support, and revision recording (`operation.kind: "pattern"`, `version: 1`, merged `{op, part, ...options}` params). `tests/pattern.sh` invokes `scripts/pattern.js` directly through `ba script.run`; CLI wiring and history checks are covered in `tests/runtime.rs`. GPU rendering and non-Linux platforms were not exercised.
 
 ## Tests
 

@@ -1,15 +1,20 @@
 # Mesh selection and editing
 
-The mesh script in `scripts/edit.js` provides selection previews and mesh edits for Baku 0.7.5 `script.run` calls. It extends the Phase 1 `edit` actions with material and geometric selection, selection algebra, saved selections, deformers, topology tools, remeshing and sculpting.
-
-The script exposes its JSON action contract directly:
+`scripts/edit.js` provides selection previews and mesh edits for Baku 0.7.5, embedded by the `bk` CLI. The CLI commands are `bk select <target> --selection JSON` and `bk edit <action> <target> <options-json>`. They extend the original edit actions with material and geometric selection, selection algebra, saved selections, deformers, topology tools, remeshing and sculpting.
 
 ```sh
-BA="${BK_BA:-ba}"
-"$BA" --session demo script.run --path ./scripts/edit.js --params '{"action":"preview","target":"seat","selection":{"by":"material","material":"Copper"}}'
+bk --session demo session reset
+bk --session demo geometry rounded_box box '{"size":[0.2,0.2,0.2]}'
+bk --session demo select baku-kit/geometry/v1/object/box \
+  --selection '{"by":"normal","normal":[0,0,1],"min_dot":0.9}'
+bk --session demo edit inset baku-kit/geometry/v1/object/box \
+  '{"selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"thickness":0.01,"depth":-0.005}'
+bk --session demo inspect
 ```
 
-`bk select` forwards `--selection` JSON to this selection engine. Other commands and their parity across CLI surfaces depend on the CLI action allowlist for the installed build.
+`bk select` is read-only and does not publish a revision. `bk edit` publishes a revision with `operation.kind: "edit"`, `version: 1`, and the action and target in its params; validation failures leave the scene, selection flags, and history unchanged. `bk edit --help` and `bk select --help` list the installed CLI allowlist. The same script can be invoked directly through `bk script` or `ba script.run --path scripts/edit.js` for diagnostics, as `tests/mesh.sh` does.
+
+In this example the inset changes the box from 8 vertices and 6 faces to 34 vertices and 32 faces on the top face. Accepted selectors and actions are listed in the tables below.
 
 ## Shared conventions
 
@@ -61,13 +66,13 @@ Save a normalized selector on a target object with `save_selection`:
 {"action":"save_selection","target":"enclosure/bracket","name":"non-steel","selection":{"by":"invert","selection":{"by":"material","material":"Steel"}}}
 ```
 
-The response includes `result.name`, `result.selection` and the sorted `result.saved` names. The data is stored on the target object in the `bk_selections` JSON property and survives save and reopen. Saved selectors resolve recursively against the current mesh and can be combined or inverted.
+From the CLI, use `bk edit save_selection <target> '{"name":"non-steel","selection":{...}}'`; it publishes an `edit` revision because it writes the saved selector on the target object. `bk select --selection '{"by":"saved","name":"non-steel"}'` reads it without changing the scene or history. The response includes `result.name`, `result.selection` and the sorted `result.saved` names. The data is stored on the target object in the `bk_selections` JSON property and survives save and reopen. Saved selectors resolve recursively against the current mesh and can be combined or inverted.
 
 Saving or overwriting a name validates the resulting reference graph before writing. Cycles such as `A -> A` or `B -> A -> B` return `INVALID_SELECTION`, report the cycle path, and leave all existing saved selections unchanged. Missing saved names return `SAVED_SELECTION_NOT_FOUND`.
 
 ## Edit reference
 
-Phase 1 actions `transform`, `bevel`, `extrude`, `mirror` and `boolean` keep their existing contracts in [modeling.md](modeling.md). The additional actions below use the same envelope, selection and metric conventions.
+Phase 1-compatible actions `transform`, `bevel`, `extrude`, `mirror` and `boolean` keep their existing contracts in [modeling.md](modeling.md). The additional actions below use the same envelope, selection and metric conventions. `bk edit` accepts this action list; codegen currently emits only `transform`, `bevel`, `extrude`, `mirror`, and `boolean` (see [codegen.md](codegen.md#supported-operations)).
 
 | Action | Main options | Behavior |
 | --- | --- | --- |
@@ -82,7 +87,7 @@ Phase 1 actions `transform`, `bevel`, `extrude`, `mirror` and `boolean` keep the
 | `conform` | `surface` unique `bk_id`, `mode: "nearest"\|"axis"` default `nearest`, `axis` default `[0,0,1]` for axis mode, `offset` default `0` m, optional vertex selection | Projects selected vertices onto the surface mesh's base triangles. Nearest mode picks the closest point; axis mode casts rays along `axis` and skips misses. `offset` moves results along the hit triangle normal. Fails if no selected vertex hits or nothing moves. |
 | `bridge` | `selection` edge-domain selector | Joins exactly two closed boundary loops with equal vertex counts. Boundary edges must each have one adjacent face. Loops are aligned to minimize pairing distance with consistent winding. Existing materials, smooth flags, UV layers and mesh custom properties are preserved; new bridge faces inherit material/smooth flags from the adjacent loop-A face and start with `(0,0)` UVs. |
 | `loop_cut` | `selection` edge-domain selector, `cuts` `1..32` default `1`, `slide` in `(-0.5,0.5)` default `0` | Inserts `cuts` edge loops across quad face strips from an edge ring such as `{by:"edge_ring",...}`. Each touched quad must have exactly two opposite selected edges. Cut directions are propagated consistently around the ring, so each cut uses the same `(j + slide) / (cuts + 1)` position on both sides regardless of edge orientation. Materials and smooth flags are preserved, and UVs interpolate at the same fractions. |
-| `remesh` | `voxel_size` > 0 m, `mode: "dual_contour"\|"surface_nets"` default `dual_contour`, `preserve_sharp` default `true`, `adaptivity` `0..1` default `0` | Whole-part voxel remesh. Converts voxel size to millimetres for Baku `mesh.remesh`, transfers material indices and attributes, and keeps material slots and object transforms. Partial selections return `SELECTION_NOT_APPLICABLE`. |
+| `remesh` | `voxel_size` > 0 m, `mode: "dual_contour"\|"surface_nets"` default `dual_contour`, `preserve_sharp` default `true`, `adaptivity` `0..1` default `0` | Whole-part voxel remesh. Converts voxel size to millimetres for Baku `mesh.remesh`, transfers material indices and attributes, and keeps material slots and object transforms. Partial selections return `SELECTION_NOT_APPLICABLE`. On Linux without a GPU, install `libvulkan1` and `mesa-vulkan-drivers` so Baku can use software Vulkan; without them `mesh.remesh` fails. |
 | `sculpt` | `strokes`: 1 to 128 stroke objects | Applies ordered Baku sculpt strokes using world-space coordinates and radii in metres. Supported ops: `inflate`, `deflate`, `crease`, `ridge`, `flatten`, `pinch`, `grab`, `smooth`, `clay`. Each stroke requires `radius` and exactly one of `at` or `curve`. Non-grab ops require `strength`; `grab` requires `delta` and rejects `delta` on other ops. Optional fields: `falloff` (`smooth`, `sphere`, `sharp`, `constant`), `mirror` (`none`, `x`, `y`, `z`), `mask_group`, `preserve_volume`, `topology_aware`. Strength is in metres for `inflate`, `deflate`, `crease`, `ridge`, `clay` and dimensionless `0..1` for `flatten`, `pinch`, `smooth`. Each stroke must both have nonzero displacement and touch the mesh, including a mirrored copy when `mirror` is set; if Baku reports no displaced vertex, the action throws so the script transaction rolls back. |
 
 ### Example edits
@@ -117,6 +122,7 @@ World-space sculpt stroke on a transformed part:
 - Rebuilt topology actions (`bridge`, `loop_cut`) reject targets with vertex groups, shape keys, user mesh attributes or custom normals using action-specific `UNSUPPORTED_*_DATA` errors. They preserve material slots, per-face material indices, smooth flags, UV layers and mesh custom properties.
 - `bevel`, `inset` and `weld` require a uniform, unsheared world transform so metre widths are isotropic and exact. Non-uniform or sheared transforms return `UNSUPPORTED_BEVEL_TRANSFORM`, `UNSUPPORTED_INSET_TRANSFORM` or `UNSUPPORTED_WELD_TRANSFORM`.
 - `conform` projects to the surface part's base mesh triangles, without applying surface modifiers. `remesh` and `sculpt` use Baku's native mesh commands.
+- On Linux without a GPU (no hardware Vulkan device), `mesh.remesh` requires the `libvulkan1` and `mesa-vulkan-drivers` packages for Mesa's software Vulkan (`lvp`) ICD. A GPU-less session without those packages cannot complete `bk edit remesh`; `bk doctor` and CPU rendering do not require Vulkan, so check this before relying on remesh. The orb used for these examples had both packages installed and remeshed the 0.2 m box at `voxel_size: 0.05` to 98 vertices / 192 triangles.
 - Selection and editing operate on base mesh data. Evaluated modifiers, array expansion and instancing are outside this script.
 - A closed region with no boundary edges cannot produce an inset ring at zero depth. Use `individual:true` for per-face insets or a nonzero `depth` for a recessed/extruded face.
 
@@ -129,4 +135,4 @@ bash tests/mesh.sh
 bash tests/edit.sh
 ```
 
-`tests/mesh.sh` executes the actions through Baku `script.run` and checks world-metre geometry, topology counts, material/UV preservation, rejections without scene or mesh-data mutation, saved-selection persistence and cycle protection. `tests/edit.sh` covers the Phase 1 edit regressions.
+`tests/mesh.sh` executes the actions through Baku `script.run` and checks world-metre geometry, topology counts, material/UV preservation, rejections without scene or mesh-data mutation, saved-selection persistence and cycle protection. `tests/edit.sh` covers the original edit regressions. CLI action and selector allowlists, command argument assembly, read-only selection previews, and revision publication are covered in `tests/runtime.rs`.

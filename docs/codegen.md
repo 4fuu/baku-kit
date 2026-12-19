@@ -1,0 +1,131 @@
+# Recipe code generation
+
+`bk codegen` turns recorded Baku Kit history for a committed branch or revision into a standalone, readable Psychoscript module. It emits only recorded Baku Kit operations with a supported generator. It never infers construction steps from an external model, a finished mesh, inspection data, a scene diff, hand-edited scripts, or arbitrary edits, and it never synthesizes replacements for unsupported steps.
+
+## CLI usage
+
+```sh
+bk codegen <variant> --out PATH [--force]
+```
+
+- `<variant>` is a named branch or committed revision ID from `bk history`. A missing name, a snapshot name, or an external file fails with `SOURCE_NOT_FOUND` (exit 3) because only branches and committed revisions are history-bound.
+- Resolution happens under the writer lock without starting or opening a scene and without switching the workspace, active branch, or head. While an interrupted request is pending, `bk codegen` fails with `REQUEST_PENDING` (exit 5) and writes no file.
+- The report separates the selected branch (`branch`) from the branch recorded on the tip revision (`tip_branch`), since switching branches or undoing does not rewrite the tip record. The same distinction appears in the generated script header.
+- When there is no script to emit, `bk codegen` writes no file, returns `written: false` and `out: null`, and leaves any existing destination untouched.
+- `--out` must name a `.js` file (extension check is case-insensitive) and either a new path or an existing regular file. Paths without a `.js` extension (including `.blend` and `.glb` sources), directories, and other non-regular files fail with `INVALID_PATH` (exit 2) even with `--force`, leaving the target untouched. A final symlink at `--out` is rejected with `INVALID_PATH` even with `--force`, so hand-edited scripts, source scenes, and imported assets are never overwritten through a link.
+- Resolved output paths inside Baku Kit internal state (`$BK_HOME/scenes`, `$BK_HOME/runtime`, `$BK_HOME/locks`, and `$BK_HOME/session`) fail with `RESERVED_PATH` (exit 2) even with `--force`. Existing path components are canonicalized, so a symlinked parent directory cannot redirect output into internal state either.
+- When a script exists and `--out` is a valid non-symlink `.js` path, `bk codegen` refuses to overwrite an existing destination with `OUTPUT_EXISTS` (exit 2) unless `--force` is passed. This protects hand-edited generated files. Without `--force` it creates the destination exclusively and removes a partial new file on failure; with `--force` it writes a temporary file in the same directory and renames it into place, so a failed write leaves the previous destination intact. Missing parent directories are created after path validation.
+- `--json` returns `variant`, `source` (`kind` and `name`), `branch`, `tip`, `empty_start`, `out`, `written`, and `report`. The report uses schema `bk.codegen.report/1` and includes `status` (`complete`, `partial`, or `nothing`), `complete`, `empty_start`, `start`, `branch`, `tip_branch`, `tip`, `emitted`, `omitted`, `parameters`, and `warnings`.
+- `status: "complete"` and `complete: true` require a proven empty start, non-empty history, an emitted script, and no omitted revisions. Missing start evidence, imports, unsupported operations, or blocked dependencies make the result partial or nothing; the command still exits 0 when it resolved history and wrote no script.
+
+## Supported operations
+
+Supported operations require the recorded `kind`, `version: 1`, and canonical `params`. Defaults and bounds are validated and materialized into the generated defaults block.
+
+| Operation | Accepted parameters | Parts created / read / written |
+| --- | --- | --- |
+| `baseline` (root only) | Proven empty start via resolver `empty_start` | No code. Never emitted. A root baseline without proven empty start is reported as `unproven_start` and prevents `complete`. |
+| `chair` v1 | `seat_width` 0.34..0.62 m (0.46), `seat_height` 0.36..0.56 m (0.46), `backrest_angle` 0..30 deg (12), `leg_style` `splayed`/`straight`/`sled`, `material` `wood`/`metal`/`solid` | Creates collection/root/pivot/mesh parts/materials under `baku-kit/chair/v1/...`; leg IDs depend on `leg_style` (`leg.fl`... or `leg.rail_l`...). No part reads. |
+| `backrest` v1 | `backrest_angle` 0..30 deg | Reads and writes `baku-kit/chair/v1/object/{root,backrest.pivot}` and reads `backrest.shell`, `backrest.frame`; writes are blocked if any reference is missing or tainted. |
+| `geometry` v1 | `op` in `revolve`, `rounded_box`, `extrude`, `sweep`, `loft`, `curve_mesh`; common `part`, `label`, `location`; op fields per [geometry.md](geometry.md) | Creates `baku-kit/geometry/v1/{collection,root,object,mesh}/<part>`. No part reads. All geometry specs are preflighted in one `bkPreflightGeometry(plans)` call and committed in history order with `bkCommitGeometryPlan(plan)`. |
+| `edit` v1 | `action` in `transform`, `bevel`, `extrude`, `mirror`, `boolean` only, with the options and defaults from `scripts/edit.js` | Reads `target` (and `operand` for `boolean`); writes `target`. Newer mesh actions such as `inset`, `subdivide`, `remesh`, `sculpt`, `save_selection`, and the deformer/topology/bridge actions are not supported by codegen. |
+| `label` v1 | `action: "label"`, `labels` map keyed by known object ID or emitted object name | Keys are resolved at generation time to stable object IDs. Reads/writes those IDs. Unresolved or conflicting keys omit the revision without inventing targets. Labels on baseline or imported objects are omitted as unresolved. |
+| `import` v1 | `action: "import"`, relative or external path | Never emitted; external contents and resulting imported IDs are not synthesized. A pure import history produces `script: None`, `status: "nothing"`, and no file. Edits targeting imported IDs are omitted as `dependency_blocked`. Existing supported parts are independent of an import because `glb.js` only creates new imported datablocks, so a later independent creator can still emit a partial script after an import. |
+
+The following recorded revisions are omitted and handled conservatively:
+
+- `pattern`, `parts`, `script` (from `bk run`), `picking` previews (not revisions), and unknown or unsupported versions/actions/geometry ops are unsupported kinds or actions. They are treated as unknown writes: all existing known parts are tainted, later operations that read them are omitted with `dependency_blocked` and their `blocked_by` revisions, and only later creators of brand-new independent parts can resume. Unknown taint propagates so dependent edits remain blocked.
+- `sync` revisions are omitted with `unsupported_native_sync` and likewise taint existing parts because their scope is unknown.
+- Chronological call order is always preserved. Functions are grouped by part for hand editing, but `bkMain` calls them in recorded history order; for example, `boolean(A, B)` followed by moving `B` emits the boolean before the move.
+
+## Generated script format
+
+A generated script is a self-contained, trusted Psychoscript module intended for review and hand editing:
+
+1. **Header and parameters.** A comment block records the source session, selected branch, tip, tip branch, status, units, and trust boundary. `bkDefaults` holds parameters and defaults with type, unit, range, choice, part, and source-operation comments. `bkOverrides` reads the Psychoscript `params` global passed by one run; `bkPreflight` rejects unknown parameter names before any scene write.
+2. **Hand-editable part functions.** Each part group has nameable spec and wrapper functions with unique zero-padded serial suffixes derived from emitted step order, such as `bkChairSpec_0001` / `bkBuildChair_0001`, `bkGeometrySpec_0003` / `bkBuildVase_0003`, `bkEditSeatCushion_0004`, `bkSetChairBackrest_0002`, and `bkLabelVase_0006`. Edit a part function without touching other part functions.
+3. **Runtime helpers.** Small helpers build a registry of existing scene IDs and planned claims, resolve available targets, register creator names and IDs across Blender namespaces, validate backrest/edit/label inputs, and convert post-write failure envelopes into thrown errors.
+4. **Shared implementations embedded once.** When present, `scripts/chair.js`, `scripts/backrest.js`, `scripts/geometry.js`, and `scripts/edit.js` are embedded once each in an isolated function scope. The generated file has no repository imports or relative module paths, so it runs from another working directory with no repository scripts and an old `BK_HOME`.
+5. **Preflight.** Validates overrides, creator parameters, planned names and IDs across all creators, geometry collisions in one batch call, edit targets/operands/options, backrest references, and label targets before writing anything. Shared names/IDs are checked per Blender namespace (collection, object, mesh, material) plus global `bk_id`; conflicting creators are omitted as `write_conflict`.
+6. **Recorded call order.** `bkMain` awaits the generated functions in history order and returns `{ok: true, generated: true, changed: true, steps: N}`. Any failure after a write has started throws, so Baku `script.run` rolls back partial datablocks. The script never writes `.blend` files, script files, or history.
+
+## Running a script and history
+
+```sh
+bk run FILE [--set name=value]...
+```
+
+`bk run` requires an existing regular Psychoscript file outside Baku Kit internal state. Missing paths or non-files return `NOT_FOUND` (exit 3). A script whose resolved path is inside `$BK_HOME/scenes`, `$BK_HOME/runtime`, `$BK_HOME/locks`, or `$BK_HOME/session` is rejected with `RESERVED_PATH` (exit 2) before any scene change or history write. Symlinks are canonicalized first, so a link whose target is internal state is rejected too. `bk run` treats the script file's directory as its root and passes `--set` overrides as the script's `params` object for that run only; the file on disk is never modified. Plain numbers, `m`/`cm`/`mm`/`deg` suffixes, booleans, JSON arrays/objects, and plain strings are accepted. Duplicate keys, missing `=`, empty names, unknown units, and non-finite numbers fail with `INVALID_OVERRIDE` (exit 2) before any scene work. Generated scripts validate overrides through `bkDefaults` before writing, so one run can change parameters without changing defaults or the source recording.
+
+`bk run` is trusted script execution wrapped as one history transaction. A successful run publishes a non-replayable revision with `operation.kind: "script"`, `version: 1`, params `{path, overrides}`, a native gap, and `recorded: false`; the result contains the script return value and `dimensions`, and the command reports the new `sequence`. A script that throws is rolled back and publishes no script revision (`commit.state: "rolled_back"`). If publication is uncertain (exit 7), the request stays pending: confirm the session is idle, inspect the live scene, and run `bk sync --reconcile REQUEST_ID` before further modeling or code generation.
+
+Running a script directly with `bk script` or `ba script.run` bypasses Baku Kit history. After those commands change the live scene, the next modeling command or branch switch reports `UNTRACKED_CHANGES` (exit 5) until `bk sync` records a non-replayable sync revision (`recorded: false`). Running a generated file through `bk script` or `ba script.run` is not the same as `bk run`: only `bk run` records the trusted script revision. The generated script itself never writes history; its header note about not creating history records describes direct script execution. `bk codegen` cannot regenerate a `script` revision and omits it as an unsupported kind, tainting parts that existed before the run. Hand edits to a generated script stay in that file and are never reverse-synchronized into history.
+
+## Dependencies and start evidence
+
+- **Empty start requires evidence.** Only `empty_start == true` from the history resolver allows `complete`. `empty_start == false` always yields `partial` or `nothing` and keeps the warning that history start is not proven empty; codegen never derives start evidence from `gaps`, `recorded`, or inspection.
+- **No history or only a baseline** has nothing to generate: a session with no resolvable branch tip fails with `SOURCE_NOT_FOUND`; a committed history with only a baseline or sync revision returns `status: "nothing"` and no file.
+- **Old records or external starts** are partially replayable only for independent creators. Edits on baseline or imported parts have no known creator state and are omitted; the report lists the start, sync, or import revision in `blocked_by`.
+- **Pure imports write no script.** Importing a `.glb` records an import revision and its resulting IDs, but the generator does not embed or synthesize external asset contents. An import followed by an independent geometry creator can still emit that creator as a partial script.
+
+## Verified CLI example
+
+On Baku 0.7.5, with a source session containing geometry, a transform, and a label, then a branch:
+
+```sh
+bk --session recipe session reset
+bk --session recipe geometry rounded_box box '{"size":[0.2,0.2,0.2],"label":"Box"}'
+bk --session recipe edit transform baku-kit/geometry/v1/object/box '{"translate":[0.01,0,0]}'
+bk --session recipe label '{"baku-kit/geometry/v1/object/box":"Named Box"}'
+bk --session recipe branch feature
+bk --session recipe codegen feature --out box.js
+```
+
+Observed report: `status` `complete`, `complete: true`, `empty_start: true`, `branch` `feature`, `tip_branch` `main`, emitted `geometry/rounded_box`, `edit/transform`, and `label/label`, zero omitted revisions, 5 parameters, and `written: true`. The source session's history store was byte-identical before and after codegen, and its active workspace stayed unchanged. Repeating `bk codegen feature --out box.js` after adding a hand-edit marker failed with `OUTPUT_EXISTS` (exit 2) and left the edit in place; adding `--force` replaced the file atomically.
+
+Path guards were checked separately. `--force` with `--out` pointing at existing `.blend`, `.glb`, `.txt`, or extensionless files all failed with `INVALID_PATH` (exit 2) and preserved their bytes; an existing directory failed with `INVALID_PATH`; a final symlink failed with `INVALID_PATH` and remained a symlink with its target unchanged. `--out` inside `$BK_HOME/scenes`, runtime, `locks`, or `session`, and `--out` through a symlinked directory into scenes, failed with `RESERVED_PATH` (exit 2) without creating a file or changing history. `bk run` of a script under `$BK_HOME/runtime` or a symlink to it failed with `RESERVED_PATH` (exit 2) without changing history; a missing script failed with `NOT_FOUND` (exit 3); a valid external script ran and advanced the sequence.
+
+In a fresh target session:
+
+```sh
+bk --session target session reset
+bk --session target run box.js --set 'box_size=[0.3,0.3,0.3]'
+bk --session target inspect
+bk --session target history
+```
+
+Observed result: `result` `{ok: true, generated: true, changed: true, steps: 3}`, dimensions `[0.3, 0.3, 0.3]` m, `baku-kit/geometry/v1/object/box` labelled `Named Box`, and history ancestry `[baseline, script]` where the `script` revision has `recorded: false`, a native gap, and `params.overrides.box_size = [0.3, 0.3, 0.3]`. The script file remained unchanged. `bk codegen main --out after-run.js` on that target returned `written: false`, `out: null`, `status: "nothing"`, omitted the `script` revision as `unsupported_kind`, and created no file.
+
+A separate pure-import session (`bk import box.glb`) returned `written: false`, `status: "nothing"`, omitted the `import` revision as `external_import`, and created no file. Adding a later independent `bk geometry rounded_box fresh` then produced a partial script containing only that geometry, with the import still omitted.
+
+## Rust caller contract
+
+For in-process callers the only generation entry point is:
+
+```rust
+pub fn generate_with_context(
+    records: &[RevisionRecord],
+    empty_start: bool,
+    selected_branch: Option<&str>,
+) -> CodegenOutcome;
+```
+
+The caller supplies the chronological committed `RevisionRecord` slice for the selected tip and the resolver's `empty_start` verdict, and passes `ResolvedHistory.branch` as `selected_branch` so the report can distinguish the selected branch from `tip_branch`. Codegen itself does not parse history, guess start evidence from `gaps` or `recorded`, or inspect scene evidence to map parts.
+
+## Verification
+
+```sh
+cargo test --test codegen
+cargo test --test codegen_baku
+```
+
+`tests/codegen_baku.rs` requires Baku 0.7.5 (`BK_BA` or `ba` on `PATH`) and skips with a notice when it is absent. CLI behavior for branch selection, `.js`/regular-file/symlink/internal-state output protection, internal script-path rejection, import/unsupported omissions, and the real `bk run` round trip is covered in `tests/runtime.rs`.
+
+## Current limitations
+
+- `import` mapping is intentionally not generated. Pure imports write no script; operations that depend on imported IDs are omitted. Supporting imported dependencies later requires deterministic recorded ID mapping and a relative input path policy fixed before publication.
+- `label` uses a small generated label helper for known object IDs; `glb.js` is not embedded. Label operations targeting baseline or imported objects are omitted as unresolved.
+- Only the version 1 operations in the supported table are accepted. `pattern`, `parts`, `script`, `sync`, all additional mesh edit actions beyond `transform`, `bevel`, `extrude`, `mirror`, and `boolean`, and future operation kinds are conservatively omitted and taint existing state.
+- Supported edit/backrest/label dependencies are tracked by stable part IDs from emitted creators. Operations that alter parent/child relations or share mesh data across objects would need explicit affected-ID metadata before they can be emitted safely.
+- The generated script is a trusted source artifact. Hand edits are preserved in the file and never reverse-synchronized into history. `bk run` execution is recorded as a non-replayable `script` revision and is never emitted by codegen.
+- `bk codegen --out` accepts only new or regular `.js` paths, rejects final symlinks even with `--force`, and rejects paths inside internal state (`scenes`, runtime, `locks`, `session`); `bk run` similarly rejects scripts resolving inside that internal state.
