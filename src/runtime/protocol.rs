@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub const SCHEMA: &str = "bk.result/1";
 
@@ -11,27 +11,6 @@ pub const EXIT_PARTIAL: i32 = 6;
 pub const EXIT_UNCERTAIN: i32 = 7;
 
 #[derive(Debug, Clone)]
-pub struct ErrorContext {
-    pub data: Value,
-    pub commit: Option<Value>,
-    pub preview: Option<Value>,
-    pub job_id: Option<String>,
-    pub warnings: Vec<Value>,
-}
-
-impl Default for ErrorContext {
-    fn default() -> Self {
-        Self {
-            data: json!({}),
-            commit: None,
-            preview: None,
-            job_id: None,
-            warnings: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct BkError {
     pub code: String,
     pub message: String,
@@ -40,7 +19,11 @@ pub struct BkError {
     pub uncertain: bool,
     pub exit_code: i32,
     pub details: Option<Value>,
-    pub context: ErrorContext,
+    pub data: Value,
+    pub commit: Option<Value>,
+    pub preview: Option<Value>,
+    pub job_id: Option<String>,
+    pub warnings: Vec<Value>,
 }
 
 impl BkError {
@@ -53,16 +36,16 @@ impl BkError {
             uncertain: false,
             exit_code,
             details: None,
-            context: ErrorContext::default(),
+            data: json!({}),
+            commit: None,
+            preview: None,
+            job_id: None,
+            warnings: Vec::new(),
         }
     }
 
     pub fn usage(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(code, message, EXIT_USAGE)
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new("NOT_FOUND", message, EXIT_NOT_FOUND)
     }
 
     pub fn state(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -79,39 +62,34 @@ impl BkError {
         err
     }
 
-    pub fn with_fix_hint(mut self, hint: impl Into<String>) -> Self {
+    pub fn fix_hint(mut self, hint: impl Into<String>) -> Self {
         self.fix_hint = Some(hint.into());
         self
     }
 
-    pub fn with_details(mut self, details: Value) -> Self {
+    pub fn details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
     }
 
     pub fn with_commit(mut self, commit: Value) -> Self {
-        self.context.commit = Some(commit);
+        self.commit = Some(commit);
         self
     }
 
     pub fn to_json(&self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("code".into(), Value::String(self.code.clone()));
-        obj.insert("message".into(), Value::String(self.message.clone()));
-        obj.insert(
-            "fix_hint".into(),
-            match &self.fix_hint {
-                Some(hint) => Value::String(hint.clone()),
-                None => Value::Null,
-            },
-        );
-        obj.insert("retryable".into(), Value::Bool(self.retryable));
-        obj.insert("uncertain".into(), Value::Bool(self.uncertain));
-        obj.insert("exit_code".into(), json!(self.exit_code));
+        let mut value = json!({
+            "code": &self.code,
+            "message": &self.message,
+            "fix_hint": &self.fix_hint,
+            "retryable": self.retryable,
+            "uncertain": self.uncertain,
+            "exit_code": self.exit_code,
+        });
         if let Some(details) = &self.details {
-            obj.insert("details".into(), details.clone());
+            value["details"] = details.clone();
         }
-        Value::Object(obj)
+        value
     }
 }
 
@@ -128,12 +106,11 @@ pub fn preview_not_requested() -> Value {
 }
 
 pub fn preview_pending(path: Option<&str>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("status".into(), Value::String("pending".into()));
+    let mut value = json!({ "status": "pending" });
     if let Some(path) = path {
-        obj.insert("path".into(), Value::String(path.to_string()));
+        value["path"] = json!(path);
     }
-    Value::Object(obj)
+    value
 }
 
 pub fn preview_succeeded(
@@ -142,29 +119,24 @@ pub fn preview_succeeded(
     height: Option<u64>,
     bytes: Option<u64>,
 ) -> Value {
-    let mut obj = Map::new();
-    obj.insert("status".into(), Value::String("succeeded".into()));
+    let mut value = json!({ "status": "succeeded" });
     if let Some(path) = path {
-        obj.insert("path".into(), Value::String(path.to_string()));
+        value["path"] = json!(path);
     }
     if let Some(width) = width {
-        obj.insert("width".into(), json!(width));
+        value["width"] = json!(width);
     }
     if let Some(height) = height {
-        obj.insert("height".into(), json!(height));
+        value["height"] = json!(height);
     }
     if let Some(bytes) = bytes {
-        obj.insert("bytes".into(), json!(bytes));
+        value["bytes"] = json!(bytes);
     }
-    Value::Object(obj)
+    value
 }
 
 pub fn preview_failed(error: &Value, paths: Vec<Value>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("status".into(), Value::String("failed".into()));
-    obj.insert("error".into(), error.clone());
-    obj.insert("paths".into(), Value::Array(paths));
-    Value::Object(obj)
+    json!({ "status": "failed", "error": error, "paths": paths })
 }
 
 #[derive(Debug, Clone)]
@@ -235,21 +207,16 @@ impl CommandResult {
     }
 
     pub fn failure(meta: Meta, err: BkError) -> Self {
-        let job_id = err.context.job_id.clone().or(meta.job_id);
         Self {
             ok: false,
             command: meta.command,
             session: meta.session,
-            job_id,
+            job_id: err.job_id.clone().or(meta.job_id),
             exit_code: err.exit_code,
-            data: err.context.data.clone(),
-            commit: err.context.commit.clone().unwrap_or_else(commit_none),
-            preview: err
-                .context
-                .preview
-                .clone()
-                .unwrap_or_else(preview_not_requested),
-            warnings: err.context.warnings.clone(),
+            data: err.data.clone(),
+            commit: err.commit.clone().unwrap_or_else(commit_none),
+            preview: err.preview.clone().unwrap_or_else(preview_not_requested),
+            warnings: err.warnings.clone(),
             error: Some(err),
         }
     }
@@ -266,9 +233,37 @@ impl CommandResult {
             "commit": self.commit,
             "preview": self.preview,
             "warnings": self.warnings,
-            "error": self.error.as_ref().map(|e| e.to_json()),
+            "error": self.error.as_ref().map(BkError::to_json),
         })
     }
+}
+
+pub fn terminal_state(state: &str) -> bool {
+    matches!(state, "succeeded" | "failed" | "cancelled")
+}
+
+pub fn is_session_not_running(error: &Value) -> bool {
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+    (code == "CONNECTION_ERROR" || code == "NOT_FOUND")
+        && (message.contains("is not running") || message.contains("not live"))
+}
+
+pub fn is_lost_reply(error: &Value) -> bool {
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    if code != "CONNECTION_ERROR" || is_session_not_running(error) {
+        return false;
+    }
+    if let Some(details) = error.get("details").and_then(Value::as_object) {
+        if details.contains_key("command")
+            || details.contains_key("retried")
+            || details.contains_key("silent_ms")
+        {
+            return true;
+        }
+    }
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+    message.contains("dropped") || message.contains("stopped responding")
 }
 
 pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
@@ -292,9 +287,7 @@ pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
         .unwrap_or(false);
     let details = error.get("details").cloned();
 
-    let session_not_running = (code == "CONNECTION_ERROR" || code == "NOT_FOUND")
-        && (message.contains("is not running") || message.contains("not live"));
-    if session_not_running {
+    if is_session_not_running(error) {
         let name = session.unwrap_or("default");
         let mut err = BkError::state(
             "SESSION_NOT_RUNNING",
@@ -310,8 +303,8 @@ pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
     let exit_code = match code.as_str() {
         "VALIDATION_ERROR" | "PARSE_ERROR" | "UNKNOWN_COMMAND" | "INVALID_ARGUMENTS" => EXIT_USAGE,
         "NOT_FOUND" => EXIT_NOT_FOUND,
-        "INVALID_STATE" | "CONFLICT" | "PERMISSION_DENIED" | "SESSION_STOPPING" => EXIT_STATE,
-        "JOB_CANCELLED" => EXIT_STATE,
+        "INVALID_STATE" | "CONFLICT" | "PERMISSION_DENIED" | "SESSION_STOPPING"
+        | "JOB_CANCELLED" => EXIT_STATE,
         _ => EXIT_ERROR,
     };
     let mut err = BkError::new(code, message, exit_code);
@@ -319,35 +312,4 @@ pub fn map_upstream_error(error: &Value, session: Option<&str>) -> BkError {
     err.retryable = retryable;
     err.details = details;
     err
-}
-
-pub fn terminal_state(state: &str) -> bool {
-    matches!(state, "succeeded" | "failed" | "cancelled")
-}
-
-pub fn stderr_warning(stderr: &str) -> Option<Value> {
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let snippet: String = trimmed.chars().take(2000).collect();
-    Some(json!({
-        "code": "BA_STDERR",
-        "message": snippet,
-    }))
-}
-
-pub fn truncate_text(input: &str, limit: usize) -> String {
-    if input.len() <= limit {
-        return input.to_string();
-    }
-    let mut end = limit;
-    while !input.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
-    format!(
-        "{}... [{} bytes truncated]",
-        &input[..end],
-        input.len() - end
-    )
 }
