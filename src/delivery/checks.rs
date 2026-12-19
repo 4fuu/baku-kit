@@ -11,6 +11,9 @@ use super::profiles::{
     GAME_PRESERVE_UV_SEAMS, GAME_WELD_DUPLICATE_VERTICES, PINNED_BAKU_COMMIT,
     PINNED_BLENDER_VERSION,
 };
+use super::render::{
+    validate_render_output, validate_render_transform, RENDER_FORMAT, RENDER_PNG_COUNT,
+};
 
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
 pub const CHECK_PLAN_SCHEMA: &str = "bk.check-plan/1";
@@ -283,16 +286,13 @@ fn output_spec(role: &str) -> Option<(&'static str, &'static str, &'static str, 
         "stl" => Some(("stl", "print/asset.stl", "millimeters", "freeze")),
         "lod" => Some(("glb", "game/lod1.glb", "meters", "glb")),
         "collision" => Some(("glb", "game/collision.glb", "meters", "glb")),
+        "render" => Some((RENDER_FORMAT, "renders/product-closeup.json", "", "glb")),
         _ => None,
     }
 }
 
 fn integrated_derived_role(role: &str) -> bool {
     matches!(role, "lod" | "collision")
-}
-
-fn unintegrated_derived_role(role: &str) -> bool {
-    matches!(role, "render")
 }
 
 fn required_str<'a>(
@@ -2210,6 +2210,31 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
             }
         }
     }
+    let render_declared = plan.outputs.iter().any(|output| output == "render");
+    if render_declared {
+        if plan.profile != "product" {
+            return Err("render output role is supported only for the product profile".into());
+        }
+        let expected = vec!["glb".to_string(), "render".to_string()];
+        if plan.outputs != expected {
+            return Err("product outputs must declare baseline glb and render".into());
+        }
+        let found = plan.checks.iter().any(|check| {
+            check.rule == "product.fixed_closeup"
+                && check.role == "render"
+                && check.lod.is_none()
+                && check.parent_role.as_deref() == Some("glb")
+                && check.transform_kind == "render_from_reopened_glb"
+        });
+        if !found {
+            return Err(
+                "product render output requires its planned fixed close-up check bound to glb"
+                    .into(),
+            );
+        }
+    } else if plan.profile == "product" {
+        return Err("product profile requires glb and render outputs".into());
+    }
     let mut seen_rules = BTreeSet::new();
     for check in &plan.checks {
         if check.rule.trim().is_empty()
@@ -2295,6 +2320,31 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
                         check.rule
                     ));
                 }
+            } else if check.role == "render" {
+                if !plan.outputs.contains(&check.role) {
+                    return Err(format!(
+                        "planned check '{}' targets render output that is not in plan outputs",
+                        check.rule
+                    ));
+                }
+                if check.lod.is_some() {
+                    return Err(format!(
+                        "planned render check '{}' must not declare a LOD",
+                        check.rule
+                    ));
+                }
+                if check.parent_role.as_deref() != Some(spec.3) {
+                    return Err(format!(
+                        "planned render check '{}' parent role {:?} does not match '{}'",
+                        check.rule, check.parent_role, spec.3
+                    ));
+                }
+                if check.transform_kind != "render_from_reopened_glb" {
+                    return Err(format!(
+                        "planned render check '{}' must use render_from_reopened_glb transform",
+                        check.rule
+                    ));
+                }
             } else {
                 if !plan.outputs.contains(&check.role) {
                     return Err(format!(
@@ -2320,17 +2370,6 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
                 return Err(format!(
                     "planned check '{}' for role '{}' cannot declare a bound LOD or parent",
                     check.rule, check.role
-                ));
-            }
-        } else if unintegrated_derived_role(&check.role) {
-            if !check
-                .parent_role
-                .as_deref()
-                .is_some_and(|parent| plan.outputs.contains(&parent.to_string()))
-            {
-                return Err(format!(
-                    "planned derived check '{}' must have a planned output parent role",
-                    check.rule
                 ));
             }
         } else {
@@ -2511,7 +2550,8 @@ fn validate_part_mapping(
         }
         match item.get("output_id") {
             Some(Value::String(output_id)) if !output_id.trim().is_empty() => {
-                if matches!(role, "glb" | "lod" | "collision") && output_id != source_id {
+                if matches!(role, "glb" | "lod" | "collision" | "render") && output_id != source_id
+                {
                     return Err((
                         "invalid_part_mapping",
                         format!(
@@ -2717,6 +2757,18 @@ fn validate_measurement_entry(
         "lod" | "collision" => {
             validate_derived_transform(role, transform, binding)?;
         }
+        "render" => {
+            let render_output = binding["outputs"].get("render").ok_or_else(|| {
+                (
+                    "wrong_transform",
+                    format!(
+                        "rule '{}' render transform has no bound render output",
+                        check.rule
+                    ),
+                )
+            })?;
+            validate_render_transform(transform, render_output)?;
+        }
         "stl" => {
             let report = transform.get("export_report");
             let valid = report
@@ -2920,6 +2972,72 @@ fn validate_measurement(
                 ));
             }
         }
+        if check.role == "render" {
+            let bound = context.binding["outputs"].get("render").ok_or_else(|| {
+                (
+                    "invalid_render_binding",
+                    format!("rule '{}' has no bound render output", check.rule),
+                )
+            })?;
+            let png_count = bound["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|file| file["format"].as_str() == Some("PNG"))
+                .count() as u64;
+            if png_count != RENDER_PNG_COUNT || record.measured != Some(json!(png_count)) {
+                return Err((
+                    "invalid_render_measurement",
+                    format!(
+                        "rule '{}' measured {:?} does not match {} bound rendered PNGs",
+                        record.rule, record.measured, RENDER_PNG_COUNT
+                    ),
+                ));
+            }
+            if evidence.get("all_checks_passed").and_then(Value::as_bool) != Some(true) {
+                return Err((
+                    "wrong_render_checks",
+                    format!(
+                        "rule '{}' does not bind all studio checks as passing",
+                        check.rule
+                    ),
+                ));
+            }
+            for key in [
+                "input_glb",
+                "files",
+                "render",
+                "effective_camera",
+                "target",
+                "checks",
+                "visibility",
+                "material_comparison",
+            ] {
+                if evidence.get(key) != bound.get(key) {
+                    return Err((
+                        "wrong_render_evidence",
+                        format!(
+                            "rule '{}' evidence field '{key}' differs from the bound render output",
+                            check.rule
+                        ),
+                    ));
+                }
+            }
+            let studio = evidence.get("studio_evidence").and_then(Value::as_object);
+            if studio.is_none_or(|studio| {
+                studio.get("path") != bound.get("path")
+                    || studio.get("sha256") != bound.get("sha256")
+                    || studio.get("bytes") != bound.get("bytes")
+            }) {
+                return Err((
+                    "wrong_render_evidence",
+                    format!(
+                        "rule '{}' studio evidence reference does not match the bound JSON file",
+                        check.rule
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3042,7 +3160,7 @@ pub fn evaluate_checks(
                 );
                 plan_error = true;
             }
-            let valid_lod = if role == "collision" {
+            let valid_lod = if role == "collision" || role == "render" {
                 output.get("lod").is_some_and(Value::is_null)
             } else if role == "lod" {
                 output.get("lod").and_then(Value::as_u64) == Some(1)
@@ -3136,6 +3254,29 @@ pub fn evaluate_checks(
                         "delivery.binding",
                         status,
                         format!("binding output '{role}': {message}"),
+                    );
+                    plan_error = true;
+                }
+            }
+            if role == "render" {
+                if let Some(glb_output) = binding_outputs_map.get("glb") {
+                    if let Err((status, message)) =
+                        validate_render_output(output, glb_output, &plan.target_parts)
+                    {
+                        block(
+                            &mut blocking,
+                            "delivery.binding",
+                            status,
+                            format!("binding output 'render': {message}"),
+                        );
+                        plan_error = true;
+                    }
+                } else {
+                    block(
+                        &mut blocking,
+                        "delivery.binding",
+                        "wrong_render_parent",
+                        "binding output 'render' requires a bound glb parent".into(),
                     );
                     plan_error = true;
                 }
@@ -3371,20 +3512,6 @@ pub fn evaluate_checks(
                     )
                 }),
             });
-            continue;
-        }
-
-        if unintegrated_derived_role(&check.role) {
-            block(
-                &mut blocking,
-                &record.rule,
-                "unsupported_derived_role",
-                format!(
-                    "derived role '{}' is not integrated in delivery and cannot pass",
-                    check.role
-                ),
-            );
-            counts.fail += 1;
             continue;
         }
 
@@ -3922,22 +4049,221 @@ mod tests {
             .any(|item| item.status == "wrong_binding_parent"));
     }
 
-    #[test]
-    fn unintegrated_render_role_cannot_pass_with_reused_glb_artifact() {
-        let binding = binding_with_outputs(json!({
+    fn product_render_output(glb_sha: &str, glb_bytes: u64, glb_triangles: u64) -> Value {
+        let sha = |digit: char| digit.to_string().repeat(64);
+        let unit = 1.0 / 3.0_f64.sqrt();
+        let glb_sha = glb_sha.to_string();
+        let evidence_sha = sha('6');
+        let material_a_sha = sha('4');
+        let material_b_sha = sha('5');
+        let lock_sha = sha('9');
+        let mut files = vec![
+            json!({"role": "primary", "path": "renders/product-closeup.png", "sha256": sha('1'), "bytes": 1001, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "target_mask", "path": "renders/product-closeup-mask.png", "sha256": sha('2'), "bytes": 1002, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "target_only_mask", "path": "renders/product-closeup-target-only-mask.png", "sha256": sha('2'), "bytes": 1002, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "no_target_reference", "path": "renders/product-closeup-no-target.png", "sha256": sha('3'), "bytes": 1003, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "material_a", "path": "renders/material-a.png", "sha256": material_a_sha, "bytes": 1004, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "material_b", "path": "renders/material-b.png", "sha256": material_b_sha, "bytes": 1005, "format": "PNG", "width": 1024, "height": 1024}),
+            json!({"role": "material_control", "path": "renders/material-control.png", "sha256": material_a_sha, "bytes": 1004, "format": "PNG", "width": 1024, "height": 1024}),
+        ];
+        files.push(json!({"role": "evidence", "path": "renders/product-closeup.json", "sha256": evidence_sha, "bytes": 38_946, "format": "JSON"}));
+        let camera = json!({
+            "name": "BK_Studio_Camera",
+            "type": "PERSP",
+            "view": "isometric",
+            "direction_source": [1.0, -1.0, 1.0],
+            "direction_normalized": [unit, -unit, unit],
+            "view_direction": [unit, -unit, unit],
+            "lens_mm": 50.0,
+            "sensor_width_mm": 36.0,
+            "sensor_fit": "HORIZONTAL",
+            "shift_x": 0.0,
+            "shift_y": 0.0,
+            "margin_factor": 1.35,
+            "target_m": [0.0, 0.0, 0.0],
+            "location_m": [0.2 * unit, -0.2 * unit, 0.2 * unit],
+            "rotation_euler": [0.9553, 0.0, std::f64::consts::FRAC_PI_4],
+            "matrix_world": [1.0, 0.0, 0.0, 0.2 * unit, 0.0, 1.0, 0.0, -0.2 * unit, 0.0, 0.0, 1.0, 0.2 * unit, 0.0, 0.0, 0.0, 1.0],
+            "distance_m": 0.2,
+            "frame_width_m": 0.144,
+            "pixels_per_meter": 1024.0 / 0.144,
+            "clip_start_m": 0.001,
+            "clip_end_m": 1020.0,
+            "locked_sha256": lock_sha,
+        });
+        let slots = json!({"data_materials": ["ShellPaint"], "data_name": "ShellMesh", "slot_count": 1, "slots": [{"index": 0, "link": "DATA", "material": "ShellPaint"}]});
+        let checks = json!({
+            "studio": {
+                "input_digest_bound": true, "fresh_glb_reopen": true, "raw_glb_contract_verified": true,
+                "backface_culling_faithful": true, "locked_camera_and_rig": true,
+                "locked_params_identical_across_variants": true, "renders_non_empty": true,
+                "target_visible": true, "target_visible_fraction": true, "target_contribution": true,
+                "control_matches_material": true, "materials_differ": true,
+                "target_and_scene_opaque": true, "material_change_on_target": true,
+                "material_change_half_mask": true, "material_change_localized_to_target": true,
+                "source_unchanged": true, "scene_restored": true, "outputs_fresh": true
+            },
+            "target_visibility": {
+                "mask_valid": true, "mask_not_clipped": true, "mask_centered": true,
+                "target_only_mask_valid": true, "target_only_mask_not_clipped": true,
+                "target_only_mask_centered": true, "visible_ratio_met": true,
+                "target_contribution_met": true, "primary_region_has_content": true
+            },
+            "material": {
+                "params_identical_except_material": true, "same_material_control_identical": true,
+                "same_material_control_sha256_equal": true, "material_a_vs_b_differs": true,
+                "inside_target_mask_half_met": true, "inside_target_mask_significant_met": true,
+                "material_change_localized_to_target": true, "non_empty_primary": true,
+                "non_empty_target_mask": true, "non_empty_target_only_mask": true,
+                "non_empty_material_a": true, "non_empty_material_b": true, "non_empty_material_control": true
+            },
+            "isolation": {
+                "fresh_isolated_runtime": true, "fresh_session": true, "session_closed": true,
+                "source_glb_read_only": true, "source_glb_unchanged": true, "scene_restored": true,
+                "inspection_unchanged": true, "scene_fingerprint_unchanged": true, "outputs_fresh": true,
+                "cleanup_target_materials_restored": true, "cleanup_source_lights_restored": true,
+                "cleanup_scene_camera_world_restored": true, "cleanup_render_settings_restored": true,
+                "cleanup_backface_culling_restored": true, "cleanup_helpers_removed": true,
+                "cleanup_object_count_preserved": true
+            },
+            "locked": {
+                "identical_across_variants": true, "mask_camera_render_and_color_equal": true,
+                "target_only_mask_and_no_target_locks_verified": true, "view_is_isometric": true,
+                "resolution_fixed_1024": true, "samples_fixed_16": true,
+                "seed_fixed_20261219": true, "target_unique_visible_mesh": true
+            },
+            "culling": {
+                "raw_glb_contract_verified": true, "backface_culling_faithful": true,
+                "importer_slot_mapping_verified": true, "primary_a_b_control_and_masks_consistent": true
+            },
+            "opacity": {"policy_opaque_only": true, "target_opaque": true, "scene_visible_opaque": true},
+        });
+        let margins = json!({"left": 100, "top": 100, "right": 824, "bottom": 824});
+        let visibility = json!({
+            "visible": true, "decoded": true,
+            "mask_pixels": 1000, "visible_pixels": 1000, "target_only_pixels": 1200,
+            "visible_ratio": 1000.0 / 1200.0, "occlusion_ratio": 1.0 - 1000.0 / 1200.0,
+            "minimum_visible_ratio": 0.5,
+            "coverage_ratio": 1000.0 / 1_048_576.0,
+            "target_only_coverage_ratio": 1200.0 / 1_048_576.0,
+            "bbox_px": [100, 100, 200, 200], "target_only_bbox_px": [100, 100, 200, 200],
+            "margins_px": margins, "target_only_margins_px": margins,
+            "centroid_px": [150.0, 150.0], "target_only_centroid_px": [150.0, 150.0],
+            "clipped": false, "centered": true, "target_only_clipped": false, "target_only_centered": true,
+            "contribution": {
+                "mask_pixels": 1000, "changed_pixels": 1000, "significant_pixels": 900,
+                "significant_fraction": 0.9, "max_channel_delta": 100, "mean_channel_delta": 40.0,
+                "minimum_significant_pixels": 250,
+                "thresholds": {"foreground_channel_delta": 8, "significant_fraction": 0.5}
+            },
+            "primary_region": {
+                "pixels": 1000, "differs_from_background_fraction": 0.9,
+                "distinct_colors": 5, "mean_rgb": [1.0, 2.0, 3.0]
+            }
+        });
+        let material = json!({
+            "material_a_sha256": material_a_sha,
+            "material_b_sha256": material_b_sha,
+            "material_control_sha256": material_a_sha,
+            "controlled_material_sha256": {"a": sha('7'), "b": sha('8')},
+            "same_material_control_changed_pixels": 0,
+            "material_a_vs_b_inside_changed": 600,
+            "material_a_vs_b_inside_significant": 300,
+            "material_a_vs_b_mean_channel_delta": 20.0,
+            "material_a_vs_b_region_color_distance": 30.0,
+            "material_a_vs_b_region_mean_rgb": {"a": [0.0, 0.0, 0.0], "b": [30.0, 0.0, 0.0]},
+            "material_a_vs_b_outside_dilated_changed": 0,
+            "material_a_vs_b_changed_pixels": 700,
+            "material_a_vs_b_thresholds": {
+                "inside_target_mask_changed_fraction": 0.5,
+                "inside_target_mask_significant_pixels": 250,
+                "global_significant_pixels": 250,
+                "mean_channel_delta": 2.0,
+                "region_color_distance": 20.0
+            },
+            "single_visible_mesh": true, "localized_to_target": true
+        });
+        let render = json!({
+            "schema": "bk.studio/1",
+            "method": "controlled_cycles_cpu_studio_capture",
+            "resolution": 1024,
+            "resolution_xy": [1024, 1024],
+            "samples": 16,
+            "seed": 20261219,
+            "engine": "CYCLES",
+            "device": "CPU",
+            "exposure": 0.0,
+            "color_management": {
+                "display_device": "sRGB", "view_transform": "Standard", "look": "None",
+                "exposure": 0.0, "gamma": 1.0, "use_curve_mapping": false
+            },
+            "lights": [
+                {"name": "BK_Studio_Key", "type": "SUN", "energy": 1.5, "angle": 0.05, "color": [1.0, 1.0, 1.0], "direction_from_target": [0.0, 0.0, 1.0], "hide_render": false},
+                {"name": "BK_Studio_Fill", "type": "SUN", "energy": 0.55, "angle": 0.10, "color": [1.0, 1.0, 1.0], "direction_from_target": [0.0, 1.0, 0.0], "hide_render": false},
+                {"name": "BK_Studio_Rim", "type": "SUN", "energy": 0.9, "angle": 0.04, "color": [1.0, 1.0, 1.0], "direction_from_target": [1.0, 0.0, 0.0], "hide_render": false}
+            ],
+            "world": {"name": "BK_Studio_World", "strength": 1.0, "color": [0.13, 0.145, 0.17]},
+            "scene_unit_scale_length": 1.0,
+            "runtime_version": "ba 0.7.5 (9664773 2026-12-18)",
+            "expected_version": "0.7.5",
+            "locked_schema": "bk.studio.locked/1",
+            "locked_sha256": lock_sha,
+        });
+        let radius = 0.5 * (0.04_f64 * 0.04 + 0.06 * 0.06 + 0.08 * 0.08).sqrt();
+        let target = json!({
+            "id": "shell", "name": "Shell", "type": "MESH", "selection": "single_visible_mesh",
+            "opaque": true, "opacity_policy": "opaque_only",
+            "bounds_m": {"min": [-0.02, -0.03, -0.04], "max": [0.02, 0.03, 0.04]},
+            "dimensions_m": [0.04, 0.06, 0.08], "center_m": [0.0, 0.0, 0.0], "radius_m": radius,
+            "vertices": 24, "triangles": glb_triangles,
+            "material_slots": slots, "material_slots_restored": slots,
+            "used_materials": [{"name": "ShellPaint", "opaque": true, "raw_material_index": 0}]
+        });
+        json!({
+            "format": "studio_render",
+            "lod": Value::Null,
+            "path": "renders/product-closeup.json",
+            "sha256": evidence_sha,
+            "bytes": 38_946,
+            "parent_role": "glb",
+            "parent_sha256": glb_sha,
+            "input_glb": {"role": "glb", "path": "web/asset.glb", "sha256": glb_sha, "bytes": glb_bytes, "triangles": glb_triangles},
+            "files": files,
+            "files_sha256": super::super::sha256::hash_bytes(
+                serde_json::to_string(&json!(files)).unwrap().as_bytes()
+            ),
+            "render": render,
+            "effective_camera": camera,
+            "target": target,
+            "checks": checks,
+            "visibility": visibility,
+            "material_comparison": material,
+        })
+    }
+
+    fn product_binding() -> (Value, Vec<String>) {
+        let glb_sha = "c".repeat(64);
+        let mut binding = binding_with_outputs(json!({
             "glb": {
                 "format": "glb", "lod": 0, "path": "web/asset.glb",
-                "sha256": "c".repeat(64), "bytes": 30,
+                "sha256": glb_sha, "bytes": 2896, "units": "meters",
                 "parent_role": "freeze", "parent_sha256": "b".repeat(64),
+                "raw_triangles": 12
             },
+            "render": product_render_output(&glb_sha, 2896, 12),
         }));
-        let parts = vec!["A".to_string(), "B".to_string()];
-        let mut plan = CheckPlan {
+        binding["profile"] = json!("product");
+        binding["part_ids"] = json!(["shell"]);
+        (binding, vec!["shell".to_string()])
+    }
+
+    fn product_plan(parts: &[String]) -> CheckPlan {
+        CheckPlan {
             schema: CHECK_PLAN_SCHEMA.into(),
             policy_version: POLICY_VERSION.into(),
             profile: "product".into(),
-            outputs: vec!["glb".into()],
-            target_parts: parts.clone(),
+            outputs: vec!["glb".into(), "render".into()],
+            target_parts: parts.to_vec(),
             checks: vec![check!(
                 "product.fixed_closeup",
                 "product",
@@ -3945,74 +4271,230 @@ mod tests {
                 None,
                 CheckScope::Artifact,
                 "renders",
-                json!(1),
+                json!(7),
                 CheckComparison::GreaterOrEqual,
                 Some("glb"),
                 "render_from_reopened_glb",
             )],
-        };
-        let glb = &binding["outputs"]["glb"];
+        }
+    }
+
+    fn product_record(binding: &Value, parts: &[String]) -> CheckRecord {
+        let render = &binding["outputs"]["render"];
         let artifact = json!({
             "role": "render",
             "lod": Value::Null,
-            "path": glb["path"],
-            "sha256": glb["sha256"],
-            "bytes": glb["bytes"],
-            "parent_sha256": glb["sha256"],
-            "transform": {
-                "kind": "render_from_reopened_glb",
-                "runtime_version": "ba test",
+            "path": render["path"],
+            "sha256": render["sha256"],
+            "bytes": render["bytes"],
+            "parent_sha256": render["parent_sha256"],
+            "transform": super::super::render::render_transform(render),
+            "part_mapping": parts.iter().map(|part| json!({"source_id": part, "output_id": part})).collect::<Vec<_>>(),
+        });
+        let evidence = json!({
+            "binding": binding,
+            "measurement": {"role": "render", "lod": Value::Null, "artifact": artifact},
+            "all_checks_passed": true,
+            "input_glb": render["input_glb"],
+            "files": render["files"],
+            "render": render["render"],
+            "effective_camera": render["effective_camera"],
+            "target": render["target"],
+            "checks": render["checks"],
+            "visibility": render["visibility"],
+            "material_comparison": render["material_comparison"],
+            "studio_evidence": {
+                "path": render["path"],
+                "sha256": render["sha256"],
+                "bytes": render["bytes"],
             },
-            "part_mapping": parts.iter().map(|part| json!({
-                "source_id": part,
-                "output_id": part,
-            })).collect::<Vec<_>>(),
         });
         let mut record = CheckRecord::required(
             "product",
             "product.fixed_closeup",
-            CheckMeasurement::new(json!(1), "renders", json!(1)),
-            json!({
-                "binding": binding,
-                "part_scope": {"parts": parts, "complete": true},
-                "measurement": {
-                    "role": "render",
-                    "lod": Value::Null,
-                    "artifact": artifact,
-                },
-            }),
+            CheckMeasurement::new(json!(7), "renders", json!(7)),
+            evidence,
             true,
-            "forged render count reusing GLB artifact",
+            "fixed close-up",
         );
         record.role = Some("render".into());
         record.scope = Some("artifact".into());
-        let gate = evaluate_checks(&[record.clone()], &plan, &context(&binding, &parts));
-        assert!(!gate.passed);
-        assert!(gate
-            .blocking
-            .iter()
-            .any(|item| item.status == "unsupported_derived_role"));
+        record
+    }
 
-        plan.outputs = vec!["glb".into(), "render".into()];
-        let mut fake_binding = binding;
-        fake_binding["outputs"]["render"] = json!({
-            "format": "glb",
-            "lod": 0,
-            "path": "web/asset.glb",
-            "sha256": "c".repeat(64),
-            "bytes": 30,
-        });
-        record.evidence["binding"] = fake_binding.clone();
-        let gate = evaluate_checks(&[record], &plan, &context(&fake_binding, &parts));
-        assert!(!gate.passed);
+    fn product_gate(binding: &Value, parts: &[String]) -> GateReport {
+        let plan = product_plan(parts);
+        let record = product_record(binding, parts);
+        evaluate_checks(&[record], &plan, &context(binding, parts))
+    }
+
+    fn assert_product_gate_rejects(binding: &Value, parts: &[String], status: &str) {
+        let gate = product_gate(binding, parts);
+        assert!(!gate.passed, "expected product rejection with {status}");
+        assert!(
+            gate.blocking.iter().any(|item| item.status == status),
+            "expected blocking status '{status}', got {:?}",
+            gate.blocking
+        );
+    }
+
+    #[test]
+    fn product_render_binding_binds_files_camera_checks_and_rejects_tamper() {
+        let (binding, parts) = product_binding();
+        assert!(plan_valid(&product_plan(&parts)).is_ok());
+        let gate = product_gate(&binding, &parts);
+        assert!(
+            gate.passed,
+            "valid product render binding blocked: {:?}",
+            gate.blocking
+        );
+        assert_eq!(gate.counts.pass, 1);
+
+        let mut wrong_path = binding.clone();
+        wrong_path["outputs"]["render"]["path"] = json!("renders/other.json");
+        assert_product_gate_rejects(&wrong_path, &parts, "wrong_binding_path");
+
+        let mut wrong_format = binding.clone();
+        wrong_format["outputs"]["render"]["format"] = json!("glb");
+        assert_product_gate_rejects(&wrong_format, &parts, "wrong_binding_format");
+
+        let mut wrong_parent = binding.clone();
+        wrong_parent["outputs"]["render"]["parent_sha256"] = json!("f".repeat(64));
+        assert_product_gate_rejects(&wrong_parent, &parts, "wrong_render_parent");
+
+        for mutate in [
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["files"][0]["sha256"] = json!("f".repeat(64));
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["files"][1]["path"] =
+                    json!("renders/product-closeup.png");
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["files"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["effective_camera"]["view_direction"] =
+                    json!([0.0, 0.0, 1.0]);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["effective_camera"]["direction_source"] =
+                    json!([-1.0, 1.0, 1.0]);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["effective_camera"]["locked_sha256"] =
+                    json!("f".repeat(64));
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["render"]["resolution"] = json!(512);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["render"]["samples"] = json!(8);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["render"]["seed"] = json!(7);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["checks"]["studio"]["target_visible"] = json!(false);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["checks"]["studio"]["forged"] = json!(true);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["checks"]["target_visibility"]["visible_ratio_met"] =
+                    json!(false);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("checks");
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["visibility"]["visible_ratio"] = json!(0.4);
+                binding["outputs"]["render"]["visibility"]["occlusion_ratio"] = json!(0.6);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["visibility"]["visible_ratio"] = json!(0.9);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["material_comparison"]
+                    ["material_a_vs_b_region_color_distance"] = json!(10.0);
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["material_comparison"]["material_b_sha256"] = binding
+                    ["outputs"]["render"]["material_comparison"]["material_a_sha256"]
+                    .clone();
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["target"]["id"] = json!("other");
+            },
+            |binding: &mut Value| {
+                binding["outputs"]["render"]["target"]["selection"] = json!("guessed");
+            },
+        ] {
+            let mut mutated = binding.clone();
+            mutate(&mut mutated);
+            let gate = product_gate(&mutated, &parts);
+            assert!(
+                !gate.passed,
+                "tampered product binding unexpectedly passed: {:?}",
+                mutated["outputs"]["render"]
+            );
+        }
+
+        let mut wrong_measurement = product_record(&binding, &parts);
+        wrong_measurement.measured = Some(json!(6));
+        let gate = evaluate_checks(
+            &[wrong_measurement],
+            &product_plan(&parts),
+            &context(&binding, &parts),
+        );
         assert!(gate
             .blocking
             .iter()
-            .any(|item| item.status == "invalid_plan"));
+            .any(|item| item.status == "invalid_render_measurement"));
+
+        let mut forged_evidence = product_record(&binding, &parts);
+        forged_evidence.evidence["effective_camera"]["view"] = json!("front");
+        let gate = evaluate_checks(
+            &[forged_evidence],
+            &product_plan(&parts),
+            &context(&binding, &parts),
+        );
         assert!(gate
             .blocking
             .iter()
-            .any(|item| item.status == "unsupported_output_role"));
+            .any(|item| item.status == "wrong_render_evidence"));
+
+        let mut forged_transform = product_record(&binding, &parts);
+        forged_transform.evidence["measurement"]["artifact"]["transform"]["effective_camera"]
+            ["view"] = json!("front");
+        let gate = evaluate_checks(
+            &[forged_transform],
+            &product_plan(&parts),
+            &context(&binding, &parts),
+        );
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_transform"));
+
+        let mut wrong_role_plan = product_plan(&parts);
+        wrong_role_plan.checks[0].role = "glb".into();
+        assert!(plan_valid(&wrong_role_plan).is_err());
+
+        let mut missing_render_plan = product_plan(&parts);
+        missing_render_plan.outputs = vec!["glb".into()];
+        assert!(plan_valid(&missing_render_plan).is_err());
+
+        let mut wrong_output_binding = binding.clone();
+        let glb_output = wrong_output_binding["outputs"]["glb"].clone();
+        wrong_output_binding["outputs"]["render"] = glb_output;
+        assert_product_gate_rejects(&wrong_output_binding, &parts, "wrong_binding_format");
     }
 
     #[test]

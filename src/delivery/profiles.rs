@@ -63,7 +63,8 @@ impl DeliveryProfile {
 
     pub fn outputs(self) -> Vec<&'static str> {
         match self {
-            Self::Mobile | Self::Web | Self::Product => vec!["glb"],
+            Self::Mobile | Self::Web => vec!["glb"],
+            Self::Product => vec!["glb", "render"],
             Self::Game => vec!["collision", "glb", "lod"],
             Self::Print => vec!["stl"],
             Self::Film => Vec::new(),
@@ -117,6 +118,12 @@ impl DeliveryProfile {
                 "closeup_direction": [0.5773502691896258, -0.5773502691896258, 0.5773502691896258],
                 "closeup_direction_source": [1.0, -1.0, 1.0],
                 "closeup_resolution": [1024u32, 1024u32],
+                "closeup_samples": 16u32,
+                "closeup_seed": 20261219u64,
+                "closeup_engine": "CYCLES",
+                "closeup_device": "CPU",
+                "closeup_outputs": ["primary", "target_mask", "target_only_mask", "no_target_reference", "material_a", "material_b", "material_control"],
+                "closeup_evidence": "renders/product-closeup.json",
             }),
         }
     }
@@ -321,7 +328,7 @@ mod tests {
         let length = (direction.iter().map(|value| value * value).sum::<f64>()).sqrt();
         assert!((length - 1.0).abs() < 1e-12);
         assert!(DeliveryProfile::Film.outputs().is_empty());
-        assert_eq!(DeliveryProfile::Product.outputs(), vec!["glb"]);
+        assert_eq!(DeliveryProfile::Product.outputs(), vec!["glb", "render"]);
     }
 
     #[test]

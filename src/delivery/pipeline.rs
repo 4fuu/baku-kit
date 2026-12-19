@@ -28,6 +28,10 @@ use super::profiles::{
     DeliveryProfile, PrintValidationRequest, GAME_COLLISION_PROMISE, GAME_COLLISION_RATIO,
     GAME_LOD1_RATIO, MIB, PRINT_WALL_NOMINAL_MIN_MM, PRINT_WALL_NUMERIC_TOLERANCE_MM,
 };
+use super::render::{
+    build_render_stage, render_transform, reverify_render_stage, RENDER_EVIDENCE_PATH,
+    RENDER_PNG_COUNT,
+};
 use super::sha256;
 
 pub const DELIVERY_SCHEMA: &str = "bk.delivery/1";
@@ -539,6 +543,15 @@ fn verify_bound_artifacts(staging: &Path, binding: &Value) -> Result<(), BkError
             output["sha256"].as_str().unwrap_or(""),
             output["bytes"].as_u64().unwrap_or(0),
         );
+        for (index, file) in output["files"].as_array().into_iter().flatten().enumerate() {
+            let role = file["role"].as_str().unwrap_or("file");
+            check(
+                &format!("output.{key}.file[{index}].{role}"),
+                file["path"].as_str().unwrap_or(""),
+                file["sha256"].as_str().unwrap_or(""),
+                file["bytes"].as_u64().unwrap_or(0),
+            );
+        }
     }
     if !mismatches.is_empty() {
         return Err(BkError::state(
@@ -670,6 +683,44 @@ fn verify_publish_bundle(
         return Err(BkError::state(
             "DELIVERY_BINDING_MISMATCH",
             "Game optimization directory exists for a plan without LOD/collision outputs",
+        ));
+    }
+    if plan.outputs.iter().any(|output| output == "render") {
+        let bound_render = binding["outputs"].get("render").ok_or_else(|| {
+            BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                "Plan declares render output but binding has no render artifact",
+            )
+        })?;
+        if manifest_outputs.get("render") != Some(bound_render) {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                "Staged manifest render output differs from the internal check binding",
+            ));
+        }
+        let bound_glb = binding["outputs"].get("glb").ok_or_else(|| {
+            BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                "Plan declares render output but binding has no final GLB",
+            )
+        })?;
+        let glb_sha = bound_glb["sha256"].as_str().ok_or_else(|| {
+            BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                "Bound final GLB has no digest for render reverification",
+            )
+        })?;
+        let glb_bytes = bound_glb["bytes"].as_u64().ok_or_else(|| {
+            BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                "Bound final GLB has no byte count for render reverification",
+            )
+        })?;
+        reverify_render_stage(staging, bound_render, glb_sha, glb_bytes, allowed_parts)?;
+    } else if staging.join("renders").exists() {
+        return Err(BkError::state(
+            "DELIVERY_BINDING_MISMATCH",
+            "Rendered studio directory exists for a plan without a render output",
         ));
     }
     let reports = manifest["reports"].as_object().ok_or_else(|| {
@@ -1770,6 +1821,8 @@ fn build_check_plan(
             "glb".to_string(),
             "lod".to_string(),
         ];
+    } else if profile == Some(DeliveryProfile::Product) {
+        outputs = vec!["glb".to_string(), "render".to_string()];
     }
     let mut checks = Vec::new();
     macro_rules! planned {
@@ -2237,7 +2290,7 @@ fn build_check_plan(
                     None,
                     CheckScope::Artifact,
                     "renders",
-                    json!(1),
+                    json!(RENDER_PNG_COUNT),
                     CheckComparison::GreaterOrEqual,
                     Some("glb"),
                     "render_from_reopened_glb"
@@ -3686,6 +3739,41 @@ fn deliver_stage(
     } else {
         None
     };
+    let freeze_runtime_version = freeze_manifest["runtime_version"]
+        .as_str()
+        .filter(|version| !version.trim().is_empty())
+        .ok_or_else(|| {
+            BkError::state(
+                "FREEZE_VERIFY_FAILED",
+                "Frozen manifest has no runtime version for product rendering or game optimization",
+            )
+        })?
+        .to_string();
+    let mut render_stage: Option<Value> = None;
+    if profile == Some(DeliveryProfile::Product) {
+        let glb = glb_stage.as_ref().ok_or_else(|| {
+            BkError::state(
+                "INVALID_CHECK_PLAN",
+                "Product profile has no final GLB output for rendering",
+            )
+        })?;
+        let evidence = crate::studio::render_product(
+            config,
+            &crate::studio::StudioRequest::new(
+                staging.join("web").join("asset.glb"),
+                staging.to_path_buf(),
+            ),
+        )?;
+        render_stage = Some(build_render_stage(
+            staging,
+            &evidence,
+            &glb.sha256,
+            glb.bytes,
+            glb.raw.triangles,
+            &freeze_runtime_version,
+            &allowed_parts,
+        )?);
+    }
     let mut game_outcomes: BTreeMap<String, GameRoleOutcome> = BTreeMap::new();
     if profile == Some(DeliveryProfile::Game) {
         let glb = glb_stage.as_ref().ok_or_else(|| {
@@ -3696,15 +3784,6 @@ fn deliver_stage(
         })?;
         let base_glb_path = staging.join("web").join("asset.glb");
         let base_diagonal_m = raw_diagonal_m(&glb.raw);
-        let freeze_runtime_version = freeze_manifest["runtime_version"]
-            .as_str()
-            .ok_or_else(|| {
-                BkError::state(
-                    "FREEZE_VERIFY_FAILED",
-                    "Frozen manifest has no runtime version for game optimization",
-                )
-            })?
-            .to_string();
         let runtime_identity = freeze_manifest["runtime_identity"].clone();
         for (role, lod, ratio, relative_path) in [
             ("lod", Some(1u32), GAME_LOD1_RATIO, "game/lod1.glb"),
@@ -3826,6 +3905,9 @@ fn deliver_stage(
                 binding_outputs.insert(role.clone(), game_binding_output(artifact, &glb.sha256));
             }
         }
+    }
+    if let Some(render) = &render_stage {
+        binding_outputs.insert("render".into(), render.clone());
     }
     let binding = json!({
         "policy_version": POLICY_VERSION,
@@ -4474,9 +4556,6 @@ fn deliver_stage(
                 add_print_wall_checks(&mut records, &plan, &request, &stl.raw, Some(&validation))?;
             }
             DeliveryProfile::Product => {
-                let glb = glb_stage.as_ref().ok_or_else(|| {
-                    BkError::state("INVALID_CHECK_PLAN", "Product profile has no GLB output")
-                })?;
                 let materials = materials_analysis.as_ref().ok_or_else(|| {
                     BkError::state(
                         "INVALID_CHECK_PLAN",
@@ -4508,29 +4587,38 @@ fn deliver_stage(
                     material_ok,
                     "product profile requires a source material that survives raw GLB and readback",
                 )?;
-                add_skipped_check(
-                    &mut records,
-                    &plan,
-                    "product.fixed_closeup",
-                    json!({
-                        "available": false,
-                        "reason": "No rendering stage is integrated; product close-up must be rendered from the reopened final GLB.",
-                        "reopened_input_glb_sha256": glb.sha256,
-                        "required_render": {
-                            "input": "reopened final GLB",
-                            "role": "render",
-                            "camera": "fixed",
-                            "view": "isometric",
-                            "direction": [0.5773502691896258, -0.5773502691896258, 0.5773502691896258],
-                            "direction_source": [1.0, -1.0, 1.0],
-                            "resolution": [1024, 1024],
-                            "lock": ["target", "camera", "scale", "lighting", "exposure", "color_management", "resolution", "seed"],
-                            "must_decode_image": true,
-                            "must_show_target": true,
-                        },
-                    }),
-                    "product profile requires a fixed close-up rendered from the reopened final GLB",
-                )?;
+                if let Some(render) = &render_stage {
+                    add_check(
+                        &mut records,
+                        &plan,
+                        "product.fixed_closeup",
+                        json!(RENDER_PNG_COUNT),
+                        json!({
+                            "available": true,
+                            "input_glb": render["input_glb"],
+                            "studio_evidence": {
+                                "path": render["path"],
+                                "sha256": render["sha256"],
+                                "bytes": render["bytes"],
+                            },
+                            "files": render["files"],
+                            "render": render["render"],
+                            "effective_camera": render["effective_camera"],
+                            "target": render["target"],
+                            "checks": render["checks"],
+                            "visibility": render["visibility"],
+                            "material_comparison": render["material_comparison"],
+                            "all_checks_passed": true,
+                        }),
+                        true,
+                        "fixed isometric close-up rendered from the reopened final GLB with seven bound PNGs, studio JSON, effective camera and all checks",
+                    )?;
+                } else {
+                    return Err(BkError::state(
+                        "RENDER_VERIFICATION_FAILED",
+                        "Product profile requires a rendered close-up but no studio evidence was staged",
+                    ));
+                }
             }
             _ => {}
         }
@@ -4719,6 +4807,18 @@ fn deliver_stage(
             )?,
         );
     }
+    if let Some(render) = &render_stage {
+        let transform = render_transform(render);
+        let mapping = entries
+            .get("glb")
+            .and_then(|entry| entry["part_mapping"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        entries.insert(
+            "render".into(),
+            artifact_entry(&binding, "render", None, &transform, &mapping)?,
+        );
+    }
     attach_check_evidence(&mut records, &plan, &binding, &entries)?;
     let context = CheckContext {
         binding: &binding,
@@ -4819,6 +4919,9 @@ fn deliver_stage(
             report_paths.insert(format!("optimize_{tag}_failure"), json!(failure_rel));
         }
     }
+    if render_stage.is_some() {
+        report_paths.insert("render_evidence".into(), json!(RENDER_EVIDENCE_PATH));
+    }
     let mut outputs = Map::new();
     if let Some(glb) = &glb_stage {
         outputs.insert(
@@ -4880,6 +4983,9 @@ fn deliver_stage(
                 }),
             );
         }
+    }
+    if let Some(render) = &render_stage {
+        outputs.insert("render".into(), render.clone());
     }
     let optimization_report = if profile == Some(DeliveryProfile::Game) {
         let mut artifacts = Map::new();
@@ -5104,6 +5210,12 @@ fn deliver_stage(
                 json!(out.join(&artifact.relative_path).display().to_string()),
             );
         }
+    }
+    if render_stage.is_some() {
+        published_outputs.insert(
+            "render".into(),
+            json!(out.join(RENDER_EVIDENCE_PATH).display().to_string()),
+        );
     }
     published_outputs.insert(
         "freeze".into(),
@@ -5575,6 +5687,69 @@ mod tests {
         add_print_wall_checks(&mut records, &plan, &request, &raw, Some(&wrong_triangles))
             .expect("print wall checks");
         assert!(records.iter().all(|r| r.status == CheckStatus::Fail));
+    }
+
+    #[test]
+    fn verify_bound_artifacts_rehashes_every_render_file_and_rejects_tamper() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(staging.join("freeze")).unwrap();
+        fs::create_dir_all(staging.join("renders")).unwrap();
+        let manifest = b"freeze-manifest";
+        let source = b"freeze-source";
+        let render_png = b"render-png-1";
+        let evidence = b"studio-evidence";
+        fs::write(staging.join("freeze/manifest.json"), manifest).unwrap();
+        fs::write(staging.join("freeze/source.blend"), source).unwrap();
+        fs::write(staging.join("renders/product-closeup.png"), render_png).unwrap();
+        fs::write(staging.join("renders/product-closeup.json"), evidence).unwrap();
+        let sha = |bytes: &[u8]| sha256::hash_bytes(bytes);
+        let binding = json!({
+            "freeze": {
+                "manifest_path": "freeze/manifest.json",
+                "manifest_sha256": sha(manifest),
+                "manifest_bytes": manifest.len(),
+                "source_path": "freeze/source.blend",
+                "source_blend_sha256": sha(source),
+                "source_blend_bytes": source.len(),
+                "dependencies": []
+            },
+            "outputs": {
+                "render": {
+                    "format": "studio_render",
+                    "path": "renders/product-closeup.json",
+                    "sha256": sha(evidence),
+                    "bytes": evidence.len(),
+                    "files": [
+                        {
+                            "role": "primary",
+                            "path": "renders/product-closeup.png",
+                            "sha256": sha(render_png),
+                            "bytes": render_png.len()
+                        },
+                        {
+                            "role": "evidence",
+                            "path": "renders/product-closeup.json",
+                            "sha256": sha(evidence),
+                            "bytes": evidence.len()
+                        }
+                    ]
+                }
+            }
+        });
+        verify_bound_artifacts(&staging, &binding).expect("untampered render files verify");
+        fs::write(staging.join("renders/product-closeup.png"), b"tampered").unwrap();
+        let err = verify_bound_artifacts(&staging, &binding).unwrap_err();
+        assert_eq!(err.code, "DELIVERY_BINDING_MISMATCH");
+        assert!(err
+            .details
+            .as_ref()
+            .and_then(|details| details["mismatches"].as_array())
+            .is_some_and(
+                |mismatches| mismatches.iter().any(|mismatch| mismatch["label"]
+                    .as_str()
+                    .is_some_and(|label| label.contains("output.render.file[0].primary")))
+            ));
     }
 
     #[test]

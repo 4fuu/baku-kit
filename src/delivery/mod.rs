@@ -30,6 +30,7 @@ mod freeze;
 mod game;
 mod pipeline;
 mod profiles;
+mod render;
 mod sha256;
 
 #[allow(unused_imports)]

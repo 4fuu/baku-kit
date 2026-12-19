@@ -68,7 +68,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok productbad"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -1492,34 +1492,253 @@ PY
 assert_manifest_files "$GAME_OK"
 
 PRODUCT_PKG="$WORK/out/product-profile"
+"$BK" --session live --json deliver "$PRODUCT_PKG" --profile product > "$WORK/deliver-product.json" \
+  || { cat "$WORK/deliver-product.json" >&2; fail "product profile delivery failed"; }
+jq -e '
+  .ok == true and .data.status == "published" and .data.published == true and
+  .data.command_ok == true and .data.checks_passed == true and
+  .data.checks.total == 15 and .data.checks.fail == 0 and .data.checks.skipped == 0 and
+  .data.checks.blocking == 0 and
+  .data.profile.name == "product" and .data.profile.outputs == ["glb", "render"] and
+  .data.profile.config.material_required == true and
+  .data.profile.config.fixed_closeup_required == true and
+  .data.profile.config.closeup_view == "isometric" and
+  .data.profile.config.closeup_camera == "fixed" and
+  .data.profile.config.closeup_direction_source == [1,-1,1] and
+  .data.profile.config.closeup_resolution == [1024,1024] and
+  .data.profile.config.closeup_samples == 16 and
+  .data.profile.config.closeup_seed == 20261219 and
+  .data.profile.config.closeup_engine == "CYCLES" and
+  .data.profile.config.closeup_device == "CPU" and
+  .data.profile.config.closeup_evidence == "renders/product-closeup.json" and
+  .data.outputs.glb == ("'"$PRODUCT_PKG"'/web/asset.glb") and
+  .data.outputs.render == ("'"$PRODUCT_PKG"'/renders/product-closeup.json")
+' "$WORK/deliver-product.json" >/dev/null || fail "product profile result wrong"
+jq -e '
+  . as $m | (.binding) as $b |
+  .profile.name == "product" and .profile.outputs == ["glb", "render"] and
+  (.outputs | keys) == ["glb", "render"] and
+  (.binding.outputs | keys) == ["glb", "render"] and
+  .binding.outputs.render.format == "studio_render" and
+  .binding.outputs.render.lod == null and
+  .binding.outputs.render.path == "renders/product-closeup.json" and
+  .binding.outputs.render.parent_role == "glb" and
+  .binding.outputs.render.parent_sha256 == .binding.outputs.glb.sha256 and
+  .binding.outputs.render.input_glb == {
+    role: "glb", path: "web/asset.glb",
+    sha256: .binding.outputs.glb.sha256, bytes: .binding.outputs.glb.bytes,
+    triangles: .binding.outputs.glb.raw_triangles
+  } and
+  (.binding.outputs.render.files | length) == 8 and
+  (.binding.outputs.render.files | map(.role)) == [
+    "primary", "target_mask", "target_only_mask", "no_target_reference",
+    "material_a", "material_b", "material_control", "evidence"
+  ] and
+  (.binding.outputs.render.files | map(.path)) == [
+    "renders/product-closeup.png", "renders/product-closeup-mask.png",
+    "renders/product-closeup-target-only-mask.png", "renders/product-closeup-no-target.png",
+    "renders/material-a.png", "renders/material-b.png", "renders/material-control.png",
+    "renders/product-closeup.json"
+  ] and
+  .binding.outputs.render.files[7].sha256 == .binding.outputs.render.sha256 and
+  .binding.outputs.render.files[7].bytes == .binding.outputs.render.bytes and
+  .binding.outputs.render.effective_camera.view == "isometric" and
+  .binding.outputs.render.effective_camera.direction_source == [1,-1,1] and
+  .binding.outputs.render.effective_camera.lens_mm == 50 and
+  .binding.outputs.render.effective_camera.sensor_width_mm == 36 and
+  (.binding.outputs.render.effective_camera.view_direction[0] > 0.57735 and
+    .binding.outputs.render.effective_camera.view_direction[0] < 0.57736) and
+  (.binding.outputs.render.effective_camera.view_direction[1] > -0.57736 and
+    .binding.outputs.render.effective_camera.view_direction[1] < -0.57735) and
+  (.binding.outputs.render.effective_camera.view_direction[2] > 0.57735 and
+    .binding.outputs.render.effective_camera.view_direction[2] < 0.57736) and
+  .binding.outputs.render.render.resolution == 1024 and
+  .binding.outputs.render.render.samples == 16 and
+  .binding.outputs.render.render.seed == 20261219 and
+  .binding.outputs.render.render.engine == "CYCLES" and
+  .binding.outputs.render.render.device == "CPU" and
+  .binding.outputs.render.target.id == "shell" and
+  .binding.outputs.render.target.selection == "single_visible_mesh" and
+  .binding.outputs.render.target.triangles == 12 and
+  .binding.outputs.render.visibility.visible_ratio >= 0.5 and
+  .binding.outputs.render.material_comparison.single_visible_mesh == true and
+  .binding.outputs.render.material_comparison.localized_to_target == true and
+  .binding.outputs.render.material_comparison.material_a_sha256 ==
+    .binding.outputs.render.material_comparison.material_control_sha256 and
+  .binding.outputs.render.material_comparison.material_a_sha256 !=
+    .binding.outputs.render.material_comparison.material_b_sha256 and
+  .reports.render_evidence == "renders/product-closeup.json" and
+  (.outputs.render | keys) == (.binding.outputs.render | keys) and
+  any(.checks.records[]; .rule == "product.material" and .status == "pass" and .role == "glb" and
+    .lod == 0 and .measured >= 1 and .evidence.binding == $b) and
+  any(.checks.records[]; .rule == "product.fixed_closeup" and .status == "pass" and
+    .role == "render" and .lod == null and .measured == 7 and .threshold == 7 and
+    .unit == "renders" and .evidence.all_checks_passed == true and
+    .evidence.effective_camera == $b.outputs.render.effective_camera and
+    .evidence.files == $b.outputs.render.files and
+    .evidence.checks == $b.outputs.render.checks and
+    .evidence.studio_evidence == {
+      path: $b.outputs.render.path,
+      sha256: $b.outputs.render.sha256,
+      bytes: $b.outputs.render.bytes
+    })
+' "$PRODUCT_PKG/manifest.json" >/dev/null || fail "product manifest binding/check evidence wrong"
+python3 - "$PRODUCT_PKG" <<'PY'
+import hashlib, json, math, os, struct, sys
+root = sys.argv[1]
+manifest = json.load(open(os.path.join(root, "manifest.json"), encoding="utf-8"))
+binding = manifest["binding"]
+glb = binding["outputs"]["glb"]
+render = binding["outputs"]["render"]
+assert manifest["outputs"]["render"] == render
+assert render["format"] == "studio_render" and render["lod"] is None
+assert render["path"] == "renders/product-closeup.json"
+assert render["parent_role"] == "glb" and render["parent_sha256"] == glb["sha256"]
+assert render["input_glb"] == {
+    "role": "glb", "path": "web/asset.glb", "sha256": glb["sha256"],
+    "bytes": glb["bytes"], "triangles": glb["raw_triangles"],
+}
+expected_files = [
+    ("primary", "renders/product-closeup.png", "PNG"),
+    ("target_mask", "renders/product-closeup-mask.png", "PNG"),
+    ("target_only_mask", "renders/product-closeup-target-only-mask.png", "PNG"),
+    ("no_target_reference", "renders/product-closeup-no-target.png", "PNG"),
+    ("material_a", "renders/material-a.png", "PNG"),
+    ("material_b", "renders/material-b.png", "PNG"),
+    ("material_control", "renders/material-control.png", "PNG"),
+    ("evidence", "renders/product-closeup.json", "JSON"),
+]
+assert len(render["files"]) == len(expected_files)
+for file, (role, path, fmt) in zip(render["files"], expected_files):
+    assert file["role"] == role and file["path"] == path and file["format"] == fmt
+    data = open(os.path.join(root, path), "rb").read()
+    assert len(data) == file["bytes"] == os.path.getsize(os.path.join(root, path))
+    assert hashlib.sha256(data).hexdigest() == file["sha256"], (role, path)
+    if fmt == "PNG":
+        assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR"
+        width, height = struct.unpack(">II", data[16:24])
+        assert (width, height) == (file["width"], file["height"]) == (1024, 1024)
+assert hashlib.sha256(open(os.path.join(root, glb["path"]), "rb").read()).hexdigest() == glb["sha256"]
+renders_dir = os.path.join(root, "renders")
+assert sorted(os.listdir(renders_dir)) == sorted(path.rsplit("/", 1)[1] for _, path, _ in expected_files)
+evidence = json.load(open(os.path.join(root, "renders/product-closeup.json"), encoding="utf-8"))
+assert evidence["schema"] == "bk.studio/1"
+assert evidence["runtime"]["version"].startswith("ba 0.7.5 (9664773 ")
+assert evidence["input"]["sha256"] == glb["sha256"]
+assert evidence["input"]["sha256_after"] == glb["sha256"]
+assert evidence["input"]["bytes"] == glb["bytes"] and evidence["input"]["unchanged"] is True
+assert evidence["target"]["id"] == "shell"
+assert evidence["target"]["selection"] == "single_visible_mesh"
+assert evidence["target"]["opaque"] is True and evidence["opacity"]["policy"] == "opaque_only"
+assert evidence["locked"]["schema"] == "bk.studio.locked/1"
+assert evidence["locked"]["sha256"] == render["effective_camera"]["locked_sha256"] == render["render"]["locked_sha256"]
+assert evidence["render"]["camera"] == evidence["locked"]["parameters"]["camera"]
+assert evidence["render"]["resolution"] == 1024
+assert evidence["render"]["samples"] == 16 and evidence["render"]["seed"] == 20261219
+direction = [1 / math.sqrt(3), -1 / math.sqrt(3), 1 / math.sqrt(3)]
+for got, want in zip(render["effective_camera"]["view_direction"], direction):
+    assert abs(got - want) < 1e-9, (got, want)
+for got, want in zip(render["effective_camera"]["direction_normalized"], direction):
+    assert abs(got - want) < 1e-9, (got, want)
+assert render["effective_camera"]["direction_source"] == [1.0, -1.0, 1.0]
+assert render["effective_camera"]["view"] == "isometric"
+assert render["effective_camera"]["matrix_world"] == evidence["locked"]["parameters"]["camera"]["matrix_world"]
+for key in ("primary", "target_mask", "target_only_mask", "no_target_reference",
+            "material_a", "material_b", "material_control"):
+    out = evidence["outputs"][key]
+    file = next(f for f in render["files"] if f["role"] == key)
+    assert out["path"] == file["path"] and out["sha256"] == file["sha256"] and out["bytes"] == file["bytes"]
+    assert out["width"] == 1024 and out["height"] == 1024 and out["opaque"] is True
+assert evidence["target_visibility"]["visible_ratio"] >= 0.5
+assert abs(evidence["target_visibility"]["visible_ratio"] -
+           render["visibility"]["visible_ratio"]) < 1e-9
+contribution = evidence["target_visibility"]["contribution"]
+assert contribution["significant_pixels"] >= contribution["minimum_significant_pixels"]
+assert contribution["significant_pixels"] * 2 >= contribution["mask_pixels"]
+same = evidence["material_evidence"]["same_material_control"]
+assert same["identical_to_material_a"] is True and same["sha256_equal"] is True
+assert same["material_a_sha256"] == same["control_sha256"]
+assert same["comparison"]["changed_pixels"] == 0
+avb = evidence["material_evidence"]["material_a_vs_b"]
+assert avb["identical"] is False and avb["single_visible_mesh"] is True
+assert avb["localized_to_target"] is True
+assert avb["comparison"]["outside_dilated_target_mask_changed"] == 0
+assert avb["inside_target_mask_significant_met"] is True
+assert avb["comparison"]["inside_target_mask_changed"] * 2 >= avb["mask_pixels"]
+assert avb["comparison"]["mean_channel_delta"] >= 2.0
+assert avb["region_color_distance"] >= 20.0
+def assert_all_true(value, label):
+    if isinstance(value, dict):
+        assert value, label
+        for key, child in value.items():
+            assert_all_true(child, label + "." + key)
+    else:
+        assert value is True, (label, value)
+assert_all_true(evidence["checks"], "evidence.checks")
+assert_all_true(evidence["target_visibility"]["checks"], "evidence.target_visibility.checks")
+assert_all_true(render["checks"], "binding.render.checks")
+assert evidence["isolation"]["fresh_isolated_runtime"] is True
+assert evidence["isolation"]["scene_restored"] is True
+assert evidence["isolation"]["source_glb_unchanged"] is True
+staged = json.loads(open(os.path.join(root, "reports/checks.json"), encoding="utf-8").read())
+record = next(r for r in staged["records"] if r["rule"] == "product.fixed_closeup")
+assert record["status"] == "pass" and record["measured"] == 7
+assert record["evidence"]["measurement"]["artifact"]["role"] == "render"
+assert record["evidence"]["measurement"]["artifact"]["transform"]["kind"] == "render_from_reopened_glb"
+assert record["evidence"]["measurement"]["artifact"]["transform"]["effective_camera"] == render["effective_camera"]
+assert record["evidence"]["measurement"]["artifact"]["transform"]["files"] == render["files"]
+print("product render files, effective camera, studio JSON, checks and reverified digests ok")
+PY
+[[ -f "$PRODUCT_PKG/web/asset.glb" && -f "$PRODUCT_PKG/renders/product-closeup.png" && \
+   -f "$PRODUCT_PKG/renders/product-closeup.json" ]] || fail "product package files missing"
+[[ ! -e "$PRODUCT_PKG/print" && ! -e "$PRODUCT_PKG/game" ]] || fail "product package exported STL or game artifacts"
+assert_manifest_files "$PRODUCT_PKG"
+
+# Multiple visible MESH parts require an explicit unique target; product never guesses.
+PRODUCT_TWO="$WORK/out/product-two"
 set +e
-"$BK" --session live --json deliver "$PRODUCT_PKG" --profile product > "$WORK/deliver-product.json"
-PRODUCT_CODE=$?
+"$BK" --session two --json deliver "$PRODUCT_TWO" --profile product > "$WORK/deliver-product-two.json"
+PRODUCT_TWO_CODE=$?
 set -e
-[[ $PRODUCT_CODE -eq 5 ]] || fail "product profile missing close-up exit code $PRODUCT_CODE"
-[[ ! -e "$PRODUCT_PKG" ]] || fail "product profile missing evidence created output"
-PRODUCT_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-product.json")
-jq -e --arg sha "$(jq -r '.binding.outputs.glb.sha256' "$PRODUCT_DIAG/manifest.json")" '
-  .profile.name == "product" and .profile.outputs == ["glb"] and
-  .profile.config.material_required == true and .profile.config.fixed_closeup_required == true and
-  .profile.config.closeup_view == "isometric" and
-  .profile.config.closeup_direction_source == [1,-1,1] and
-  .profile.config.closeup_resolution == [1024,1024] and
-  (.profile.config.closeup_direction[0] > 0.57735 and .profile.config.closeup_direction[0] < 0.57736) and
-  (.profile.config.closeup_direction[1] > -0.57736 and .profile.config.closeup_direction[1] < -0.57735) and
-  (.profile.config.closeup_direction[2] > 0.57735 and .profile.config.closeup_direction[2] < 0.57736) and
-  (.outputs | has("glb") and (has("stl") | not)) and
-  any(.checks.records[]; .rule == "product.material" and .status == "pass" and .measured >= 1) and
-  any(.checks.records[]; .rule == "product.fixed_closeup" and .status == "skipped" and
-    .evidence.reopened_input_glb_sha256 == $sha and
-    .evidence.required_render.input == "reopened final GLB" and
-    .evidence.required_render.role == "render" and
-    .evidence.required_render.view == "isometric" and
-    .evidence.required_render.direction_source == [1,-1,1] and
-    .evidence.required_render.resolution == [1024,1024])
-' "$PRODUCT_DIAG/manifest.json" >/dev/null || fail "product profile diagnostics wrong"
-[[ ! -e "$PRODUCT_DIAG/print" ]] || fail "product profile exported STL"
-assert_manifest_files "$PRODUCT_DIAG"
+[[ $PRODUCT_TWO_CODE -ne 0 ]] || fail "product profile guessed a target in a two-mesh scene"
+[[ ! -e "$PRODUCT_TWO" ]] || fail "ambiguous product render published output"
+jq -e '.ok == false and .data.published == false and .data.allowed_to_publish == false and
+  .data.command_ok == false and
+  (.error.message | test("target|MESH|multiple"; "i"))' \
+  "$WORK/deliver-product-two.json" >/dev/null || fail "ambiguous product render failure not explicit"
+
+# A transparent material is unsupported by the opaque-only product capture policy.
+bk_session productbad session reset --width 64 --height 64 >/dev/null
+bk_session productbad script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.01;
+const me = D.meshes.new("BadMesh");
+me.from_pydata([[-2,-3,-4],[2,-3,-4],[2,3,-4],[-2,3,-4],[-2,-3,4],[2,-3,4],[2,3,4],[-2,3,4]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("Bad", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "bad";
+const mat = D.materials.new("BadTransparent");
+mat.use_nodes = true;
+mat.blend_method = "BLEND";
+mat.node_tree.nodes.get("Principled BSDF").inputs.get("Alpha").default_value = 0.5;
+me.materials.append(mat);
+C.view_layer.update();
+return true;
+JS
+PRODUCT_BAD="$WORK/out/product-bad"
+set +e
+"$BK" --session productbad --json deliver "$PRODUCT_BAD" --profile product > "$WORK/deliver-product-bad.json"
+PRODUCT_BAD_CODE=$?
+set -e
+[[ $PRODUCT_BAD_CODE -ne 0 ]] || fail "product profile accepted transparent input"
+[[ ! -e "$PRODUCT_BAD" ]] || fail "unsupported product input published output"
+PRODUCT_BAD_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-product-bad.json")
+jq -e '.ok == false and .data.published == false and .data.allowed_to_publish == false and
+  .data.command_ok == false and (.error.message | test("opaque|alpha|BLEND"; "i"))' \
+  "$WORK/deliver-product-bad.json" >/dev/null || fail "unsupported product input failure not explicit"
+[[ -z "$(find "$PRODUCT_BAD_DIAG/renders" -type f -print -quit 2>/dev/null)" ]] \
+  || fail "unsupported product input emitted render files"
 
 FILM_PKG="$WORK/out/film-profile"
 "$BK" --session live --json deliver "$FILM_PKG" --profile film > "$WORK/deliver-film.json" \
