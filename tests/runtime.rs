@@ -2313,6 +2313,29 @@ fn cli_help_lists_phase_two_selection_and_edit_actions() {
             pattern_help.stdout
         );
     }
+    let parts_help = run_bk(home, &["parts", "--help"], None, &[]);
+    assert_eq!(parts_help.code, 0, "stderr={}", parts_help.stderr);
+    for value in [
+        "duplicate",
+        "instance",
+        "split",
+        "merge",
+        "replace",
+        "library",
+        "list",
+        "hinge",
+        "handle",
+        "gear",
+        "screw",
+        "cable",
+        "railing",
+    ] {
+        assert!(
+            parts_help.stdout.contains(value),
+            "parts help missing {value}: {}",
+            parts_help.stdout
+        );
+    }
     let picking_help = run_bk(home, &["picking", "--help"], None, &[]);
     assert_eq!(picking_help.code, 0, "stderr={}", picking_help.stderr);
     for value in ["preview", "pick", "box", "selection"] {
@@ -3056,6 +3079,318 @@ esac
     );
     assert_eq!(after["data"]["sequence"], 4);
     assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn parts_library_list_is_read_only_and_writes_use_transactions() {
+    let temp = TempDir::new("parts-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let parts_log = temp.path().join("parts.log");
+    let snapshot_log = temp.path().join("snapshot.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    if [ -n "${FAKE_SNAPSHOT_LOG:-}" ]; then printf 'save\n' >> "$FAKE_SNAPSHOT_LOG"; fi
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_PARTS_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_PARTS_LOG"; fi
+        case "$body" in
+          *'"op":"library"'*'"part":"list"'*)
+            printf '%s\n' '{"result":{"ok":true,"op":"library","read_only":true,"changed":false,"part":null,"result":{"components":["cable","gear","handle","hinge","railing","screw"]}}}'
+            ;;
+          *)
+            if [ "${FAKE_PARTS_MODE:-ok}" = "reject" ]; then
+              printf '%s\n' '{"result":{"ok":false,"op":"duplicate","read_only":false,"changed":false,"part":"box","error":{"code":"TARGET_NOT_FOUND","message":"missing box","hint":"check ids","details":{"id":"box"}}}}'
+            else
+              printf '%s\n' '{"result":{"ok":true,"op":"parts","read_only":false,"changed":true,"part":"box","result":{"done":true}}}'
+            fi
+            ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_PARTS_LOG", parts_log.to_str().unwrap()),
+        ("FAKE_SNAPSHOT_LOG", snapshot_log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "parts", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let history_path = home.join("scenes/parts/head.json");
+    let records_dir = home.join("scenes/parts/records");
+    assert!(!history_path.exists());
+    let list = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "parts", "library", "list"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(list["data"]["ok"], true);
+    assert_eq!(list["data"]["op"], "library");
+    assert_eq!(list["data"]["read_only"], true);
+    assert_eq!(list["data"]["changed"], false);
+    assert_eq!(list["data"]["part"], Value::Null);
+    assert_eq!(
+        list["data"]["result"]["components"],
+        serde_json::json!(["cable", "gear", "handle", "hinge", "railing", "screw"])
+    );
+    assert_eq!(list["commit"]["state"], "none");
+    assert!(!history_path.exists());
+    assert_eq!(
+        fs::read_dir(&records_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+    assert!(!snapshot_log.exists() || fs::read_to_string(&snapshot_log).unwrap().is_empty());
+    let list_log = fs::read_to_string(&parts_log).unwrap();
+    assert!(list_log.contains(r#""op":"library""#));
+    assert!(list_log.contains(r#""part":"list""#));
+    assert!(!list_log.contains(r#""options""#));
+
+    fake_ok(
+        &home,
+        &["--json", "--session", "parts", "branch", "alt"],
+        None,
+        &fake,
+        &envs,
+    );
+    let baseline = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(baseline["data"]["sequence"], 2);
+
+    let hinge = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "parts",
+            "parts",
+            "library",
+            "hinge",
+            r#"{"name":"cabinet-hinge"}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(hinge["data"]["sequence"], 3);
+    assert_eq!(hinge["data"]["result"]["ok"], true);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let operation = &history["data"]["ancestry"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["operation"];
+    assert_eq!(operation["kind"], "parts");
+    assert_eq!(operation["version"], 1);
+    assert_eq!(operation["params"]["op"], "library");
+    assert_eq!(operation["params"]["part"], "hinge");
+    assert_eq!(operation["params"]["name"], "cabinet-hinge");
+
+    let options_file = write_file(temp.path(), "duplicate.json", r#"{"offset":[0.3,0,0]}"#);
+    let options_arg = format!("@{options_file}");
+    for (op, part, options) in [
+        ("duplicate", "box", options_arg.as_str()),
+        ("instance", "box", r#"{"count":2}"#),
+        ("split", "box", r#"{"plane":0}"#),
+        ("merge", "box", r#"{"parts":["other"]}"#),
+        ("replace", "box", r#"{"source":"source-id"}"#),
+    ] {
+        let done = fake_ok(
+            &home,
+            &["--json", "--session", "parts", "parts", op, part, options],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(done["data"]["result"]["ok"], true, "op {op}");
+        let history = fake_ok(
+            &home,
+            &["--json", "--session", "parts", "history"],
+            None,
+            &fake,
+            &envs,
+        );
+        let record = history["data"]["ancestry"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(record["operation"]["kind"], "parts", "op {op}");
+        assert_eq!(record["operation"]["version"], 1, "op {op}");
+        assert_eq!(record["operation"]["params"]["op"], op);
+        assert_eq!(record["operation"]["params"]["part"], part);
+    }
+    let logged = fs::read_to_string(&parts_log).unwrap();
+    for (op, part) in [
+        ("duplicate", "box"),
+        ("instance", "box"),
+        ("split", "box"),
+        ("merge", "box"),
+        ("replace", "box"),
+    ] {
+        assert!(logged.contains(&format!(r#""op":"{op}""#)), "{op}");
+        assert!(logged.contains(&format!(r#""part":"{part}""#)), "{part}");
+    }
+
+    let before_reject = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let head_before = fs::read(&history_path).unwrap();
+    let records_before = fs::read_dir(&records_dir).unwrap().count();
+    let log_before = fs::read_to_string(&parts_log).unwrap();
+    let rejected = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "parts",
+            "parts",
+            "duplicate",
+            "box",
+            "{}",
+        ],
+        None,
+        &fake,
+        &[
+            ("FAKE_SNAP", snaps.to_str().unwrap()),
+            ("FAKE_PARTS_LOG", parts_log.to_str().unwrap()),
+            ("FAKE_SNAPSHOT_LOG", snapshot_log.to_str().unwrap()),
+            ("FAKE_PARTS_MODE", "reject"),
+        ],
+        2,
+        "TARGET_NOT_FOUND",
+    );
+    assert_eq!(rejected["error"]["message"], "missing box");
+    assert_eq!(rejected["error"]["fix_hint"], "check ids");
+    assert_eq!(rejected["error"]["details"]["id"], "box");
+    assert_eq!(fs::read(&history_path).unwrap(), head_before);
+    assert_eq!(fs::read_dir(&records_dir).unwrap().count(), records_before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/parts/intents"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+    let after_reject = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_reject, before_reject);
+    assert!(fs::read_to_string(&parts_log)
+        .unwrap()
+        .starts_with(&log_before));
+
+    let log_before_override = fs::read_to_string(&parts_log).unwrap();
+    for options in [r#"{"part":"other"}"#, r#"{"op":"instance"}"#] {
+        let override_error = fake_err(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "parts",
+                "parts",
+                "duplicate",
+                "box",
+                options,
+            ],
+            None,
+            &fake,
+            &envs,
+            2,
+            "INVALID_ARGUMENT",
+        );
+        assert!(override_error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Pass op and part as positional arguments only"));
+    }
+    assert_eq!(fs::read_to_string(&parts_log).unwrap(), log_before_override);
+    let after_override = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_override, before_reject);
+
+    let snapshots_before_list = fs::read_to_string(&snapshot_log).unwrap().lines().count();
+
+    let list_again = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "parts", "library", "list"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(list_again["data"]["read_only"], true);
+    assert_eq!(
+        fs::read_to_string(&snapshot_log).unwrap().lines().count(),
+        snapshots_before_list,
+        "library list must not write snapshots"
+    );
+    let after_list = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_list, before_reject);
 }
 
 #[test]

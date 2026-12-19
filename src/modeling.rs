@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 const EDIT: &str = include_str!("../scripts/edit.js");
 const GEOMETRY: &str = include_str!("../scripts/geometry.js");
+const PARTS: &str = include_str!("../scripts/parts.js");
 const PATTERN: &str = include_str!("../scripts/pattern.js");
 const PICKING: &str = include_str!("../scripts/picking.js");
 
@@ -66,6 +67,18 @@ pub enum Model {
         part: String,
         /// JSON object with pattern options, @FILE or - for stdin
         options: String,
+    },
+    /// Duplicate, instance, split, merge or replace parts, or use the parts library
+    #[command(
+        after_help = "Operations: duplicate, instance, split, merge, replace, library.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object. Options may be omitted for `library list`.\nLibrary: `list` is a read-only catalog; hinge, handle, gear, screw, cable and railing create components.\nExamples:\n  bk parts library list\n  bk parts library hinge '{\"name\":\"cabinet-hinge\"}'\n  bk parts duplicate baku-kit/geometry/v1/object/box '{\"offset\":[0.3,0,0]}'"
+    )]
+    Parts {
+        /// Parts operation: duplicate, instance, split, merge, replace or library
+        op: String,
+        /// Target part id, or library list/component selector
+        part: String,
+        /// Optional JSON object with parts options, @FILE or - for stdin
+        options: Option<String>,
     },
     /// Run read-only diagnostic previews and visible picking against the live scene
     #[command(
@@ -136,11 +149,20 @@ pub enum Model {
 }
 
 impl Model {
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::History { .. } | Self::Select { .. } | Self::Picking { .. } => true,
+            Self::Parts { op, part, .. } => op == "library" && part == "list",
+            _ => false,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
             Self::Geometry { .. } => "geometry",
+            Self::Parts { .. } => "parts",
             Self::Pattern { .. } => "pattern",
             Self::Picking { .. } => "picking",
             Self::Select { .. } => "select",
@@ -739,12 +761,16 @@ fn picking_report_error(report: &Value) -> BkError {
     mapped
 }
 
-fn check_selection(report: &Value) -> Result<(), BkError> {
+fn check_script_report(
+    report: &Value,
+    fallback_code: &str,
+    fallback_message: &str,
+) -> Result<(), BkError> {
     if report["ok"] == false {
         let error = &report["error"];
         return Err(BkError::usage(
-            error["code"].as_str().unwrap_or("INVALID_EDIT"),
-            error["message"].as_str().unwrap_or("Selection failed"),
+            error["code"].as_str().unwrap_or(fallback_code),
+            error["message"].as_str().unwrap_or(fallback_message),
         )
         .fix_hint(
             error["hint"]
@@ -754,6 +780,26 @@ fn check_selection(report: &Value) -> Result<(), BkError> {
         .details(error["details"].clone()));
     }
     Ok(())
+}
+
+fn check_selection(report: &Value) -> Result<(), BkError> {
+    check_script_report(report, "INVALID_EDIT", "Selection failed")
+}
+
+fn parts_params(op: &str, part: &str, options: Option<&str>) -> Result<Value, BkError> {
+    let mut params = match options {
+        Some(spec) => parse_json_object(spec, "parts options", &mut false)?,
+        None => json!({}),
+    };
+    if params.get("op").is_some() || params.get("part").is_some() {
+        return Err(BkError::usage(
+            "INVALID_ARGUMENT",
+            "Pass op and part as positional arguments only",
+        ));
+    }
+    params["op"] = json!(op);
+    params["part"] = json!(part);
+    Ok(params)
 }
 
 struct Scene<'a> {
@@ -1109,6 +1155,20 @@ impl Scene<'_> {
         if let Model::Picking { action, options } = &command {
             return self.picking(action, options, head.sequence);
         }
+        if let Model::Parts { op, part, options } = &command {
+            if op == "library" && part == "list" {
+                let params = parts_params(op, part, options.as_deref())?;
+                let mut report = script_result(sync_read(
+                    self.adapter,
+                    self.session,
+                    "script.run",
+                    json!({"code": PARTS, "params": params}),
+                )?)?;
+                check_script_report(&report, "INVALID_PARAMS", "Parts operation failed")?;
+                report["sequence"] = json!(head.sequence);
+                return Ok(report);
+            }
+        }
         let pending = self.store.pending_requests()?;
         if !matches!(
             command,
@@ -1334,6 +1394,10 @@ impl Scene<'_> {
                 params["part"] = json!(part);
                 self.edit(&baseline(&head)?, kind, PATTERN, params)
             }
+            Model::Parts { op, part, options } => {
+                let params = parts_params(&op, &part, options.as_deref())?;
+                self.edit(&baseline(&head)?, kind, PARTS, params)
+            }
             Model::Edit {
                 action,
                 target,
@@ -1435,10 +1499,7 @@ pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandRes
             lock: acquire_writer_lock(config, session, None)?,
             store: HistoryStore::open(config, session)?,
         };
-        let read = matches!(
-            command,
-            Model::History { .. } | Model::Select { .. } | Model::Picking { .. }
-        );
+        let read = command.is_read_only();
         let mut result = CommandResult::success(meta, scene.apply(command, expected)?);
         if !read {
             result.commit = commit_state("committed");
