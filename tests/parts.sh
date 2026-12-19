@@ -61,7 +61,9 @@ cleanup() {
   for s in $SESSIONS; do
     "$BA" --runtime-dir "$RT" --session "$s" session.shutdown >/dev/null 2>&1 || true
   done
-  "$BK_BIN" --session cow session close >/dev/null 2>&1 || true
+  for s in cow cow-chair cow-reopen; do
+    "$BK_BIN" --session "$s" session close >/dev/null 2>&1 || true
+  done
   if [[ "${PARTS_KEEP:-0}" == "1" ]]; then
     printf 'Kept test outputs: %s\n' "$WORK"
   else
@@ -360,6 +362,7 @@ me.from_pydata(b.v, [], b.f);
 me.update();
 me["bk_id"] = "cow-source/mesh";
 me["bk_label"] = "Cow Source Mesh";
+me["bk_object_id"] = "cow-source";
 const mat = D.materials.new("CowMat");
 mat.use_nodes = true;
 mat["bk_id"] = "cow-material";
@@ -374,20 +377,50 @@ ob.parent = root;
 ob.location = [0, 0, 0.2];
 ob["bk_id"] = "cow-source";
 ob["bk_label"] = "Cow Source";
+const bridgeVerts = [];
+for (const z0 of [0, 0.6]) {
+  const z1 = z0 + 0.3;
+  for (const z of [z0, z1]) for (const [x, y] of [[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]) bridgeVerts.push([x, y, z]);
+}
+const bridgeFaces = [[0, 3, 2, 1]];
+for (let i = 0; i < 4; i++) bridgeFaces.push([i, (i + 1) % 4, (i + 1) % 4 + 4, i + 4]);
+bridgeFaces.push([12, 13, 14, 15]);
+for (let i = 0; i < 4; i++) bridgeFaces.push([8 + i, 8 + (i + 1) % 4, 8 + (i + 1) % 4 + 4, 8 + i + 4]);
+const bridgeMesh = D.meshes.new("CowBridgeMesh");
+bridgeMesh.from_pydata(bridgeVerts, [], bridgeFaces);
+bridgeMesh.update();
+bridgeMesh["bk_id"] = "cow-bridge/mesh";
+bridgeMesh["bk_label"] = "Cow Bridge Mesh";
+bridgeMesh["bk_object_id"] = "cow-bridge";
+bridgeMesh.materials.append(mat);
+const bridge = D.objects.new("CowBridge", bridgeMesh);
+C.scene.collection.objects.link(bridge);
+bridge.location = [3, 0, 0];
+bridge["bk_id"] = "cow-bridge";
+bridge["bk_label"] = "Cow Bridge";
 C.view_layer.update();
 return { objects: Array.from(C.scene.objects).length };
 JS
 
 cat > "$WORK/probe-cow.js" <<'JS'
+function propOrNull(datablock, key) {
+  for (const k of datablock.keys()) if (k === key) return datablock[key] === undefined ? null : datablock[key];
+  return null;
+}
 function state(name) {
   const ob = D.objects.get(name);
   if (!ob) return null;
   const me = ob.data;
+  const props = {};
+  for (const k of me.keys()) props[k] = me[k];
   return {
     id: ob["bk_id"],
     name: ob.name,
     dataName: me.name,
-    meshId: me["bk_id"] === undefined ? null : me["bk_id"],
+    meshId: propOrNull(me, "bk_id"),
+    meshObjectId: propOrNull(me, "bk_object_id"),
+    meshLabel: propOrNull(me, "bk_label"),
+    meshProps: props,
     users: me.users,
     vertices: me.vertices.length,
     faces: me.polygons.length,
@@ -399,18 +432,79 @@ const src = D.objects.get("CowSource");
 const dup = D.objects.get("CowDup");
 const a = D.objects.get("CowInstA");
 const b = D.objects.get("CowInstB");
+const entries = [];
+for (const store of [D.objects, D.meshes, D.materials, D.collections]) {
+  for (const item of store) {
+    const id = propOrNull(item, "bk_id");
+    if (id !== null) entries.push({ name: item.name, id: String(id) });
+  }
+}
+const counts = {};
+for (const entry of entries) counts[entry.id] = (counts[entry.id] || 0) + 1;
 return {
   source: state("CowSource"),
   dup: state("CowDup"),
   instA: state("CowInstA"),
   instB: state("CowInstB"),
+  mirrorInst: state("CowMirrorInst"),
+  boolInst: state("CowBoolInst"),
+  bridgeSrc: state("CowBridge"),
+  bridgeInst: state("CowBridgeInst"),
   shares: {
     dupWithSource: !!(src && dup && dup.data === src.data),
     aWithSource: !!(src && a && a.data === src.data),
     bWithSource: !!(src && b && b.data === src.data),
     aWithB: !!(a && b && a.data === b.data),
   },
+  duplicates: entries.filter((entry) => counts[entry.id] > 1),
 };
+JS
+
+cat > "$WORK/probe-chair-id.js" <<'JS'
+function propOrNull(datablock, key) {
+  for (const k of datablock.keys()) if (k === key) return datablock[key] === undefined ? null : datablock[key];
+  return null;
+}
+const objects = [];
+for (const ob of D.objects) {
+  if (ob.type !== "MESH") continue;
+  const me = ob.data;
+  objects.push({
+    name: ob.name,
+    id: propOrNull(ob, "bk_id"),
+    parent: ob.parent ? propOrNull(ob.parent, "bk_id") : null,
+    meshName: me.name,
+    meshId: propOrNull(me, "bk_id"),
+    meshObjectId: propOrNull(me, "bk_object_id"),
+    meshLabel: propOrNull(me, "bk_label"),
+    meshUsers: me.users,
+    faces: me.polygons.length,
+    vertices: me.vertices.length,
+    materials: Array.from(me.materials).map((m) => (m ? m.name : null)),
+  });
+}
+objects.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const meshes = [];
+for (const me of D.meshes) {
+  meshes.push({
+    name: me.name,
+    id: propOrNull(me, "bk_id"),
+    objectId: propOrNull(me, "bk_object_id"),
+    label: propOrNull(me, "bk_label"),
+    users: me.users,
+  });
+}
+meshes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const entries = [];
+for (const store of [D.objects, D.meshes, D.materials, D.collections]) {
+  for (const item of store) {
+    const id = propOrNull(item, "bk_id");
+    if (id !== null) entries.push({ name: item.name, id: String(id) });
+  }
+}
+const counts = {};
+for (const entry of entries) counts[entry.id] = (counts[entry.id] || 0) + 1;
+return { objects: objects, meshes: meshes, duplicates: entries.filter((entry) => counts[entry.id] > 1) };
 JS
 
 # ---------------------------------------------------------------------------
@@ -801,6 +895,26 @@ jq -e '.ok == true and .data.result.action == "bevel" and .data.result.result.af
 "$BK_BIN" --session cow edit transform cow-inst-b '{"translate":[0,0,0.05]}' --json > "$WORK/cow-move.json"
 jq -e '.ok == true and .data.result.action == "transform" and .data.result.result.scope == "object"' "$WORK/cow-move.json" >/dev/null || fail "bk edit object transform failed"
 "$BK_BIN" --session cow script "$WORK/probe-cow.js" --params '{}' --json > "$WORK/cow-after-move.json"
+# Owner-direction detach also keeps the source identity on the source and gives the remaining instance a unique identity.
+"$BK_BIN" --session cow edit bevel cow-source '{"width":0.005,"selection":{"by":"edge_angle","min_degrees":30}}' --json > "$WORK/cow-owner-bevel.json"
+jq -e '.ok == true and .data.result.action == "bevel" and .data.result.result.after.faces > 6' "$WORK/cow-owner-bevel.json" >/dev/null || fail "bk edit owner bevel failed"
+"$BK_BIN" --session cow script "$WORK/probe-cow.js" --params '{}' --json > "$WORK/cow-after-owner.json"
+# Exercise the mirror, boolean and bridge copy paths on ID-bearing meshes.
+"$BK_BIN" --session cow script "$PARTS" --params '{"op":"instance","part":"cow-dup","id":"cow-mirror-inst","name":"CowMirrorInst"}' --json > "$WORK/cow-mirror-inst.json"
+"$BK_BIN" --session cow script "$PARTS" --params '{"op":"instance","part":"cow-dup","id":"cow-bool-inst","name":"CowBoolInst"}' --json > "$WORK/cow-bool-inst.json"
+"$BK_BIN" --session cow script "$PARTS" --params '{"op":"instance","part":"cow-bridge","id":"cow-bridge-inst","name":"CowBridgeInst"}' --json > "$WORK/cow-bridge-inst.json"
+for f in cow-mirror-inst.json cow-bool-inst.json cow-bridge-inst.json; do
+  jq -e '.ok == true and .data.result.ok == true' "$WORK/$f" >/dev/null || fail "cow parts setup failed: $f"
+done
+"$BK_BIN" --session cow sync --json > "$WORK/cow-paths-sync.json"
+jq -e '.ok == true' "$WORK/cow-paths-sync.json" >/dev/null || fail "cow paths sync failed"
+"$BK_BIN" --session cow edit mirror cow-mirror-inst '{"selection":{"by":"part"},"plane":{"point":[2,0,0],"normal":[1,0,0]}}' --json > "$WORK/cow-mirror.json"
+jq -e '.ok == true and .data.result.action == "mirror"' "$WORK/cow-mirror.json" >/dev/null || fail "bk edit mirror failed"
+"$BK_BIN" --session cow edit boolean cow-bool-inst '{"operand":"cow-source","operation":"union"}' --json > "$WORK/cow-bool.json"
+jq -e '.ok == true and .data.result.action == "boolean"' "$WORK/cow-bool.json" >/dev/null || fail "bk edit boolean failed"
+"$BK_BIN" --session cow script "$ROOT/scripts/edit.js" --params '{"action":"bridge","target":"cow-bridge-inst","selection":{"by":"boundary"}}' --json > "$WORK/cow-bridge.json"
+jq -e '.ok == true and .data.result.ok == true and .data.result.action == "bridge" and .data.result.result.bridged_faces == 4' "$WORK/cow-bridge.json" >/dev/null || fail "bridge script failed"
+"$BK_BIN" --session cow script "$WORK/probe-cow.js" --params '{}' --json > "$WORK/cow-paths-probe.json"
 
 normalize_all
 python3 - "$WORK" <<'PY'
@@ -817,18 +931,227 @@ assert b["shares"] == {"dupWithSource": False, "aWithSource": True, "bWithSource
 assert b["source"]["users"] == 3 and b["dup"]["users"] == 1
 assert b["source"]["faces"] == 6 and b["dup"]["faces"] == 6
 assert b["source"]["materials"] == b["dup"]["materials"] == ["CowMat"]
+assert b["source"]["meshId"] == "cow-source/mesh" and b["source"]["meshObjectId"] == "cow-source"
+assert b["dup"]["meshId"] == "cow-dup/mesh" and b["dup"]["meshObjectId"] == "cow-dup"
+assert b["instA"]["meshId"] == b["instB"]["meshId"] == "cow-source/mesh"
+assert b["duplicates"] == []
 after = cow("cow-after-bevel.json")
 assert after["shares"]["aWithSource"] is False and after["shares"]["bWithSource"] is True
 assert after["shares"]["dupWithSource"] is False and after["shares"]["aWithB"] is False
 assert after["instA"]["faces"] > 6 and after["source"]["faces"] == 6 and after["instB"]["faces"] == 6 and after["dup"]["faces"] == 6
 assert after["instA"]["dataName"] != after["source"]["dataName"]
 assert after["source"]["users"] == 2 and after["instB"]["users"] == 2 and after["instA"]["users"] == 1
+assert after["instA"]["meshId"] == "cow-inst-a/mesh" and after["instA"]["meshObjectId"] == "cow-inst-a"
+assert after["instA"]["meshLabel"] == "Cow Source Mesh" and after["instA"]["meshProps"]["bk_object_id"] == "cow-inst-a"
+assert after["source"]["meshId"] == "cow-source/mesh" and after["source"]["meshObjectId"] == "cow-source"
+assert after["dup"]["meshId"] == "cow-dup/mesh" and after["dup"]["meshObjectId"] == "cow-dup"
+assert after["duplicates"] == []
 moved = cow("cow-after-move.json")
 # Object-only transform moves instB but keeps it sharing the source mesh (edit.js only detaches mesh edits).
 assert moved["shares"]["bWithSource"] is True
 assert moved["instB"]["location"][2] > after["instB"]["location"][2] + 0.04
 assert moved["instB"]["faces"] == 6 and moved["source"]["faces"] == 6
-print("ok: bk edit of a single instance detaches only that object's mesh; duplicate stays independent; whole-object transform keeps sharing")
+owner = cow("cow-after-owner.json")
+assert owner["source"]["users"] == 1 and owner["instB"]["users"] == 1
+assert owner["shares"]["bWithSource"] is False
+assert owner["source"]["faces"] > 6 and owner["instB"]["faces"] == 6
+assert owner["source"]["meshId"] == "cow-source/mesh" and owner["source"]["meshObjectId"] == "cow-source"
+assert owner["source"]["meshLabel"] == "Cow Source Mesh"
+assert owner["instB"]["meshId"] == "cow-inst-b/mesh" and owner["instB"]["meshObjectId"] == "cow-inst-b"
+assert owner["instB"]["dataName"] != owner["source"]["dataName"]
+assert owner["instA"]["meshId"] == "cow-inst-a/mesh" and owner["instA"]["meshObjectId"] == "cow-inst-a"
+assert owner["dup"]["meshId"] == "cow-dup/mesh" and owner["dup"]["meshObjectId"] == "cow-dup"
+assert owner["duplicates"] == []
+paths = cow("cow-paths-probe.json")
+assert paths["mirrorInst"]["meshId"] == "cow-mirror-inst/mesh" and paths["mirrorInst"]["meshObjectId"] == "cow-mirror-inst"
+assert paths["mirrorInst"]["meshLabel"] == "Cow Source Copy Mesh" and paths["mirrorInst"]["users"] == 1
+assert paths["boolInst"]["meshId"] == "cow-bool-inst/mesh" and paths["boolInst"]["meshObjectId"] == "cow-bool-inst"
+assert paths["boolInst"]["meshLabel"] == "Cow Source Copy Mesh" and paths["boolInst"]["users"] == 1
+assert paths["boolInst"]["faces"] > paths["dup"]["faces"]
+assert paths["bridgeSrc"]["meshId"] == "cow-bridge/mesh" and paths["bridgeSrc"]["meshObjectId"] == "cow-bridge"
+assert paths["bridgeSrc"]["users"] == 1 and paths["bridgeSrc"]["faces"] == 10
+assert paths["bridgeInst"]["meshId"] == "cow-bridge-inst/mesh" and paths["bridgeInst"]["meshObjectId"] == "cow-bridge-inst"
+assert paths["bridgeInst"]["meshLabel"] == "Cow Bridge Mesh" and paths["bridgeInst"]["users"] == 1
+assert paths["bridgeInst"]["faces"] == 14
+assert paths["dup"]["meshId"] == "cow-dup/mesh" and paths["dup"]["meshObjectId"] == "cow-dup"
+assert paths["duplicates"] == []
+print("ok: bk edit copy paths detach only edited meshes with unique associated IDs; mirror/boolean/bridge keep metadata; duplicate and object transform behavior unchanged")
+PY
+
+# Real chair cushion: ID-bearing source part + duplicate + instance, vertex edit of one instance,
+# save/reopen, copy again and edit the new shared instance.
+"$BK_BIN" --session cow-chair session reset --json > "$WORK/cow-chair-reset.json"
+jq -e '.ok == true' "$WORK/cow-chair-reset.json" >/dev/null || fail "cow chair reset failed"
+"$BK_BIN" --session cow-chair chair --seat-width 0.44 --json > "$WORK/cow-chair-chair.json"
+jq -e '.ok == true' "$WORK/cow-chair-chair.json" >/dev/null || fail "cow chair create failed"
+"$BK_BIN" --session cow-chair script "$PARTS" --params '{"op":"duplicate","part":"baku-kit/chair/v1/object/seat.cushion","id":"dup-cushion","name":"CushionCopy"}' --json > "$WORK/cow-chair-dup.json"
+"$BK_BIN" --session cow-chair script "$PARTS" --params '{"op":"instance","part":"baku-kit/chair/v1/object/seat.cushion","id":"inst-cushion","name":"CushionInst"}' --json > "$WORK/cow-chair-inst.json"
+jq -e '.ok == true and .data.result.ok == true' "$WORK/cow-chair-dup.json" >/dev/null || fail "cow chair duplicate failed"
+jq -e '.ok == true and .data.result.ok == true' "$WORK/cow-chair-inst.json" >/dev/null || fail "cow chair instance failed"
+"$BK_BIN" --session cow-chair sync --json > "$WORK/cow-chair-sync.json"
+jq -e '.ok == true' "$WORK/cow-chair-sync.json" >/dev/null || fail "cow chair sync failed"
+"$BK_BIN" --session cow-chair script "$WORK/probe-chair-id.js" --params '{}' --json > "$WORK/cow-chair-before-probe.json"
+"$BK_BIN" --session cow-chair inspect --json > "$WORK/cow-chair-before-inspect.json"
+"$BK_BIN" --session cow-chair edit transform inst-cushion '{"selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"translate":[0,0,0.01]}' --json > "$WORK/cow-chair-vertex.json"
+jq -e '.ok == true and .data.result.ok == true and .data.result.action == "transform" and .data.result.result.scope == "vertices" and .data.result.result.moved_vertices > 0' "$WORK/cow-chair-vertex.json" >/dev/null || fail "cow chair vertex transform failed"
+"$BK_BIN" --session cow-chair script "$WORK/probe-chair-id.js" --params '{}' --json > "$WORK/cow-chair-after-probe.json"
+"$BK_BIN" --session cow-chair inspect --json > "$WORK/cow-chair-after-inspect.json"
+"$BK_BIN" --session cow-chair session save "$WORK/parts-cow-chair.blend" --json > "$WORK/cow-chair-save.json"
+jq -e '.ok == true and .data.durable == true' "$WORK/cow-chair-save.json" >/dev/null || fail "cow chair save failed"
+"$BK_BIN" --session cow-chair session close --json >/dev/null 2>&1 || true
+"$BK_BIN" --session cow-reopen session open "$WORK/parts-cow-chair.blend" --json > "$WORK/cow-chair-open.json"
+jq -e '.ok == true and .data.object_count > 0' "$WORK/cow-chair-open.json" >/dev/null || fail "cow chair reopen failed"
+"$BK_BIN" --session cow-reopen script "$WORK/probe-chair-id.js" --params '{}' --json > "$WORK/cow-chair-reopen-probe.json"
+"$BK_BIN" --session cow-reopen inspect --json > "$WORK/cow-chair-reopen-inspect.json"
+"$BK_BIN" --session cow-reopen script "$PARTS" --params '{"op":"duplicate","part":"inst-cushion","id":"inst-copy","name":"CushionInstCopy"}' --json > "$WORK/cow-chair-recopy-dup.json"
+"$BK_BIN" --session cow-reopen script "$PARTS" --params '{"op":"instance","part":"inst-cushion","id":"inst-copy-inst","name":"CushionInstShared"}' --json > "$WORK/cow-chair-recopy-inst.json"
+jq -e '.ok == true and .data.result.ok == true' "$WORK/cow-chair-recopy-dup.json" >/dev/null || fail "cow chair re-copy duplicate failed"
+jq -e '.ok == true and .data.result.ok == true' "$WORK/cow-chair-recopy-inst.json" >/dev/null || fail "cow chair re-copy instance failed"
+"$BK_BIN" --session cow-reopen sync --json > "$WORK/cow-chair-recopy-sync.json"
+jq -e '.ok == true' "$WORK/cow-chair-recopy-sync.json" >/dev/null || fail "cow chair re-copy sync failed"
+"$BK_BIN" --session cow-reopen script "$WORK/probe-chair-id.js" --params '{}' --json > "$WORK/cow-chair-recopy-probe.json"
+"$BK_BIN" --session cow-reopen inspect --json > "$WORK/cow-chair-recopy-inspect.json"
+"$BK_BIN" --session cow-reopen edit transform inst-copy-inst '{"selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"translate":[0,0,0.01]}' --json > "$WORK/cow-chair-recopy-edit.json"
+jq -e '.ok == true and .data.result.ok == true and .data.result.action == "transform" and .data.result.result.scope == "vertices" and .data.result.result.moved_vertices > 0' "$WORK/cow-chair-recopy-edit.json" >/dev/null || fail "cow chair re-copy edit failed"
+"$BK_BIN" --session cow-reopen script "$WORK/probe-chair-id.js" --params '{}' --json > "$WORK/cow-chair-recopy-edit-probe.json"
+"$BK_BIN" --session cow-reopen inspect --json > "$WORK/cow-chair-recopy-edit-inspect.json"
+
+normalize_all
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+def load(name):
+    with open(os.path.join(w, name)) as f:
+        d = json.load(f)
+    if d.get("result") is None and isinstance(d.get("result_file"), str):
+        with open(d["result_file"]) as f:
+            d["result"] = json.load(f)
+    return d
+def bk_result(name):
+    d = load(name)
+    assert d.get("ok") is True, (name, d)
+    return d["data"]["result"]
+def bk_inspect(name):
+    d = load(name)
+    assert d.get("ok") is True, (name, d)
+    return d["data"]
+def part(insp, name):
+    hits = [p for p in insp["parts"] if p["name"] == name]
+    assert len(hits) == 1, (name, len(hits))
+    return hits[0]
+def objects(probe):
+    return {row["name"]: row for row in probe["objects"]}
+def assert_independent_associations(probe):
+    assert probe["duplicates"] == [], probe["duplicates"]
+    for row in probe["objects"]:
+        if row["meshUsers"] == 1 and row["meshId"] is not None and row["id"] is not None:
+            assert row["meshObjectId"] == row["id"], (row["name"], row)
+def near(a, b, tol=1e-5):
+    return abs(a - b) <= tol
+def bounds_close(a, b, tol=1e-5):
+    return all(near(x, y, tol) for x, y in zip(a["min"] + a["max"], b["min"] + b["max"]))
+
+source = "BK_Chair_Seat_Cushion"
+copy = "CushionCopy"
+inst = "CushionInst"
+source_id = "baku-kit/chair/v1/object/seat.cushion"
+source_mesh_id = "baku-kit/chair/v1/mesh/seat.cushion"
+
+bp = bk_result("cow-chair-before-probe.json")
+bi = bk_inspect("cow-chair-before-inspect.json")
+assert_independent_associations(bp)
+assert bi["duplicate_ids"] == []
+bo = objects(bp)
+assert bo[source]["meshId"] == source_mesh_id and bo[source]["meshObjectId"] == source_id
+assert bo[source]["meshUsers"] == 2 and bo[inst]["meshUsers"] == 2
+assert bo[inst]["meshId"] == source_mesh_id and bo[inst]["meshObjectId"] == source_id
+assert bo[inst]["meshName"] == bo[source]["meshName"]
+assert bo[copy]["meshId"] == "dup-cushion/mesh" and bo[copy]["meshObjectId"] == "dup-cushion"
+assert bo[copy]["meshUsers"] == 1
+bparts = {p["name"]: p for p in bi["parts"]}
+assert bparts[source]["geometry"] == bparts[copy]["geometry"] == bparts[inst]["geometry"]
+assert bparts[source]["id"] == source_id and bparts[copy]["id"] == "dup-cushion" and bparts[inst]["id"] == "inst-cushion"
+
+edit = bk_result("cow-chair-vertex.json")
+assert edit["ok"] is True and edit["action"] == "transform"
+assert edit["result"]["scope"] == "vertices" and edit["result"]["moved_vertices"] > 0
+ap = bk_result("cow-chair-after-probe.json")
+ai = bk_inspect("cow-chair-after-inspect.json")
+assert_independent_associations(ap)
+assert ai["duplicate_ids"] == []
+ao = objects(ap)
+assert ao[source]["meshId"] == source_mesh_id and ao[source]["meshObjectId"] == source_id
+assert ao[source]["meshUsers"] == 1
+assert ao[copy]["meshId"] == "dup-cushion/mesh" and ao[copy]["meshObjectId"] == "dup-cushion"
+assert ao[copy]["meshUsers"] == 1
+assert ao[inst]["meshId"] == "inst-cushion/mesh" and ao[inst]["meshObjectId"] == "inst-cushion"
+assert ao[inst]["meshUsers"] == 1 and ao[inst]["meshName"] != ao[source]["meshName"]
+assert ao[inst]["meshLabel"] == "Seat Cushion Mesh"
+assert ao[inst]["faces"] == ao[source]["faces"] and ao[inst]["materials"] == ao[source]["materials"]
+aparts = {p["name"]: p for p in ai["parts"]}
+assert aparts[source]["geometry"] == bparts[source]["geometry"]
+assert aparts[copy]["geometry"] == bparts[copy]["geometry"]
+assert aparts[inst]["geometry"] != bparts[inst]["geometry"]
+assert not bounds_close(aparts[inst]["bounds"], bparts[inst]["bounds"])
+
+rp = bk_result("cow-chair-reopen-probe.json")
+ri = bk_inspect("cow-chair-reopen-inspect.json")
+assert_independent_associations(rp)
+assert rp["objects"] == ap["objects"] and rp["meshes"] == ap["meshes"]
+assert ri["duplicate_ids"] == []
+for name in (source, copy, inst):
+    before_part, after_part = aparts[name], part(ri, name)
+    assert after_part["id"] == before_part["id"] and after_part["parent"] == before_part["parent"]
+    assert after_part["geometry"] == before_part["geometry"]
+    assert bounds_close(after_part["bounds"], before_part["bounds"])
+    assert all(near(x, y, 1e-6) for x, y in zip(after_part["matrix"], before_part["matrix"]))
+
+recopy_dup = bk_result("cow-chair-recopy-dup.json")
+assert recopy_dup["ok"] is True and recopy_dup["op"] == "duplicate"
+assert recopy_dup["result"]["created"][0]["mesh_id"] == "inst-copy/mesh"
+assert recopy_dup["result"]["created"][0]["mesh_shared"] is False
+recopy_inst = bk_result("cow-chair-recopy-inst.json")
+assert recopy_inst["ok"] is True and recopy_inst["op"] == "instance"
+assert recopy_inst["result"]["created"][0]["mesh_id"] == "inst-cushion/mesh"
+assert recopy_inst["result"]["created"][0]["mesh_shared"] is True
+cp = bk_result("cow-chair-recopy-probe.json")
+ci = bk_inspect("cow-chair-recopy-inspect.json")
+assert_independent_associations(cp)
+assert ci["duplicate_ids"] == []
+co = objects(cp)
+assert co[inst]["meshId"] == "inst-cushion/mesh" and co[inst]["meshObjectId"] == "inst-cushion"
+assert co[inst]["meshUsers"] == 2
+assert co["CushionInstCopy"]["meshId"] == "inst-copy/mesh" and co["CushionInstCopy"]["meshObjectId"] == "inst-copy"
+assert co["CushionInstCopy"]["meshUsers"] == 1 and co["CushionInstCopy"]["faces"] == co[inst]["faces"]
+assert co["CushionInstShared"]["meshId"] == "inst-cushion/mesh" and co["CushionInstShared"]["meshObjectId"] == "inst-cushion"
+assert co["CushionInstShared"]["meshUsers"] == 2 and co["CushionInstShared"]["meshName"] == co[inst]["meshName"]
+cparts = {p["name"]: p for p in ci["parts"]}
+for name in ("CushionInstCopy", "CushionInstShared"):
+    assert cparts[name]["geometry"] == aparts[inst]["geometry"]
+    assert bounds_close(cparts[name]["bounds"], aparts[inst]["bounds"])
+
+recopy_edit = bk_result("cow-chair-recopy-edit.json")
+assert recopy_edit["ok"] is True and recopy_edit["result"]["scope"] == "vertices"
+assert recopy_edit["result"]["moved_vertices"] > 0
+ep = bk_result("cow-chair-recopy-edit-probe.json")
+ei = bk_inspect("cow-chair-recopy-edit-inspect.json")
+assert_independent_associations(ep)
+assert ei["duplicate_ids"] == []
+eo = objects(ep)
+assert eo["CushionInstShared"]["meshId"] == "inst-copy-inst/mesh"
+assert eo["CushionInstShared"]["meshObjectId"] == "inst-copy-inst"
+assert eo["CushionInstShared"]["meshUsers"] == 1
+assert eo[inst]["meshId"] == "inst-cushion/mesh" and eo[inst]["meshObjectId"] == "inst-cushion"
+assert eo[inst]["meshUsers"] == 1
+assert eo["CushionInstCopy"]["meshId"] == "inst-copy/mesh" and eo["CushionInstCopy"]["meshObjectId"] == "inst-copy"
+assert eo["CushionInstCopy"]["meshUsers"] == 1
+assert eo[source]["meshId"] == source_mesh_id and eo[source]["meshObjectId"] == source_id
+assert eo[copy]["meshId"] == "dup-cushion/mesh" and eo[copy]["meshObjectId"] == "dup-cushion"
+eparts = {p["name"]: p for p in ei["parts"]}
+assert eparts[inst]["geometry"] == aparts[inst]["geometry"]
+assert eparts["CushionInstCopy"]["geometry"] == aparts[inst]["geometry"]
+assert eparts["CushionInstShared"]["geometry"] != cparts["CushionInstShared"]["geometry"]
+print("ok: real chair instance edit keeps unique associated mesh IDs across source/duplicate/instance, save/reopen, re-copy and another edit")
 PY
 
 # ---------------------------------------------------------------------------

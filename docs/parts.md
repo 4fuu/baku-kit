@@ -108,14 +108,22 @@ Verified behavior on the default chair cushion (`0.46 m` wide, `888` faces, `890
 
 ### Difference from `bk edit` copy-on-write
 
-`scripts/edit.js` was not changed. Its single-part mesh edits (`bevel`, `extrude`, vertex `transform`, `mirror`, `boolean`) call `ensureSingleUser`, which copies the mesh datablock when `users > 1`. Verified through the built `bk` binary:
+`scripts/edit.js` detaches a shared mesh when a single-part mesh edit runs (`ensureSingleUser`, called by bevel, extrude, vertex transform and deformers, inset, subdivide, smooth, weld, remesh, sculpt and boolean). The copy paths preserve mesh custom properties while keeping every independent mesh's ID unique and associated with its object:
 
-1. Create `cow-dup` with `duplicate` and `cow-inst-a`/`cow-inst-b` with `instance` on one shared source box (`6` faces).
-2. `bk --session cow edit bevel cow-inst-a '{"width":0.005,"selection":{"by":"edge_angle","min_degrees":30}}'` succeeds.
-3. `cow-inst-a` now has its own mesh datablock (faces `6 -> 24+` in the test box) and its own users count `1`; source and `cow-inst-b` still share the original `6`-face mesh; `cow-dup` remains independent.
-4. `bk --session cow edit transform cow-inst-b '{"translate":[0,0,0.05]}'` has `scope: "object"`: it moves `cow-inst-b` but keeps it sharing the source mesh. Only mesh edits through `edit.js` detach the edited instance.
+- `ensureSingleUser`: copying a shared mesh for an instance or non-owner assigns the edited object a unique `<object-bk_id>/mesh` ID (with `-2`, `-3`, ... on collision) and updates `bk_object_id`; the old shared mesh keeps its original identity for the remaining users.
+- Editing the owner of a shared mesh while other users remain keeps the original mesh ID and `bk_object_id` on the edited object. The old shared datablock stays with the remaining users and gets a unique ID derived from a deterministic remaining owner (sorted by object name), with `bk_object_id` updated accordingly.
+- `rebuildMirror` (mirror), `commitRebuiltMesh` (bridge and loop_cut) and the evaluated result copy in boolean apply the same identity rules. Boolean also restores custom mesh properties from the prepared target mesh because `tempMesh.copy()` does not carry them.
+- Editing a mesh with a single user keeps its existing custom properties unchanged.
 
-`duplicate` creates independent data by construction and also gives the copy a new mesh `bk_id`; `instance` deliberately shares both data and mesh metadata; `bk edit` detaches only the edited object at write time, keeping `edit.js`'s existing behavior (mesh datablock name gets Blender's `.001` suffix).
+Verified through the built `bk` binary on an ID-bearing chair cushion (`baku-kit/chair/v1/object/seat.cushion`, mesh ID `baku-kit/chair/v1/mesh/seat.cushion`, `bk_object_id` set):
+
+1. `duplicate` creates `dup-cushion` with mesh ID `dup-cushion/mesh` and `bk_object_id: "dup-cushion"`; `instance` creates `inst-cushion` sharing the source mesh (`users: 2`).
+2. `bk --session cow-chair edit transform inst-cushion '{"selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"translate":[0,0,0.01]}'` succeeds with `scope: "vertices"`. The source keeps `baku-kit/chair/v1/mesh/seat.cushion` and its object association (`users: 1`); `inst-cushion` gets `inst-cushion/mesh` and `bk_object_id: "inst-cushion"` with the label and materials preserved; the duplicate is untouched. All mesh datablock IDs remain unique and every independent mesh's `bk_object_id` matches its object.
+3. Saving, closing and reopening the `.blend` in a new session preserves the IDs, `bk_object_id` associations, hierarchy, geometry fingerprints and bounds.
+4. Copying again from the edited instance produces an independent duplicate `inst-copy` (`inst-copy/mesh`, `bk_object_id: "inst-copy"`) and a shared instance `inst-copy-inst` (`inst-cushion/mesh`, `users: 2`). Editing `inst-copy-inst` afterwards detaches only it to `inst-copy-inst/mesh` with `bk_object_id: "inst-copy-inst"`.
+5. The synthetic shared-box regression also checks owner-direction detach, mirror, boolean and bridge copy paths: `cow-inst-a` detaches to `cow-inst-a/mesh`; editing the owner `cow-source` keeps `cow-source/mesh` on the source and moves the remaining old mesh to `cow-inst-b/mesh`; mirror/boolean/bridge instances get their own unique IDs and preserve custom labels. Whole-object `bk edit transform` still moves an instance without detaching its mesh.
+
+`duplicate` creates independent data by construction and also gives the copy a new mesh `bk_id`; `instance` deliberately shares both data and mesh metadata. `bk edit` detaches only the edited object for mesh edits; mesh datablock names may still receive Blender's `.001` suffix, while `bk_id`/`bk_object_id` follow the rules above.
 
 ## split
 
@@ -240,7 +248,7 @@ BK_BA=/path/to/ba BK=/path/to/bk bash tests/parts.sh
 The suite exercises the merged params contract directly through `ba script`, plus `bk script`, `bk sync`, `bk edit` and `bk session save/open` for the copy-on-write and reopen checks. It asserts:
 
 - 6 library components build locally, are closed/manifold, carry metadata, work in metric scenes and reject bad params/names/IDs/materials/parts without mutation.
-- `duplicate`/`instance` independence/sharing, pivot subtree hierarchy and world transforms, save/reopen IDs/geometry/sharing, direct shared-mesh mutation, and `bk edit` copy-on-write detachment.
+- `duplicate`/`instance` independence/sharing, pivot subtree hierarchy and world transforms, save/reopen IDs/geometry/sharing, direct shared-mesh mutation, and `bk edit` copy-on-write detachment with unique associated mesh IDs on instances, owners, duplicates, mirror, boolean and bridge paths, including real-chair save/reopen/re-copy.
 - `split` loose/material/selection groups, UV/smooth/material/property preservation, prefix preflight, shared-target detachment and errors.
 - `merge` across transformed/mirrored parents, material remapping/appending, UV union, bounds union, donor removal/retention, child-donor refusal and shared-target detachment.
 - `replace` with parts and components, material override, no-material targets, metric sizing and target identity/transform/property preservation.
@@ -248,7 +256,7 @@ The suite exercises the merged params contract directly through `ba script`, plu
 
 Current limitations and gaps:
 
-- The Rust `bk parts` subcommand and history recording are owned by another thread; this branch only supplies `scripts/parts.js`, `tests/parts.sh` and `docs/parts.md`. Until wired, the documented direct `bk script --params` form is the usable entry point. Operation history payloads should use the same `{op, part, ...options}` merged params shape.
+- The Rust `bk parts` subcommand and history recording are owned by another thread; this branch supplies `scripts/parts.js`, `tests/parts.sh` and `docs/parts.md`, plus the mesh-identity copy-path fix in `scripts/edit.js`. Until wired, the documented direct `bk script --params` form is the usable entry point. Operation history payloads should use the same `{op, part, ...options}` merged params shape.
 - Operations edit base mesh data; modifiers are copied by `duplicate`/`instance` but are not applied by split/merge/replace. Inspect evaluated results with `bk inspect` after modifier-stack interactions.
 - Rebuilt meshes (split, merge, replace, detach) preserve face geometry, material slots, smooth flags, UV layers and custom properties, but refuse meshes with vertex groups, shape keys, custom attributes/custom normals or loose vertices. Wire-only edges are not carried through rebuilds.
 - `duplicate`/`instance` support MESH and EMPTY parts; split/merge/replace require MESH. Merge refuses donors with children when removing them so the remaining hierarchy is not broken.
