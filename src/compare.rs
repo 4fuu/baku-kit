@@ -6,6 +6,7 @@
 //! under `BK_HOME/scenes/<session>`.
 
 use clap::Args;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -16,26 +17,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use image::RgbaImage;
 
 use crate::images::{self, Alignment, Tile};
-use crate::runtime::adapter::{BaAdapter, CallError};
+use crate::runtime::adapter::BaAdapter;
 use crate::runtime::commands;
-use crate::runtime::protocol::{BkError, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_UNCERTAIN, EXIT_USAGE};
-use crate::runtime::{validate_session_name, Config};
+use crate::runtime::protocol::{BkError, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE};
+use crate::runtime::{io_error, validate_session_name, Config};
 
 const PRESET_SCHEMA: &str = "bk.compare-preset/1";
 const RESULT_SCHEMA: &str = "bk.compare/1";
-pub const PRESET_FILENAME: &str = "compare-preset.json";
+const PRESET_FILENAME: &str = "compare-preset.json";
 const MANIFEST_FILENAME: &str = "manifest.json";
 const CONTACT_SHEET_FILENAME: &str = "contact-sheet.png";
 const SIDE_BY_SIDE_FILENAME: &str = "side-by-side.png";
+const ISOLATED_SESSION: &str = "x";
 
 const DEFAULT_OPACITY: f64 = 0.5;
 const DEFAULT_RESOLUTION: u32 = 512;
 const DEFAULT_SAMPLES: u32 = 16;
 const AUTO_FRAME_MARGIN: f64 = 1.15;
 const VIEW_EPSILON: f64 = 1e-6;
-const SCRIPT_TIMEOUT_MS: u64 = 120_000;
-const RENDER_TIMEOUT_MS: u64 = 300_000;
-const CALL_TIMEOUT_MS: u64 = 120_000;
+const SENSOR_WIDTH_MM: f64 = 36.0;
 
 /// Options shared by preview, reference comparison and variant comparison.
 ///
@@ -144,6 +144,199 @@ struct Preset {
     alignment: Option<Alignment>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PresetAlignment {
+    scale: f64,
+    offset: [i32; 2],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PresetFile {
+    #[serde(default = "default_preset_schema")]
+    schema: String,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    views: Option<Vec<String>>,
+    #[serde(default)]
+    target: Option<[f64; 3]>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    ortho_scale: Option<f64>,
+    #[serde(default)]
+    lens_mm: Option<f64>,
+    #[serde(default)]
+    distance: Option<f64>,
+    #[serde(default)]
+    resolution: Option<u32>,
+    #[serde(default)]
+    samples: Option<u32>,
+    #[serde(default)]
+    wireframe: Option<bool>,
+    #[serde(default)]
+    focus: Option<Value>,
+    #[serde(default)]
+    opacity: Option<f64>,
+    #[serde(default)]
+    alignment: Option<PresetAlignment>,
+}
+
+fn default_preset_schema() -> String {
+    PRESET_SCHEMA.to_string()
+}
+
+impl PresetFile {
+    fn from_preset(preset: &Preset) -> Self {
+        let (mode, ortho_scale, lens_mm, distance) = match preset.mode {
+            Some(FrameMode::Orthographic { ortho_scale }) => {
+                (Some("orthographic"), Some(ortho_scale), None, None)
+            }
+            Some(FrameMode::Perspective { lens, distance }) => {
+                (Some("perspective"), None, Some(lens), Some(distance))
+            }
+            None => (None, None, None, None),
+        };
+        Self {
+            schema: PRESET_SCHEMA.to_string(),
+            reference: preset
+                .reference
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            views: preset.views.clone(),
+            target: preset.target,
+            mode: mode.map(str::to_string),
+            ortho_scale,
+            lens_mm,
+            distance,
+            resolution: preset.resolution,
+            samples: preset.samples,
+            wireframe: preset.wireframe,
+            focus: preset.focus.clone(),
+            opacity: preset.opacity,
+            alignment: preset.alignment.map(|alignment| PresetAlignment {
+                scale: alignment.scale,
+                offset: alignment.offset,
+            }),
+        }
+    }
+
+    fn into_preset(self, path: &Path) -> Result<Preset, BkError> {
+        if self.schema != PRESET_SCHEMA {
+            return Err(invalid_preset(
+                path,
+                format!("unsupported preset schema '{}'", self.schema),
+            ));
+        }
+        let views = match self.views {
+            Some(list) => {
+                if list.is_empty() {
+                    return Err(invalid_preset(path, "views must not be empty"));
+                }
+                let mut views = Vec::with_capacity(list.len());
+                for raw in list {
+                    let normalized =
+                        normalize_view(&raw).map_err(|message| invalid_preset(path, message))?;
+                    if !views.contains(&normalized) {
+                        views.push(normalized);
+                    }
+                }
+                Some(views)
+            }
+            None => None,
+        };
+        if let Some(target) = self.target {
+            if !target.iter().all(|value| value.is_finite()) {
+                return Err(invalid_preset(path, "target must be finite [x,y,z] metres"));
+            }
+        }
+        let ortho_scale = positive_optional(self.ortho_scale, "ortho_scale", path)?;
+        let lens_mm = positive_optional(self.lens_mm, "lens_mm", path)?;
+        let distance = positive_optional(self.distance, "distance", path)?;
+        let mode = match self.mode.as_deref() {
+            Some("orthographic") => Some(FrameMode::Orthographic {
+                ortho_scale: ortho_scale.ok_or_else(|| {
+                    invalid_preset(path, "orthographic preset requires ortho_scale")
+                })?,
+            }),
+            Some("perspective") => {
+                let (Some(lens), Some(distance)) = (lens_mm, distance) else {
+                    return Err(invalid_preset(
+                        path,
+                        "perspective preset requires lens_mm and distance",
+                    ));
+                };
+                Some(FrameMode::Perspective { lens, distance })
+            }
+            Some(other) => {
+                return Err(invalid_preset(
+                    path,
+                    format!("unknown framing mode '{other}'"),
+                ))
+            }
+            None => match (ortho_scale, lens_mm, distance) {
+                (Some(ortho_scale), _, _) => Some(FrameMode::Orthographic { ortho_scale }),
+                (None, Some(lens), Some(distance)) => {
+                    Some(FrameMode::Perspective { lens, distance })
+                }
+                _ => None,
+            },
+        };
+        if let Some(resolution) = self.resolution {
+            if !(16..=8192).contains(&resolution) {
+                return Err(invalid_preset(
+                    path,
+                    "resolution must be an integer from 16 through 8192",
+                ));
+            }
+        }
+        if let Some(samples) = self.samples {
+            if !(1..=65535).contains(&samples) {
+                return Err(invalid_preset(path, "samples must be between 1 and 65535"));
+            }
+        }
+        if let Some(focus) = &self.focus {
+            let valid = focus.as_str().is_some_and(|text| !text.trim().is_empty())
+                || focus.as_f64().is_some_and(f64::is_finite);
+            if !valid {
+                return Err(invalid_preset(
+                    path,
+                    "focus must be a string, finite number, or null",
+                ));
+            }
+        }
+        if let Some(opacity) = self.opacity {
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(invalid_preset(path, "opacity must be in 0..=1"));
+            }
+        }
+        let alignment = self
+            .alignment
+            .map(|alignment| {
+                if !alignment.scale.is_finite() || alignment.scale <= 0.0 {
+                    return Err(invalid_preset(path, "alignment.scale must be positive"));
+                }
+                Ok(Alignment {
+                    scale: alignment.scale,
+                    offset: alignment.offset,
+                })
+            })
+            .transpose()?;
+        Ok(Preset {
+            reference: self.reference.map(PathBuf::from),
+            views,
+            target: self.target,
+            mode,
+            resolution: self.resolution,
+            samples: self.samples,
+            wireframe: self.wireframe,
+            focus: self.focus,
+            opacity: self.opacity,
+            alignment,
+        })
+    }
+}
+
 struct ReferencePlan {
     path: PathBuf,
     image: RgbaImage,
@@ -162,13 +355,10 @@ impl Bundle {
         let path = self.dir.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                io_bk(
-                    format!(
-                        "Could not create output directory {}: {err}",
-                        parent.display()
-                    ),
-                    err,
-                )
+                io_error(format!(
+                    "Could not create output directory {}: {err}",
+                    parent.display()
+                ))
             })?;
         }
         images::save_png(&path, image)
@@ -177,123 +367,68 @@ impl Bundle {
     }
 }
 
-struct TempWorkDir {
-    path: PathBuf,
-}
-
-impl TempWorkDir {
-    fn new(label: &str) -> Result<Self, BkError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..64 {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "bk-compare-{label}-{}-{}-{}",
-                std::process::id(),
-                current_millis(),
-                id
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(io_bk(
-                        format!(
-                            "Could not create temporary directory {}: {err}",
-                            path.display()
-                        ),
-                        err,
-                    ))
-                }
-            }
-        }
-        Err(BkError::new(
-            "TEMP_DIR_FAILED",
-            "Could not allocate a unique temporary work directory.",
-            EXIT_ERROR,
+fn temp_dir(context: &str) -> Result<tempfile::TempDir, BkError> {
+    tempfile::tempdir().map_err(|err| {
+        io_error(format!(
+            "Could not create temporary directory for {context}: {err}"
         ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn copy_blend(&self, filename: &str, source: &Path) -> Result<PathBuf, BkError> {
-        let destination = self.path.join(filename);
-        fs::copy(source, &destination).map_err(|err| {
-            io_bk(
-                format!(
-                    "Could not copy {} to {}: {err}",
-                    source.display(),
-                    destination.display()
-                ),
-                err,
-            )
-        })?;
-        Ok(destination)
-    }
+    })
 }
 
-impl Drop for TempWorkDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn copy_blend(work: &Path, filename: &str, source: &Path) -> Result<PathBuf, BkError> {
+    let destination = work.join(filename);
+    fs::copy(source, &destination).map_err(|err| {
+        io_error(format!(
+            "Could not copy {} to {}: {err}",
+            source.display(),
+            destination.display()
+        ))
+    })?;
+    Ok(destination)
 }
 
 struct IsolatedSession {
+    _runtime: tempfile::TempDir,
     adapter: BaAdapter,
-    name: String,
 }
 
 impl IsolatedSession {
     fn new(config: &Config) -> Result<Self, BkError> {
-        fs::create_dir_all(&config.runtime_dir).map_err(|err| {
-            io_bk(
-                format!(
-                    "Could not create runtime directory {}: {err}",
-                    config.runtime_dir.display()
-                ),
-                err,
-            )
-        })?;
-        let adapter = config.adapter()?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("bk-cmp-{}-{}-{}", std::process::id(), current_millis(), id);
-        Ok(Self { adapter, name })
+        let runtime = temp_dir("isolated Baku runtime")?;
+        let base = config.adapter()?;
+        let adapter = BaAdapter::new(base.path, runtime.path().to_path_buf());
+        Ok(Self {
+            _runtime: runtime,
+            adapter,
+        })
     }
 
     fn open(&self, copy: &Path) -> Result<(), BkError> {
-        self.adapter
-            .call(
-                &self.name,
-                "session.open",
-                json!({ "path": copy.display().to_string() }),
-                false,
-                CALL_TIMEOUT_MS,
-            )
-            .map_err(|err| baku_call_error(err, "opening disposable scene copy"))?;
+        commands::sync_mutation(
+            &self.adapter,
+            ISOLATED_SESSION,
+            "session.open",
+            json!({ "path": copy.display().to_string() }),
+            false,
+        )?;
         Ok(())
     }
 
     fn inspect(&self) -> Result<Value, BkError> {
-        commands::inspect_scene(&self.adapter, &self.name)
+        commands::inspect_scene(&self.adapter, ISOLATED_SESSION)
     }
 
     fn prepare_preview(&self, params: &Value) -> Result<Value, BkError> {
-        let reply = self
-            .adapter
-            .call(
-                &self.name,
-                "script.run",
-                json!({
-                    "code": include_str!("../scripts/preview.js"),
-                    "params": params,
-                }),
-                true,
-                SCRIPT_TIMEOUT_MS,
-            )
-            .map_err(|err| baku_call_error(err, "preview preparation"))?;
-        let result = extract_script_result(reply, "preview preparation")?;
+        let reply = commands::sync_read(
+            &self.adapter,
+            ISOLATED_SESSION,
+            "script.run",
+            json!({
+                "code": include_str!("../scripts/preview.js"),
+                "params": params,
+            }),
+        )?;
+        let result = commands::script_result(reply)?;
         if result.get("camera").and_then(Value::as_str) != Some("BK_Preview_Camera") {
             return Err(BkError::new(
                 "UPSTREAM_PROTOCOL_ERROR",
@@ -315,24 +450,20 @@ impl IsolatedSession {
     }
 
     fn render(&self, path: &Path, resolution: u32, samples: u32) -> Result<Value, BkError> {
-        let reply = self
-            .adapter
-            .call(
-                &self.name,
-                "render.frame",
-                json!({
-                    "path": path.display().to_string(),
-                    "camera": "BK_Preview_Camera",
-                    "preset": "scene",
-                    "engine": "CYCLES",
-                    "device": "CPU",
-                    "samples": samples,
-                    "attach": "none",
-                }),
-                true,
-                RENDER_TIMEOUT_MS,
-            )
-            .map_err(|err| baku_call_error(err, "CPU preview render"))?;
+        let reply = commands::sync_read(
+            &self.adapter,
+            ISOLATED_SESSION,
+            "render.frame",
+            json!({
+                "path": path.display().to_string(),
+                "camera": "BK_Preview_Camera",
+                "preset": "scene",
+                "engine": "CYCLES",
+                "device": "CPU",
+                "samples": samples,
+                "attach": "none",
+            }),
+        )?;
         if let Some(engine) = reply.get("engine").and_then(Value::as_str) {
             if engine != "CYCLES" {
                 return Err(BkError::new(
@@ -378,10 +509,43 @@ impl IsolatedSession {
 
 impl Drop for IsolatedSession {
     fn drop(&mut self) {
-        let _ = self
-            .adapter
-            .call(&self.name, "session.shutdown", json!({}), true, 15_000);
+        let _ = commands::sync_mutation(
+            &self.adapter,
+            ISOLATED_SESSION,
+            "session.shutdown",
+            json!({}),
+            true,
+        );
     }
+}
+
+struct RenderedView {
+    view: String,
+    image: RgbaImage,
+    settings: Value,
+    reply: Value,
+}
+
+fn render_views(
+    baku: &IsolatedSession,
+    camera: &ResolvedCamera,
+    work: &Path,
+    prefix: &str,
+) -> Result<Vec<RenderedView>, BkError> {
+    let mut rendered = Vec::with_capacity(camera.views.len());
+    for view in &camera.views {
+        let settings = baku.prepare_preview(&preview_params(camera, view))?;
+        let raw_png = work.join(format!("{prefix}-{view}.png"));
+        let reply = baku.render(&raw_png, camera.resolution, camera.samples)?;
+        let image = load_render_image(&raw_png, camera.resolution)?;
+        rendered.push(RenderedView {
+            view: view.clone(),
+            image,
+            settings,
+            reply,
+        });
+    }
+    Ok(rendered)
 }
 
 /// Render standalone views and a contact sheet from one `.blend` without a reference.
@@ -396,49 +560,47 @@ pub fn preview(
     ensure_blend_file(blend)?;
     let preset_path = preset_path(config, session);
     let stored_preset = load_preset(&preset_path, args.no_preset)?;
-    let source_abs = absolute_path(blend);
 
     publish_bundle(config, session, |bundle| {
-        let work = TempWorkDir::new("preview")?;
-        let copy = work.copy_blend("scene.blend", blend)?;
+        let work = temp_dir("preview work")?;
+        let copy = copy_blend(work.path(), "scene.blend", blend)?;
         let baku = IsolatedSession::new(config)?;
         baku.open(&copy)?;
         let inspection = baku.inspect()?;
-        let camera = resolve_camera(EntryKind::Preview, args, &stored_preset, &inspection)?;
+        let camera = resolve_camera(EntryKind::Preview, args, &stored_preset, &[&inspection])?;
 
         let mut view_values = Map::new();
         let mut per_view_paths = Map::new();
         let mut sheet_images: Vec<(String, RgbaImage)> = Vec::new();
         let mut primary_render_path = String::new();
 
-        for (index, view) in camera.views.iter().enumerate() {
-            let params = preview_params(&camera, view);
-            let preview_settings = baku.prepare_preview(&params)?;
-            let raw_png = work.path().join(format!("render-{view}.png"));
-            let render_reply = baku.render(&raw_png, camera.resolution, camera.samples)?;
-            let render_image = load_render_image(&raw_png, camera.resolution)?;
+        for (index, rendered) in render_views(&baku, &camera, work.path(), "render")?
+            .into_iter()
+            .enumerate()
+        {
+            let view = rendered.view;
             let relative = if index == 0 {
                 "render.png".to_string()
             } else {
                 format!("views/{view}/render.png")
             };
-            let absolute = bundle.write_png(&relative, &render_image)?;
+            let absolute = bundle.write_png(&relative, &rendered.image)?;
             if index == 0 {
                 primary_render_path = absolute.clone();
             }
             let mut view_paths = Map::new();
             view_paths.insert("render".into(), absolute.clone().into());
             per_view_paths.insert(view.clone(), Value::Object(view_paths.clone()));
-            let meta = render_meta(&render_reply, Path::new(&absolute));
+            let meta = render_meta(&rendered.reply, Path::new(&absolute));
             view_values.insert(
                 view.clone(),
                 json!({
-                    "settings": preview_settings,
+                    "settings": rendered.settings,
                     "paths": Value::Object(view_paths),
                     "render": meta,
                 }),
             );
-            sheet_images.push((view.clone(), render_image));
+            sheet_images.push((view, rendered.image));
         }
 
         let contact_sheet = write_contact_sheet(bundle, args.sheet_columns, &sheet_images)?;
@@ -464,7 +626,7 @@ pub fn preview(
             "measurements": { "scene": inspection },
             "changes": empty_changes(),
             "diff": Value::Null,
-            "inputs": { "blend": source_abs },
+            "inputs": { "session": session },
         });
 
         let mut new_preset = stored_preset.clone();
@@ -489,15 +651,14 @@ pub fn compare_reference(
     let stored_preset = load_preset(&preset_path, args.no_preset)?;
     let reference_plan =
         resolve_reference_plan(session, &preset_path, &stored_preset, reference, args)?;
-    let source_abs = absolute_path(blend);
 
     publish_bundle(config, session, |bundle| {
-        let work = TempWorkDir::new("reference")?;
-        let copy = work.copy_blend("scene.blend", blend)?;
+        let work = temp_dir("reference work")?;
+        let copy = copy_blend(work.path(), "scene.blend", blend)?;
         let baku = IsolatedSession::new(config)?;
         baku.open(&copy)?;
         let inspection = baku.inspect()?;
-        let camera = resolve_camera(EntryKind::Reference, args, &stored_preset, &inspection)?;
+        let camera = resolve_camera(EntryKind::Reference, args, &stored_preset, &[&inspection])?;
         let primary_view = camera.views[0].clone();
 
         let mut view_values = Map::new();
@@ -506,14 +667,13 @@ pub fn compare_reference(
         let mut primary_paths: Option<Map<String, Value>> = None;
         let mut primary_diff = Value::Null;
 
-        for view in &camera.views {
-            let params = preview_params(&camera, view);
-            let preview_settings = baku.prepare_preview(&params)?;
-            let raw_png = work.path().join(format!("render-{view}.png"));
-            let render_reply = baku.render(&raw_png, camera.resolution, camera.samples)?;
-            let render_image = load_render_image(&raw_png, camera.resolution)?;
+        for rendered in render_views(&baku, &camera, work.path(), "render")? {
+            let view = rendered.view;
+            let preview_settings = rendered.settings;
+            let render_reply = rendered.reply;
+            let render_image = rendered.image;
 
-            if view == &primary_view {
+            if view == primary_view {
                 let comparison = images::compare_reference(
                     &render_image,
                     &reference_plan.image,
@@ -556,7 +716,7 @@ pub fn compare_reference(
                 sheet_images.push((format!("render {view}"), left_image));
                 sheet_images.push((format!("reference {view}"), right_image));
                 primary_paths = Some(view_paths);
-                per_view_paths.insert(view.clone(), Value::Object(files));
+                per_view_paths.insert(view, Value::Object(files));
             } else {
                 let relative = format!("views/{view}/render.png");
                 let absolute = bundle.write_png(&relative, &render_image)?;
@@ -572,7 +732,7 @@ pub fn compare_reference(
                     }),
                 );
                 sheet_images.push((format!("render {view}"), render_image));
-                per_view_paths.insert(view.clone(), Value::Object(view_paths));
+                per_view_paths.insert(view, Value::Object(view_paths));
             }
         }
 
@@ -630,7 +790,7 @@ pub fn compare_reference(
             "changes": empty_changes(),
             "diff": primary_diff,
             "inputs": {
-                "blend": source_abs,
+                "session": session,
                 "reference": reference_plan.path.display().to_string(),
             },
         });
@@ -666,39 +826,28 @@ pub fn compare_variants(
         .opacity
         .or(stored_preset.opacity)
         .unwrap_or(DEFAULT_OPACITY);
-    let left_abs = absolute_path(left_blend);
-    let right_abs = absolute_path(right_blend);
 
     publish_bundle(config, session, |bundle| {
-        let work = TempWorkDir::new("variants")?;
-        let left_copy = work.copy_blend("left.blend", left_blend)?;
-        let right_copy = work.copy_blend("right.blend", right_blend)?;
+        let work = temp_dir("variant work")?;
+        let left_copy = copy_blend(work.path(), "left.blend", left_blend)?;
+        let right_copy = copy_blend(work.path(), "right.blend", right_blend)?;
         let baku = IsolatedSession::new(config)?;
 
         baku.open(&left_copy)?;
         let left_inspection = baku.inspect()?;
-        let camera = resolve_camera(EntryKind::Variant, args, &stored_preset, &left_inspection)?;
-        let mut left_renders = Vec::new();
-        for view in &camera.views {
-            let params = preview_params(&camera, view);
-            let preview_settings = baku.prepare_preview(&params)?;
-            let raw_png = work.path().join(format!("left-{view}.png"));
-            let render_reply = baku.render(&raw_png, camera.resolution, camera.samples)?;
-            let image = load_render_image(&raw_png, camera.resolution)?;
-            left_renders.push((view.clone(), image, preview_settings, render_reply));
-        }
-
         baku.open(&right_copy)?;
         let right_inspection = baku.inspect()?;
-        let mut right_renders = Vec::new();
-        for view in &camera.views {
-            let params = preview_params(&camera, view);
-            let preview_settings = baku.prepare_preview(&params)?;
-            let raw_png = work.path().join(format!("right-{view}.png"));
-            let render_reply = baku.render(&raw_png, camera.resolution, camera.samples)?;
-            let image = load_render_image(&raw_png, camera.resolution)?;
-            right_renders.push((view.clone(), image, preview_settings, render_reply));
-        }
+        let camera = resolve_camera(
+            EntryKind::Variant,
+            args,
+            &stored_preset,
+            &[&left_inspection, &right_inspection],
+        )?;
+
+        baku.open(&left_copy)?;
+        let left_renders = render_views(&baku, &camera, work.path(), "left")?;
+        baku.open(&right_copy)?;
+        let right_renders = render_views(&baku, &camera, work.path(), "right")?;
 
         let mut view_values = Map::new();
         let mut per_view_paths = Map::new();
@@ -706,25 +855,16 @@ pub fn compare_variants(
         let mut primary_paths: Option<Map<String, Value>> = None;
         let mut primary_diff = Value::Null;
 
-        for (
-            index,
-            (
-                (view, left_image, left_settings, left_reply),
-                (right_view, right_image, right_settings, right_reply),
-            ),
-        ) in left_renders
-            .into_iter()
-            .zip(right_renders.into_iter())
-            .enumerate()
-        {
-            if view != right_view {
+        for (index, (left, right)) in left_renders.into_iter().zip(right_renders).enumerate() {
+            let view = left.view;
+            if view != right.view {
                 return Err(BkError::state(
                     "PREVIEW_MISMATCH",
-                    format!("Variant view order diverged: {view} vs {right_view}."),
+                    format!("Variant view order diverged: {view} vs {}.", right.view),
                 ));
             }
-            ensure_identical_preview_settings(&left_settings, &right_settings, &view)?;
-            let comparison = images::compare_variants(&left_image, &right_image, opacity)
+            ensure_identical_preview_settings(&left.settings, &right.settings, &view)?;
+            let comparison = images::compare_variants(&left.image, &right.image, opacity)
                 .map_err(|err| image_error("variant comparison", err))?;
             let (left_output, right_output) = split_side_by_side(&comparison.side_by_side)?;
             let view_dir = if index == 0 {
@@ -746,7 +886,7 @@ pub fn compare_variants(
             }
             per_view_paths.insert(view.clone(), Value::Object(files.clone()));
             let left_meta = render_meta(
-                &left_reply,
+                &left.reply,
                 Path::new(
                     files
                         .get("left")
@@ -755,7 +895,7 @@ pub fn compare_variants(
                 ),
             );
             let right_meta = render_meta(
-                &right_reply,
+                &right.reply,
                 Path::new(
                     files
                         .get("right")
@@ -767,8 +907,8 @@ pub fn compare_variants(
                 view.clone(),
                 json!({
                     "settings": {
-                        "left": left_settings,
-                        "right": right_settings,
+                        "left": left.settings,
+                        "right": right.settings,
                     },
                     "paths": Value::Object(files),
                     "render": {
@@ -823,8 +963,8 @@ pub fn compare_variants(
             "changes": changes,
             "diff": primary_diff,
             "inputs": {
-                "left": { "name": left_name, "blend": left_abs },
-                "right": { "name": right_name, "blend": right_abs },
+                "left": { "name": left_name },
+                "right": { "name": right_name },
             },
         });
 
@@ -856,13 +996,10 @@ fn create_bundle(config: &Config, session: &str) -> Result<Bundle, BkError> {
     let scene_root = config.home.join("scenes").join(session);
     let comparisons_root = scene_root.join("comparisons");
     fs::create_dir_all(&comparisons_root).map_err(|err| {
-        io_bk(
-            format!(
-                "Could not create comparisons directory {}: {err}",
-                comparisons_root.display()
-            ),
-            err,
-        )
+        io_error(format!(
+            "Could not create comparisons directory {}: {err}",
+            comparisons_root.display()
+        ))
     })?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..64 {
@@ -883,13 +1020,10 @@ fn create_bundle(config: &Config, session: &str) -> Result<Bundle, BkError> {
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(io_bk(
-                    format!(
-                        "Could not create comparison directory {}: {err}",
-                        dir.display()
-                    ),
-                    err,
-                ))
+                return Err(io_error(format!(
+                    "Could not create comparison directory {}: {err}",
+                    dir.display()
+                )))
             }
         }
     }
@@ -920,191 +1054,26 @@ fn read_preset(path: &Path) -> Result<Option<Preset>, BkError> {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(io_bk(
-                format!("Could not read comparison preset {}: {err}", path.display()),
-                err,
-            ))
+            return Err(io_error(format!(
+                "Could not read comparison preset {}: {err}",
+                path.display()
+            )))
         }
     };
-    let value: Value = serde_json::from_str(&text)
+    let file: PresetFile = serde_json::from_str(&text)
         .map_err(|err| invalid_preset(path, format!("invalid JSON: {err}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid_preset(path, "preset root must be a JSON object"))?;
-    if let Some(schema) = object.get("schema").and_then(Value::as_str) {
-        if schema != PRESET_SCHEMA {
-            return Err(invalid_preset(
-                path,
-                format!("unsupported preset schema '{schema}'"),
-            ));
-        }
-    }
-    let mut preset = Preset::default();
-    if let Some(value) = object.get("reference") {
-        if !value.is_null() {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid_preset(path, "reference must be a path string or null"))?;
-            preset.reference = Some(PathBuf::from(text));
-        }
-    }
-    if let Some(value) = object.get("views") {
-        if !value.is_null() {
-            let list = value
-                .as_array()
-                .ok_or_else(|| invalid_preset(path, "views must be an array or null"))?;
-            if list.is_empty() {
-                return Err(invalid_preset(path, "views must not be empty"));
-            }
-            let mut views = Vec::new();
-            for item in list {
-                let raw = item
-                    .as_str()
-                    .ok_or_else(|| invalid_preset(path, "views entries must be strings"))?;
-                let normalized =
-                    normalize_view(raw).map_err(|message| invalid_preset(path, message))?;
-                if !views.contains(&normalized) {
-                    views.push(normalized);
-                }
-            }
-            preset.views = Some(views);
-        }
-    }
-    if let Some(value) = object.get("target") {
-        if !value.is_null() {
-            let target = parse_vec3_value(value)
-                .ok_or_else(|| invalid_preset(path, "target must be [x,y,z] in metres"))?;
-            preset.target = Some(target);
-        }
-    }
-    let mode = object.get("mode").and_then(Value::as_str);
-    let ortho_scale = optional_positive(object.get("ortho_scale"), "ortho_scale", path)?;
-    let lens = optional_positive(object.get("lens_mm"), "lens_mm", path)?;
-    let distance = optional_positive(object.get("distance"), "distance", path)?;
-    match mode {
-        Some("orthographic") => {
-            let scale = ortho_scale
-                .ok_or_else(|| invalid_preset(path, "orthographic preset requires ortho_scale"))?;
-            preset.mode = Some(FrameMode::Orthographic { ortho_scale: scale });
-        }
-        Some("perspective") => {
-            let (Some(lens), Some(distance)) = (lens, distance) else {
-                return Err(invalid_preset(
-                    path,
-                    "perspective preset requires lens_mm and distance",
-                ));
-            };
-            preset.mode = Some(FrameMode::Perspective { lens, distance });
-        }
-        Some(other) => {
-            return Err(invalid_preset(
-                path,
-                format!("unknown framing mode '{other}'"),
-            ))
-        }
-        None => {
-            if let Some(scale) = ortho_scale {
-                preset.mode = Some(FrameMode::Orthographic { ortho_scale: scale });
-            } else if let (Some(lens), Some(distance)) = (lens, distance) {
-                preset.mode = Some(FrameMode::Perspective { lens, distance });
-            }
-        }
-    }
-    if let Some(value) = object.get("resolution") {
-        if !value.is_null() {
-            let resolution = value
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| (16..=8192).contains(value))
-                .ok_or_else(|| {
-                    invalid_preset(path, "resolution must be an integer from 16 through 8192")
-                })?;
-            preset.resolution = Some(resolution);
-        }
-    }
-    if let Some(value) = object.get("samples") {
-        if !value.is_null() {
-            let samples = value
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| (1..=65535).contains(value))
-                .ok_or_else(|| invalid_preset(path, "samples must be between 1 and 65535"))?;
-            preset.samples = Some(samples);
-        }
-    }
-    if let Some(value) = object.get("wireframe") {
-        if !value.is_null() {
-            preset.wireframe = Some(
-                value
-                    .as_bool()
-                    .ok_or_else(|| invalid_preset(path, "wireframe must be a boolean or null"))?,
-            );
-        }
-    }
-    if let Some(value) = object.get("focus") {
-        if !value.is_null() {
-            let valid = value.as_str().is_some_and(|text| !text.trim().is_empty())
-                || value.as_f64().is_some_and(f64::is_finite);
-            if !valid {
-                return Err(invalid_preset(
-                    path,
-                    "focus must be a string, finite number, or null",
-                ));
-            }
-            preset.focus = Some(value.clone());
-        }
-    }
-    if let Some(value) = object.get("opacity") {
-        if !value.is_null() {
-            let opacity = value
-                .as_f64()
-                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                .ok_or_else(|| invalid_preset(path, "opacity must be in 0..=1"))?;
-            preset.opacity = Some(opacity);
-        }
-    }
-    if let Some(value) = object.get("alignment") {
-        if !value.is_null() {
-            let alignment_obj = value
-                .as_object()
-                .ok_or_else(|| invalid_preset(path, "alignment must be an object"))?;
-            let scale = alignment_obj
-                .get("scale")
-                .and_then(Value::as_f64)
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| invalid_preset(path, "alignment.scale must be positive"))?;
-            let offset = alignment_obj
-                .get("offset")
-                .and_then(Value::as_array)
-                .filter(|items| items.len() == 2)
-                .and_then(|items| {
-                    let x = items[0].as_i64()?;
-                    let y = items[1].as_i64()?;
-                    Some([i32::try_from(x).ok()?, i32::try_from(y).ok()?])
-                })
-                .ok_or_else(|| invalid_preset(path, "alignment.offset must be [x,y] integers"))?;
-            preset.alignment = Some(Alignment { scale, offset });
-        }
-    }
-    Ok(Some(preset))
+    Ok(Some(file.into_preset(path)?))
 }
 
-fn optional_positive(
-    value: Option<&Value>,
-    field: &str,
-    path: &Path,
-) -> Result<Option<f64>, BkError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
+fn positive_optional(value: Option<f64>, field: &str, path: &Path) -> Result<Option<f64>, BkError> {
+    match value {
+        Some(number) if number.is_finite() && number > 0.0 => Ok(Some(number)),
+        Some(_) => Err(invalid_preset(
+            path,
+            format!("{field} must be a positive number"),
+        )),
+        None => Ok(None),
     }
-    let number = value
-        .as_f64()
-        .filter(|number| number.is_finite() && *number > 0.0)
-        .ok_or_else(|| invalid_preset(path, format!("{field} must be a positive number")))?;
-    Ok(Some(number))
 }
 
 fn invalid_preset(path: &Path, message: impl Into<String>) -> BkError {
@@ -1121,38 +1090,7 @@ fn invalid_preset(path: &Path, message: impl Into<String>) -> BkError {
 }
 
 fn write_preset(path: &Path, preset: &Preset) -> Result<(), BkError> {
-    write_json_atomic(path, &preset_to_value(preset))
-}
-
-fn preset_to_value(preset: &Preset) -> Value {
-    let (mode, ortho_scale, lens_mm, distance) = match preset.mode {
-        Some(FrameMode::Orthographic { ortho_scale }) => {
-            (Some("orthographic"), Some(ortho_scale), None, None)
-        }
-        Some(FrameMode::Perspective { lens, distance }) => {
-            (Some("perspective"), None, Some(lens), Some(distance))
-        }
-        None => (None, None, None, None),
-    };
-    json!({
-        "schema": PRESET_SCHEMA,
-        "reference": preset.reference.as_ref().map(|path| path.display().to_string()),
-        "views": preset.views,
-        "target": preset.target,
-        "mode": mode,
-        "ortho_scale": ortho_scale,
-        "lens_mm": lens_mm,
-        "distance": distance,
-        "resolution": preset.resolution,
-        "samples": preset.samples,
-        "wireframe": preset.wireframe,
-        "focus": preset.focus,
-        "opacity": preset.opacity,
-        "alignment": preset.alignment.map(|alignment| json!({
-            "scale": alignment.scale,
-            "offset": alignment.offset,
-        })),
-    })
+    write_json_atomic(path, &PresetFile::from_preset(preset))
 }
 
 fn apply_camera_to_preset(preset: &mut Preset, camera: &ResolvedCamera) {
@@ -1342,19 +1280,22 @@ fn resolve_camera(
     entry: EntryKind,
     args: &CompareArgs,
     preset: &Preset,
-    inspection: &Value,
+    inspections: &[&Value],
 ) -> Result<ResolvedCamera, BkError> {
     let views = resolve_views(entry, args, preset)?;
     let focus = match &args.focus {
-        Some(raw) => Some(resolve_focus_value(raw, inspection)?),
+        Some(raw) => Some(resolve_focus_value(raw, inspections)?),
         None => preset.focus.clone(),
     };
+    let focus_changed = args.focus.is_some() && focus != preset.focus;
     let target = if let Some(raw) = &args.target {
         parse_target(raw)?
+    } else if focus_changed {
+        auto_target(inspections, focus.as_ref())?
     } else if let Some(target) = preset.target {
         target
     } else {
-        auto_target(inspection, focus.as_ref())?
+        auto_target(inspections, focus.as_ref())?
     };
     let mode = if let Some(ortho_scale) = args.ortho_scale {
         FrameMode::Orthographic { ortho_scale }
@@ -1373,11 +1314,22 @@ fn resolve_camera(
                 ))
             }
         }
+    } else if focus_changed {
+        let frame_width = auto_ortho_scale(inspections, focus.as_ref(), target, &views)?;
+        match preset.mode {
+            Some(FrameMode::Perspective { lens, .. }) => FrameMode::Perspective {
+                lens,
+                distance: frame_width * lens / SENSOR_WIDTH_MM,
+            },
+            _ => FrameMode::Orthographic {
+                ortho_scale: frame_width,
+            },
+        }
     } else if let Some(mode) = preset.mode {
         mode
     } else {
         FrameMode::Orthographic {
-            ortho_scale: auto_ortho_scale(inspection, focus.as_ref(), target, &views)?,
+            ortho_scale: auto_ortho_scale(inspections, focus.as_ref(), target, &views)?,
         }
     };
     let resolution = args
@@ -1407,14 +1359,18 @@ fn resolve_camera(
     })
 }
 
-fn resolve_focus_value(raw: &str, inspection: &Value) -> Result<Value, BkError> {
+fn resolve_focus_value(raw: &str, inspections: &[&Value]) -> Result<Value, BkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(usage("--focus must not be empty."));
     }
-    let parts = inspection.get("parts").and_then(Value::as_array);
     let has_id = |candidate: &Value| {
-        parts.is_some_and(|parts| parts.iter().any(|part| part.get("id") == Some(candidate)))
+        inspections.iter().any(|inspection| {
+            inspection
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|part| part.get("id") == Some(candidate)))
+        })
     };
     if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
         if parsed.is_string() && has_id(&parsed) {
@@ -1439,9 +1395,25 @@ fn resolve_focus_value(raw: &str, inspection: &Value) -> Result<Value, BkError> 
     Ok(as_string)
 }
 
-fn framing_bounds(inspection: &Value, focus: Option<&Value>) -> Option<([f64; 3], [f64; 3])> {
+fn merge_bounds(acc: &mut Option<([f64; 3], [f64; 3])>, next: ([f64; 3], [f64; 3])) {
+    match acc {
+        Some((min, max)) => {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(next.0[axis]);
+                max[axis] = max[axis].max(next.1[axis]);
+            }
+        }
+        None => *acc = Some(next),
+    }
+}
+
+fn framing_bounds(inspections: &[&Value], focus: Option<&Value>) -> Option<([f64; 3], [f64; 3])> {
     if let Some(focus) = focus {
-        if let Some(parts) = inspection.get("parts").and_then(Value::as_array) {
+        let mut union = None;
+        for inspection in inspections {
+            let Some(parts) = inspection.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
             let matches: Vec<&Value> = parts
                 .iter()
                 .filter(|part| {
@@ -1452,16 +1424,28 @@ fn framing_bounds(inspection: &Value, focus: Option<&Value>) -> Option<([f64; 3]
                 .collect();
             if matches.len() == 1 {
                 if let Some(bounds) = parse_bounds(&matches[0]["bounds"]) {
-                    return Some(bounds);
+                    merge_bounds(&mut union, bounds);
                 }
             }
         }
+        if union.is_some() {
+            return union;
+        }
     }
-    parse_bounds(&inspection["bounds"])
+    let mut union = None;
+    for inspection in inspections {
+        if let Some(bounds) = parse_bounds(&inspection["bounds"]) {
+            merge_bounds(&mut union, bounds);
+        }
+    }
+    union
 }
 
-fn auto_target(inspection: &Value, focus: Option<&Value>) -> Result<[f64; 3], BkError> {
-    let (min, max) = framing_bounds(inspection, focus).ok_or_else(|| {
+fn required_framing_bounds(
+    inspections: &[&Value],
+    focus: Option<&Value>,
+) -> Result<([f64; 3], [f64; 3]), BkError> {
+    framing_bounds(inspections, focus).ok_or_else(|| {
         BkError::state(
             "EMPTY_SCENE",
             "Scene has no visible geometry bounds to auto-frame.",
@@ -1469,7 +1453,11 @@ fn auto_target(inspection: &Value, focus: Option<&Value>) -> Result<[f64; 3], Bk
         .fix_hint(
             "Pass --target and --ortho-scale/--lens+--distance, or open a scene with visible geometry.",
         )
-    })?;
+    })
+}
+
+fn auto_target(inspections: &[&Value], focus: Option<&Value>) -> Result<[f64; 3], BkError> {
+    let (min, max) = required_framing_bounds(inspections, focus)?;
     Ok([
         (min[0] + max[0]) * 0.5,
         (min[1] + max[1]) * 0.5,
@@ -1478,20 +1466,12 @@ fn auto_target(inspection: &Value, focus: Option<&Value>) -> Result<[f64; 3], Bk
 }
 
 fn auto_ortho_scale(
-    inspection: &Value,
+    inspections: &[&Value],
     focus: Option<&Value>,
     target: [f64; 3],
     views: &[String],
 ) -> Result<f64, BkError> {
-    let (min, max) = framing_bounds(inspection, focus).ok_or_else(|| {
-        BkError::state(
-            "EMPTY_SCENE",
-            "Scene has no visible geometry bounds to auto-frame.",
-        )
-        .fix_hint(
-            "Pass --target and --ortho-scale/--lens+--distance, or open a scene with visible geometry.",
-        )
-    })?;
+    let (min, max) = required_framing_bounds(inspections, focus)?;
     let corners = [
         [min[0], min[1], min[2]],
         [min[0], min[1], max[2]],
@@ -1541,13 +1521,10 @@ fn resolve_reference_plan(
                 return Err(reference_missing_error(path, preset_path, true));
             }
             let canonical = fs::canonicalize(path).map_err(|err| {
-                io_bk(
-                    format!(
-                        "Could not resolve reference image {}: {err}",
-                        path.display()
-                    ),
-                    err,
-                )
+                io_error(format!(
+                    "Could not resolve reference image {}: {err}",
+                    path.display()
+                ))
             })?;
             let changed = preset
                 .reference
@@ -1796,7 +1773,7 @@ fn camera_basis(view: &str) -> ([f64; 3], [f64; 3]) {
 
 fn normalize(vector: [f64; 3]) -> [f64; 3] {
     let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
-    if !(length > 0.0) || !length.is_finite() {
+    if !length.is_finite() || length <= 0.0 {
         return [0.0, 0.0, 0.0];
     }
     [vector[0] / length, vector[1] / length, vector[2] / length]
@@ -2119,7 +2096,7 @@ fn index_parts(
     for part in parts {
         let idk = id_key(part);
         let name = part.get("name").and_then(Value::as_str).unwrap_or("");
-        let ambiguous = part.get("id").map_or(true, Value::is_null)
+        let ambiguous = part.get("id").is_none_or(Value::is_null)
             || left_counts.get(&idk).copied().unwrap_or(0) > 1
             || right_counts.get(&idk).copied().unwrap_or(0) > 1;
         let base_key = if ambiguous {
@@ -2185,32 +2162,6 @@ fn values_equal(left: &Value, right: &Value, epsilon: f64) -> bool {
     }
 }
 
-fn extract_script_result(reply: Value, context: &str) -> Result<Value, BkError> {
-    if let Some(path) = reply.get("result_file").and_then(Value::as_str) {
-        let bytes = fs::read(path).map_err(|err| {
-            io_bk(
-                format!("Could not read {context} result file {path}: {err}"),
-                err,
-            )
-        })?;
-        return serde_json::from_slice(&bytes).map_err(|err| {
-            BkError::new(
-                "UPSTREAM_PROTOCOL_ERROR",
-                format!("Invalid JSON in {context} result file {path}: {err}"),
-                EXIT_ERROR,
-            )
-        });
-    }
-    if let Some(result) = reply.get("result") {
-        return Ok(result.clone());
-    }
-    Err(BkError::new(
-        "UPSTREAM_PROTOCOL_ERROR",
-        format!("{context} did not return a result."),
-        EXIT_ERROR,
-    ))
-}
-
 fn image_error(context: impl AsRef<str>, err: images::Error) -> BkError {
     let context = context.as_ref();
     match err {
@@ -2226,59 +2177,8 @@ fn image_error(context: impl AsRef<str>, err: images::Error) -> BkError {
     }
 }
 
-fn baku_call_error(err: CallError, context: &str) -> BkError {
-    match err {
-        CallError::Spawn(message) => BkError::new(
-            "BA_EXEC_ERROR",
-            format!("Could not execute ba for {context}: {message}"),
-            EXIT_ERROR,
-        )
-        .fix_hint("Check BK_BA and that the Baku binaries and libraries are intact."),
-        CallError::Upstream { error, .. } => {
-            let code = error
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("BAKU_ERROR")
-                .to_string();
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Baku command failed.");
-            let mut mapped = BkError::new(code, format!("{context}: {message}"), EXIT_ERROR);
-            if let Some(hint) = error.get("fix_hint").and_then(Value::as_str) {
-                mapped.fix_hint = Some(hint.to_string());
-            }
-            if let Some(details) = error.get("details").filter(|value| !value.is_null()) {
-                mapped.details = Some(details.clone());
-            }
-            mapped.data = error;
-            mapped
-        }
-        CallError::Timeout { timeout_ms, .. } => BkError::new(
-            "BA_TIMEOUT",
-            format!("{context} timed out after {timeout_ms} ms."),
-            EXIT_UNCERTAIN,
-        )
-        .details(json!({ "context": context, "timeout_ms": timeout_ms })),
-        CallError::OutputLimit { stream, limit } => BkError::new(
-            "BA_OUTPUT_LIMIT",
-            format!("{context}: ba {stream} exceeded {limit} bytes."),
-            EXIT_ERROR,
-        ),
-        CallError::Invalid { message, .. } => BkError::new(
-            "BA_PROTOCOL_ERROR",
-            format!("{context}: {message}"),
-            EXIT_ERROR,
-        ),
-    }
-}
-
 fn usage(message: impl Into<String>) -> BkError {
     BkError::usage("INVALID_ARGUMENT", message)
-}
-
-fn io_bk(message: impl Into<String>, _err: std::io::Error) -> BkError {
-    BkError::new("IO_ERROR", message, EXIT_ERROR)
 }
 
 fn ensure_blend_file(path: &Path) -> Result<(), BkError> {
@@ -2293,20 +2193,13 @@ fn ensure_blend_file(path: &Path) -> Result<(), BkError> {
     .fix_hint("Pass an existing .blend file resolved from a variant, snapshot, or session."))
 }
 
-fn absolute_path(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
-}
-
-fn write_json_file(path: &Path, value: &Value) -> Result<(), BkError> {
+fn write_json_file<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), BkError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            io_bk(
-                format!("Could not create directory {}: {err}", parent.display()),
-                err,
-            )
+            io_error(format!(
+                "Could not create directory {}: {err}",
+                parent.display()
+            ))
         })?;
     }
     let mut text = serde_json::to_vec_pretty(value).map_err(|err| {
@@ -2318,16 +2211,16 @@ fn write_json_file(path: &Path, value: &Value) -> Result<(), BkError> {
     })?;
     text.push(b'\n');
     fs::write(path, text)
-        .map_err(|err| io_bk(format!("Could not write {}: {err}", path.display()), err))
+        .map_err(|err| io_error(format!("Could not write {}: {err}", path.display())))
 }
 
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), BkError> {
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), BkError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            io_bk(
-                format!("Could not create directory {}: {err}", parent.display()),
-                err,
-            )
+            io_error(format!(
+                "Could not create directory {}: {err}",
+                parent.display()
+            ))
         })?;
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -2349,17 +2242,17 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), BkError> {
     text.push(b'\n');
     if let Err(err) = fs::write(&temp, text) {
         let _ = fs::remove_file(&temp);
-        return Err(io_bk(
-            format!("Could not write {}: {err}", temp.display()),
-            err,
-        ));
+        return Err(io_error(format!(
+            "Could not write {}: {err}",
+            temp.display()
+        )));
     }
     if let Err(err) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
-        return Err(io_bk(
-            format!("Could not replace {}: {err}", path.display()),
-            err,
-        ));
+        return Err(io_error(format!(
+            "Could not replace {}: {err}",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -2378,32 +2271,6 @@ mod tests {
     use image::Rgba;
     use std::process::Command;
     use std::sync::OnceLock;
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "bk-compare-test-{label}-{}-{}-{}",
-                std::process::id(),
-                current_millis(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn test_ba() -> PathBuf {
         static BA: OnceLock<PathBuf> = OnceLock::new();
@@ -2471,12 +2338,17 @@ mod tests {
         )
     }
 
-    fn build_chair(ba: &Path, config: &Config, output: &Path, width: f64) {
-        let adapter = BaAdapter::new(ba.to_path_buf(), config.runtime_dir.clone());
-        let session = format!("fixture-{}", unique_suffix());
+    fn build_chair(ba: &Path, output: &Path, width: f64) {
+        build_chair_with(ba, output, json!({ "seat_width": width }), None);
+    }
+
+    fn build_chair_with(ba: &Path, output: &Path, params: Value, extra_code: Option<&str>) {
+        let runtime = tempfile::tempdir().unwrap();
+        let adapter = BaAdapter::new(ba.to_path_buf(), runtime.path().to_path_buf());
+        let session = "x";
         adapter
             .call(
-                &session,
+                session,
                 "session.reset",
                 json!({ "width": 64, "height": 64 }),
                 false,
@@ -2485,26 +2357,37 @@ mod tests {
             .unwrap_or_else(|err| panic!("session.reset failed: {err:?}"));
         adapter
             .call(
-                &session,
+                session,
                 "script.run",
                 json!({
                     "code": include_str!("../scripts/chair.js"),
-                    "params": { "seat_width": width },
+                    "params": params,
                 }),
                 true,
                 120_000,
             )
             .unwrap_or_else(|err| panic!("chair build failed: {err:?}"));
+        if let Some(code) = extra_code {
+            adapter
+                .call(
+                    session,
+                    "script.run",
+                    json!({ "code": code }),
+                    true,
+                    120_000,
+                )
+                .unwrap_or_else(|err| panic!("fixture transform failed: {err:?}"));
+        }
         adapter
             .call(
-                &session,
+                session,
                 "session.save",
                 json!({ "path": output.display().to_string() }),
                 true,
                 120_000,
             )
             .unwrap_or_else(|err| panic!("session.save failed: {err:?}"));
-        let _ = adapter.call(&session, "session.shutdown", json!({}), true, 30_000);
+        let _ = adapter.call(session, "session.shutdown", json!({}), true, 30_000);
     }
 
     fn approx(actual: &Value, expected: f64, tolerance: f64, label: &str) {
@@ -2538,6 +2421,38 @@ mod tests {
             .iter()
             .find(|part| part["id"] == json!(id))
             .unwrap_or_else(|| panic!("missing part {id}"))
+    }
+
+    fn bounds_union(inspections: &[&Value], focus: Option<&str>) -> ([f64; 3], [f64; 3]) {
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut found = false;
+        for inspection in inspections {
+            let bounds = match focus {
+                Some(id) => find_part(inspection, id)["bounds"].clone(),
+                None => inspection["bounds"].clone(),
+            };
+            if bounds.is_null() {
+                continue;
+            }
+            for axis in 0..3 {
+                let low = bounds["min"][axis].as_f64().unwrap();
+                let high = bounds["max"][axis].as_f64().unwrap();
+                min[axis] = min[axis].min(low);
+                max[axis] = max[axis].max(high);
+            }
+            found = true;
+        }
+        assert!(found, "no bounds for focus {focus:?}");
+        (min, max)
+    }
+
+    fn center_of(min: [f64; 3], max: [f64; 3]) -> [f64; 3] {
+        [
+            (min[0] + max[0]) * 0.5,
+            (min[1] + max[1]) * 0.5,
+            (min[2] + max[2]) * 0.5,
+        ]
     }
 
     fn alpha_bbox(image: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
@@ -2633,20 +2548,23 @@ mod tests {
                 { "id": "part-a", "name": "Named" }
             ]
         });
-        assert_eq!(resolve_focus_value("\"7\"", &mixed).unwrap(), json!("7"));
+        assert_eq!(resolve_focus_value("\"7\"", &[&mixed]).unwrap(), json!("7"));
         assert_eq!(
-            resolve_focus_value("part-a", &mixed).unwrap(),
+            resolve_focus_value("part-a", &[&mixed]).unwrap(),
             json!("part-a")
         );
         assert_eq!(
-            resolve_focus_value("7", &mixed).unwrap_err().code,
+            resolve_focus_value("7", &[&mixed]).unwrap_err().code,
             "AMBIGUOUS_FOCUS"
         );
 
         let numeric = json!({ "parts": [{ "id": 7, "name": "Numeric" }] });
-        assert_eq!(resolve_focus_value("7", &numeric).unwrap(), json!(7));
+        assert_eq!(resolve_focus_value("7", &[&numeric]).unwrap(), json!(7));
         let string_only = json!({ "parts": [{ "id": "7", "name": "String" }] });
-        assert_eq!(resolve_focus_value("7", &string_only).unwrap(), json!("7"));
+        assert_eq!(
+            resolve_focus_value("7", &[&string_only]).unwrap(),
+            json!("7")
+        );
     }
 
     #[test]
@@ -2751,12 +2669,12 @@ mod tests {
     #[test]
     fn real_baku_variants_compare_chair_widths_and_preset_reuse() {
         let ba = test_ba();
-        let dir = TestDir::new("variants");
+        let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
         let chair40 = dir.path().join("chair-0.4.blend");
         let chair50 = dir.path().join("chair-0.5.blend");
-        build_chair(&ba, &config, &chair40, 0.4);
-        build_chair(&ba, &config, &chair50, 0.5);
+        build_chair(&ba, &chair40, 0.4);
+        build_chair(&ba, &chair50, 0.5);
         let before40 = fs::read(&chair40).unwrap();
         let before50 = fs::read(&chair50).unwrap();
 
@@ -2817,6 +2735,10 @@ mod tests {
         assert_eq!(result["comparison"]["overlay"], "overlay.png");
         assert_eq!(result["comparison"]["difference"], "difference.png");
         assert_eq!(result["comparison"]["opacity"], 0.5);
+        assert_eq!(
+            result["inputs"],
+            json!({ "left": { "name": "w040" }, "right": { "name": "w050" } })
+        );
         let manifest: Value =
             serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["schema"], result["schema"]);
@@ -2994,10 +2916,10 @@ mod tests {
     #[test]
     fn real_baku_reference_alignment_reuse_and_missing_recovery() {
         let ba = test_ba();
-        let dir = TestDir::new("reference");
+        let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
         let chair = dir.path().join("chair.blend");
-        build_chair(&ba, &config, &chair, 0.4);
+        build_chair(&ba, &chair, 0.4);
         let before_chair = fs::read(&chair).unwrap();
 
         let reference = dir.path().join("ref.png");
@@ -3087,6 +3009,14 @@ mod tests {
             .join(PRESET_FILENAME);
         assert!(preset_path.is_file());
         let reference_canonical = fs::canonicalize(&reference).unwrap().display().to_string();
+        assert_eq!(
+            first["inputs"],
+            json!({ "session": session, "reference": reference_canonical })
+        );
+        assert!(first["inputs"].get("blend").is_none());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["inputs"], first["inputs"]);
         let preset: Value = serde_json::from_slice(&fs::read(&preset_path).unwrap()).unwrap();
         assert_eq!(preset["reference"], reference_canonical);
         assert_eq!(preset["alignment"]["scale"], 2.0);
@@ -3213,15 +3143,19 @@ mod tests {
         assert_eq!(reused["settings"]["alignment"]["scale"], 1.0);
         assert_eq!(reused["settings"]["opacity"], 0.4);
         assert_eq!(fs::read(&chair).unwrap(), before_chair);
+        assert!(
+            fs::read_dir(&config.runtime_dir).unwrap().next().is_none(),
+            "compare_reference used the working runtime directory"
+        );
     }
 
     #[test]
     fn real_baku_preview_views_contact_sheet_focus_wireframe_and_reuse() {
         let ba = test_ba();
-        let dir = TestDir::new("preview");
+        let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
         let chair = dir.path().join("chair.blend");
-        build_chair(&ba, &config, &chair, 0.4);
+        build_chair(&ba, &chair, 0.4);
         let before = fs::read(&chair).unwrap();
         let session = "preview-session";
         let focus_id = "baku-kit/chair/v1/object/seat.cushion";
@@ -3238,6 +3172,8 @@ mod tests {
         assert_eq!(first["schema"], RESULT_SCHEMA);
         assert_eq!(first["kind"], "preview");
         assert!(first["comparison"].is_null());
+        assert_eq!(first["inputs"], json!({ "session": session }));
+        assert!(first["inputs"].get("blend").is_none());
         assert_eq!(first["changes"]["added"], json!([]));
         assert_eq!(first["changes"]["removed"], json!([]));
         assert_eq!(first["changes"]["changed"], json!([]));
@@ -3297,6 +3233,7 @@ mod tests {
         assert_eq!(manifest["kind"], first["kind"]);
         assert_eq!(manifest["comparison_id"], first["comparison_id"]);
         assert_eq!(manifest["paths"], first["paths"]);
+        assert_eq!(manifest["inputs"], first["inputs"]);
         assert_eq!(manifest["settings"]["views"], first["settings"]["views"]);
         assert_eq!(manifest["settings"]["focus"], first["settings"]["focus"]);
 
@@ -3376,6 +3313,65 @@ mod tests {
         assert_eq!(shaded["settings"]["wireframe"], false);
         assert_eq!(shaded["views"]["front"]["settings"]["wireframe"], false);
 
+        let backrest_id = "baku-kit/chair/v1/object/backrest.shell";
+        let refocused = preview(
+            &config,
+            session,
+            &chair,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                focus: Some(backrest_id.to_string()),
+                resolution: Some(128),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(refocused["settings"]["focus"], backrest_id);
+        let backrest_part = find_part(&refocused["measurements"]["scene"], backrest_id);
+        for axis in 0..3 {
+            let low = backrest_part["bounds"]["min"][axis].as_f64().unwrap();
+            let high = backrest_part["bounds"]["max"][axis].as_f64().unwrap();
+            approx(
+                &refocused["settings"]["target"][axis],
+                (low + high) * 0.5,
+                1e-5,
+                "refocused target",
+            );
+        }
+        assert_ne!(
+            refocused["settings"]["ortho_scale"],
+            shaded["settings"]["ortho_scale"]
+        );
+        assert_ne!(
+            refocused["settings"]["target"],
+            shaded["settings"]["target"]
+        );
+
+        let explicit = preview(
+            &config,
+            session,
+            &chair,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                focus: Some(focus_id.to_string()),
+                target: Some("0.1,0.2,0.3".to_string()),
+                ortho_scale: Some(1.5),
+                resolution: Some(128),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit["settings"]["focus"], focus_id);
+        assert_eq!(explicit["settings"]["target"], json!([0.1, 0.2, 0.3]));
+        approx(
+            &explicit["settings"]["ortho_scale"],
+            1.5,
+            1e-9,
+            "explicit focus-change ortho",
+        );
+
         let perspective = preview(
             &config,
             session,
@@ -3405,5 +3401,213 @@ mod tests {
             "perspective frame_m",
         );
         assert_eq!(fs::read(&chair).unwrap(), before);
+        assert!(
+            fs::read_dir(&config.runtime_dir).unwrap().next().is_none(),
+            "preview used the working runtime directory"
+        );
+    }
+
+    #[test]
+    fn real_baku_variant_union_framing_focus_and_explicit_camera_overrides() {
+        let ba = test_ba();
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let small = dir.path().join("chair-small.blend");
+        let large = dir.path().join("chair-large-shifted.blend");
+        build_chair(&ba, &small, 0.34);
+        build_chair_with(
+            &ba,
+            &large,
+            json!({ "seat_width": 0.62 }),
+            Some("D.objects.get('BK_Chair_Root').location = [0.35, 0.0, 0.0]; return true;"),
+        );
+        let before_small = fs::read(&small).unwrap();
+        let before_large = fs::read(&large).unwrap();
+
+        let session = "union-framing";
+        let result = compare_variants(
+            &config,
+            session,
+            "small",
+            &small,
+            "large",
+            &large,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                resolution: Some(192),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result["inputs"],
+            json!({ "left": { "name": "small" }, "right": { "name": "large" } })
+        );
+        let (min, max) = bounds_union(
+            &[
+                &result["measurements"]["left"],
+                &result["measurements"]["right"],
+            ],
+            None,
+        );
+        let center = center_of(min, max);
+        for axis in 0..3 {
+            approx(
+                &result["settings"]["target"][axis],
+                center[axis],
+                1e-5,
+                "union scene target",
+            );
+        }
+        let expected_ortho = (max[0] - min[0]).max(max[2] - min[2]) * AUTO_FRAME_MARGIN;
+        approx(
+            &result["settings"]["ortho_scale"],
+            expected_ortho,
+            1e-5,
+            "union scene ortho scale",
+        );
+        let scene_dir = PathBuf::from(result["output_dir"].as_str().unwrap());
+        for side in ["left.png", "right.png"] {
+            let bbox = foreground_bbox(&scene_dir.join(side));
+            assert!(
+                bbox.0 > 0 && bbox.1 > 0 && bbox.2 < 191 && bbox.3 < 191,
+                "union scene {side} clipped: {bbox:?}"
+            );
+        }
+
+        let focus_session = "union-focus";
+        let focus_id = "baku-kit/chair/v1/object/seat.cushion";
+        let focused = compare_variants(
+            &config,
+            focus_session,
+            "small",
+            &small,
+            "large",
+            &large,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                focus: Some(focus_id.to_string()),
+                resolution: Some(192),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(focused["settings"]["focus"], focus_id);
+        let (min, max) = bounds_union(
+            &[
+                &focused["measurements"]["left"],
+                &focused["measurements"]["right"],
+            ],
+            Some(focus_id),
+        );
+        let center = center_of(min, max);
+        for axis in 0..3 {
+            approx(
+                &focused["settings"]["target"][axis],
+                center[axis],
+                1e-5,
+                "union focus target",
+            );
+        }
+        let expected_ortho = (max[0] - min[0]).max(max[2] - min[2]) * AUTO_FRAME_MARGIN;
+        approx(
+            &focused["settings"]["ortho_scale"],
+            expected_ortho,
+            1e-5,
+            "union focus ortho scale",
+        );
+        let focus_dir = PathBuf::from(focused["output_dir"].as_str().unwrap());
+        for side in ["left.png", "right.png"] {
+            let bbox = foreground_bbox(&focus_dir.join(side));
+            assert!(
+                bbox.0 > 0 && bbox.1 > 0 && bbox.2 < 191 && bbox.3 < 191,
+                "union focus {side} clipped: {bbox:?}"
+            );
+        }
+
+        let backrest_id = "baku-kit/chair/v1/object/backrest.shell";
+        let refocused = compare_variants(
+            &config,
+            focus_session,
+            "small",
+            &small,
+            "large",
+            &large,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                focus: Some(backrest_id.to_string()),
+                resolution: Some(192),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(refocused["settings"]["focus"], backrest_id);
+        assert_ne!(
+            refocused["settings"]["target"],
+            focused["settings"]["target"]
+        );
+        let (min, max) = bounds_union(
+            &[
+                &refocused["measurements"]["left"],
+                &refocused["measurements"]["right"],
+            ],
+            Some(backrest_id),
+        );
+        let center = center_of(min, max);
+        for axis in 0..3 {
+            approx(
+                &refocused["settings"]["target"][axis],
+                center[axis],
+                1e-5,
+                "refocused variant target",
+            );
+        }
+        let expected_ortho = (max[0] - min[0]).max(max[2] - min[2]) * AUTO_FRAME_MARGIN;
+        approx(
+            &refocused["settings"]["ortho_scale"],
+            expected_ortho,
+            1e-5,
+            "refocused variant ortho scale",
+        );
+        let refocus_dir = PathBuf::from(refocused["output_dir"].as_str().unwrap());
+        for side in ["left.png", "right.png"] {
+            let bbox = foreground_bbox(&refocus_dir.join(side));
+            assert!(
+                bbox.0 > 0 && bbox.1 > 0 && bbox.2 < 191 && bbox.3 < 191,
+                "refocused variant {side} clipped: {bbox:?}"
+            );
+        }
+
+        let explicit = compare_variants(
+            &config,
+            focus_session,
+            "small",
+            &small,
+            "large",
+            &large,
+            &CompareArgs {
+                views: Some(vec!["front".to_string()]),
+                focus: Some(focus_id.to_string()),
+                target: Some("0.0,0.0,0.5".to_string()),
+                ortho_scale: Some(2.0),
+                resolution: Some(128),
+                samples: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit["settings"]["focus"], focus_id);
+        assert_eq!(explicit["settings"]["target"], json!([0.0, 0.0, 0.5]));
+        approx(
+            &explicit["settings"]["ortho_scale"],
+            2.0,
+            1e-9,
+            "explicit variant ortho scale",
+        );
+        assert_eq!(fs::read(&small).unwrap(), before_small);
+        assert_eq!(fs::read(&large).unwrap(), before_large);
     }
 }
