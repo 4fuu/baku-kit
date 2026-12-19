@@ -20,6 +20,9 @@ const GEOMETRY: &str = include_str!("../scripts/geometry.js");
 const PARTS: &str = include_str!("../scripts/parts.js");
 const PATTERN: &str = include_str!("../scripts/pattern.js");
 const PICKING: &str = include_str!("../scripts/picking.js");
+const UV: &str = include_str!("../scripts/uv.js");
+const VALIDATION: &str = include_str!("../scripts/validation.js");
+const MATERIAL: &str = include_str!("../scripts/material.js");
 
 #[derive(Debug, Subcommand)]
 pub enum Model {
@@ -78,6 +81,32 @@ pub enum Model {
         /// Target part id, or library list/component selector
         part: String,
         /// Optional JSON object with parts options, @FILE or - for stdin
+        options: Option<String>,
+    },
+    /// Check the live scene or preview a repair without changing it or its history
+    Validate {
+        #[arg(default_value = "all", value_parser = ["all", "intersections", "clearance", "wall_thickness", "symmetry", "missing_textures", "naming", "transforms", "budgets", "preview_repair"])]
+        check: String,
+        /// JSON options such as {"part":"shell"}, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Inspect or edit a mesh's material slots and face assignments
+    Material {
+        #[arg(value_parser = ["inspect", "create", "update", "assign"])]
+        op: String,
+        /// Unique mesh bk_id from bk inspect
+        part: String,
+        /// JSON options including slot and faces for writes, @FILE or - for stdin
+        options: Option<String>,
+    },
+    /// Mark seams, unwrap, pack or measure a mesh's UV layout
+    Uv {
+        #[arg(value_parser = ["seams", "unwrap", "pack", "report"])]
+        op: String,
+        /// Unique mesh bk_id from bk inspect
+        part: String,
+        /// JSON object with UV options, @FILE or - for stdin
         options: Option<String>,
     },
     /// Run read-only diagnostic previews and visible picking against the live scene
@@ -177,10 +206,13 @@ impl Model {
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::History { .. }
+            | Self::Validate { .. }
             | Self::Select { .. }
             | Self::Picking { .. }
             | Self::Codegen { .. } => true,
             Self::Parts { op, part, .. } => op == "library" && part == "list",
+            Self::Uv { op, .. } => op == "report",
+            Self::Material { op, .. } => op == "inspect",
             _ => false,
         }
     }
@@ -192,6 +224,9 @@ impl Model {
             Self::Geometry { .. } => "geometry",
             Self::Parts { .. } => "parts",
             Self::Pattern { .. } => "pattern",
+            Self::Uv { .. } => "uv",
+            Self::Material { .. } => "material",
+            Self::Validate { .. } => "validate",
             Self::Picking { .. } => "picking",
             Self::Select { .. } => "select",
             Self::Edit { .. } => "edit",
@@ -816,9 +851,9 @@ fn check_selection(report: &Value) -> Result<(), BkError> {
     check_script_report(report, "INVALID_EDIT", "Selection failed")
 }
 
-fn parts_params(op: &str, part: &str, options: Option<&str>) -> Result<Value, BkError> {
+fn part_params(kind: &str, op: &str, part: &str, options: Option<&str>) -> Result<Value, BkError> {
     let mut params = match options {
-        Some(spec) => parse_json_object(spec, "parts options", &mut false)?,
+        Some(spec) => parse_json_object(spec, &format!("{kind} options"), &mut false)?,
         None => json!({}),
     };
     if params.get("op").is_some() || params.get("part").is_some() {
@@ -1335,6 +1370,18 @@ impl Scene<'_> {
         Ok(out)
     }
 
+    fn read_report(&self, code: &str, params: Value, sequence: u64) -> Result<Value, BkError> {
+        let mut report = script_result(sync_read(
+            self.adapter,
+            self.session,
+            "script.run",
+            json!({"code": code, "params": params}),
+        )?)?;
+        check_script_report(&report, "INVALID_PARAMS", "Scene query failed")?;
+        report["sequence"] = json!(sequence);
+        Ok(report)
+    }
+
     fn apply(&self, command: Model, expected: Option<u64>) -> Result<Value, BkError> {
         let mut head = self.store.head()?;
         if expected.is_some_and(|n| n != head.sequence) {
@@ -1343,6 +1390,17 @@ impl Scene<'_> {
                     .details(status(&head))
                     .fix_hint("Check `bk history` and review the latest scene."),
             );
+        }
+        if let Model::Validate { check, options } = &command {
+            let mut params = parse_json_object(options, "validation options", &mut false)?;
+            if params.get("op").is_some() {
+                return Err(BkError::usage(
+                    "INVALID_ARGUMENT",
+                    "Pass the check as a positional argument only",
+                ));
+            }
+            params["op"] = json!(if check == "all" { "validate" } else { check });
+            return self.read_report(VALIDATION, params, head.sequence);
         }
         if let Model::Select { target, selection } = &command {
             let selector = parse_json_object(selection, "selection", &mut false)?;
@@ -1388,18 +1446,16 @@ impl Scene<'_> {
                 "report": outcome.report,
             }));
         }
-        if let Model::Parts { op, part, options } = &command {
-            if op == "library" && part == "list" {
-                let params = parts_params(op, part, options.as_deref())?;
-                let mut report = script_result(sync_read(
-                    self.adapter,
-                    self.session,
-                    "script.run",
-                    json!({"code": PARTS, "params": params}),
-                )?)?;
-                check_script_report(&report, "INVALID_PARAMS", "Parts operation failed")?;
-                report["sequence"] = json!(head.sequence);
-                return Ok(report);
+        let part_operation = match &command {
+            Model::Parts { op, part, options } => Some((PARTS, op, part, options)),
+            Model::Uv { op, part, options } => Some((UV, op, part, options)),
+            Model::Material { op, part, options } => Some((MATERIAL, op, part, options)),
+            _ => None,
+        };
+        if let Some((code, op, part, options)) = part_operation {
+            if command.is_read_only() {
+                let params = part_params(command.name(), op, part, options.as_deref())?;
+                return self.read_report(code, params, head.sequence);
             }
         }
         let pending = self.store.pending_requests()?;
@@ -1604,32 +1660,24 @@ impl Scene<'_> {
                 json!({"backrest_angle":angle}),
             ),
             Model::Geometry { op, part, options } => {
-                let mut params = parse_json_object(&options, "geometry options", &mut false)?;
-                if params.get("op").is_some() || params.get("part").is_some() {
-                    return Err(BkError::usage(
-                        "INVALID_ARGUMENT",
-                        "Pass op and part as positional arguments only",
-                    ));
-                }
-                params["op"] = json!(op);
-                params["part"] = json!(part);
+                let params = part_params(kind, &op, &part, Some(&options))?;
                 self.edit(&baseline(&head)?, kind, GEOMETRY, params)
             }
             Model::Pattern { op, part, options } => {
-                let mut params = parse_json_object(&options, "pattern options", &mut false)?;
-                if params.get("op").is_some() || params.get("part").is_some() {
-                    return Err(BkError::usage(
-                        "INVALID_ARGUMENT",
-                        "Pass op and part as positional arguments only",
-                    ));
-                }
-                params["op"] = json!(op);
-                params["part"] = json!(part);
+                let params = part_params(kind, &op, &part, Some(&options))?;
                 self.edit(&baseline(&head)?, kind, PATTERN, params)
             }
             Model::Parts { op, part, options } => {
-                let params = parts_params(&op, &part, options.as_deref())?;
+                let params = part_params(kind, &op, &part, options.as_deref())?;
                 self.edit(&baseline(&head)?, kind, PARTS, params)
+            }
+            Model::Material { op, part, options } => {
+                let params = part_params(kind, &op, &part, options.as_deref())?;
+                self.edit(&baseline(&head)?, kind, MATERIAL, params)
+            }
+            Model::Uv { op, part, options } => {
+                let params = part_params(kind, &op, &part, options.as_deref())?;
+                self.edit(&baseline(&head)?, kind, UV, params)
             }
             Model::Edit {
                 action,
@@ -1679,6 +1727,7 @@ impl Scene<'_> {
             Model::History { .. }
             | Model::Sync { .. }
             | Model::Select { .. }
+            | Model::Validate { .. }
             | Model::Picking { .. }
             | Model::Codegen { .. } => {
                 unreachable!()

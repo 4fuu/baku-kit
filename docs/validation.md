@@ -8,7 +8,16 @@ Wall thickness is a deterministic sampled screening measurement, never a proof o
 
 ## Invocation
 
-Scene operations need a running session on the Baku 0.7.5 runtime:
+Use `bk validate` for all scene checks or name one check and supply a JSON object. For example, screen a part with ID `shell` against a 2 mm minimum:
+
+```sh
+bk --json validate
+bk --json validate wall_thickness '{"part":"shell","threshold_m":0.002}'
+```
+
+Read `data.passed` and the individual `data.checks` in a successful response. `ok` indicates that the command ran, not that the model passed. These queries and `preview_repair` leave history unchanged.
+
+To run the underlying script directly, use a running session on Baku 0.7.5:
 
 ```sh
 BK_BA=/path/to/ba
