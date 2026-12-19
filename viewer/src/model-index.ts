@@ -330,6 +330,39 @@ export function getPartByBkId(info: ModelInfo, bkId: string): PartInfo | null {
   return info.parts.find((part) => part.bkId === bkId) ?? null;
 }
 
+export interface SelectedPartIdentity {
+  id: string;
+  name: string;
+  bkId: string | null;
+}
+
+/**
+ * Maps a previous selection into a replacement model. Parts with a string
+ * bk_id follow that identity across reloads even when their label changes;
+ * parts without one keep the selection only when id and name still match.
+ */
+export function restoreSelectedPartId(
+  parts: readonly PartInfo[],
+  previous: SelectedPartIdentity | null,
+): string | null {
+  if (!previous) {
+    return null;
+  }
+  if (previous.bkId !== null) {
+    const matches = parts.filter((part) => part.bkId === previous.bkId);
+    return (
+      matches.find((part) => part.id === previous.id)?.id ??
+      matches.find((part) => part.name === previous.name)?.id ??
+      matches[0]?.id ??
+      null
+    );
+  }
+  const fallback = parts.find(
+    (part) => part.id === previous.id && part.name === previous.name && part.bkId === null,
+  );
+  return fallback?.id ?? null;
+}
+
 function disposeMaterial(material: Material): void {
   const values = Object.values(material as unknown as Record<string, unknown>);
   for (const value of values) {
