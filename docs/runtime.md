@@ -222,7 +222,7 @@ Observed results:
 
 - Separate background `render.sequence` jobs in named sessions were isolated: a 2-frame CPU job finished in 0.862 s, an unrelated `scene.inspect` in another session returned in 0.789 s while a long render ran, and `job.cancel` followed by `job.wait` moved the long job to `cancelled` with 0 frames written. A background job holds its session; use another named session for concurrent scene work.
 - A direct local socket client read `sessions/<name>.json` and connected to `socket_path` with `protocol: 6`, sending `session.watch` with the session token and `interval_ms: 40`. It received a full `baku.scene-delta/1` snapshot (revision 1) with a valid mesh payload, a revision 2 transform-only patch after a location edit, a fresh full snapshot (revision 1) after reconnect with the updated matrix and mesh resent, and a new mesh payload after a vertex edit. Mesh payload length validated as `8 + 24*V + 13*T` for `V=8`, `T=12` (356 bytes). One-shot `scene.snapshot` also worked. No broker or GPU was needed.
-- `session.watch` is available through the socket protocol, not as a CLI command in 0.7.5. Binary `BKU1`, farm-broker watch, paired peers, and remote transport were not tested.
+- For a running session, `ba session watch NAME --once --format json` returns a `baku.scene-delta/1` snapshot. Omit `--once` to stream updates. The CLI uses two words; `session.watch` is the socket command. Binary `BKU1`, farm-broker watch, paired peers, and remote transport were not tested.
 
 ## Constraints and fallbacks
 
