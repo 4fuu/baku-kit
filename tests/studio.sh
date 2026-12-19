@@ -38,7 +38,7 @@ cleanup() {
   for session in build; do
     "$BA" --runtime-dir "$RT_SRC" --session "$session" session.shutdown >/dev/null 2>&1 || true
   done
-  for session in main zero guard empty; do
+  for session in main zero guard panel empty; do
     "$BA" --runtime-dir "$RT_FRESH" --session "$session" session.shutdown >/dev/null 2>&1 || true
   done
   if [ "$KEEP" = "1" ]; then
@@ -371,6 +371,34 @@ def compare_images(left, right, mask_info):
     }
 
 
+def target_contribution(primary, no_target, mask_info):
+    width = primary["width"]
+    rgb_a, rgb_b, mask = primary["rgb"], no_target["rgb"], mask_info["mask"]
+    changed = significant = mask_pixels = 0
+    delta_sum = 0
+    max_delta = 0
+    for i in range(width * primary["height"]):
+        if not mask[i]:
+            continue
+        mask_pixels += 1
+        o = 3 * i
+        d = max(abs(rgb_a[o] - rgb_b[o]), abs(rgb_a[o + 1] - rgb_b[o + 1]),
+                abs(rgb_a[o + 2] - rgb_b[o + 2]))
+        max_delta = max(max_delta, d)
+        delta_sum += abs(rgb_a[o] - rgb_b[o]) + abs(rgb_a[o + 1] - rgb_b[o + 1]) + abs(rgb_a[o + 2] - rgb_b[o + 2])
+        if d > 0:
+            changed += 1
+        if d >= 8:
+            significant += 1
+    return {
+        "mask_pixels": mask_pixels,
+        "changed": changed,
+        "significant": significant,
+        "max_channel_delta": max_delta,
+        "mean_channel_delta": delta_sum / (mask_pixels * 3.0) if mask_pixels else 0.0,
+    }
+
+
 def color_distance(a, b):
     return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
 
@@ -393,17 +421,44 @@ def main():
     need(target["triangles"] > 0 and target["vertices"] > 0, "target geometry counts")
     need(target["opaque"] is True and target["opacity_policy"] == "opaque_only",
          "target opacity policy")
+    contract = result["asset_contract"]
+    need(contract["schema"] == "bk.glb.contract/1" and contract["active_scene"] == 0,
+         "asset contract schema")
+    contract_nodes = {node["bk_id"]: node for node in contract["nodes"]}
+    need(target_id in contract_nodes, "target missing from raw GLB contract")
+    target_contract = contract_nodes[target_id]
+    target_slots = target_contract["slots"]
+    culling = result["culling"]
+    need(culling["policy"] == "raw_primitive_double_sided_default_false"
+         and culling["importer_slot_mapping_verified"] is True
+         and culling["primary_a_b_control_and_masks_consistent"] is True, "culling report")
     used_materials = target["used_materials"]
     need(isinstance(used_materials, list) and len(used_materials) > 0, "target used materials")
-    need(all(item["opaque"] is True for item in used_materials), "non-opaque target material reported")
+    need(all(item["opaque"] is True and "raw_material_index" in item and "double_sided" in item
+             for item in used_materials), "target raw material bindings")
     opacity = result["opacity"]
     need(opacity["policy"] == "opaque_only" and opacity["target_opaque"] is True
          and opacity["scene_visible_opaque"] is True, "opacity summary")
-    need(all(item["opaque"] is True for item in opacity["visible_materials"]),
-         "non-opaque scene material reported")
+    need(all(item["opaque"] is True and "raw_material_index" in item and "double_sided" in item
+             for item in opacity["visible_materials"]),
+         "non-opaque or unbound scene material reported")
     if mode == "main":
-        need(any(item["name"] == "ShellPaint" for item in used_materials),
+        need(any(item["name"] == "ShellPaint" and item["raw_material_index"] == 0
+                 for item in used_materials),
              "main fixture target material must be actually used on the target")
+        need(any(slot["material_index"] == 0 and slot["double_sided"] is True
+                 for slot in target_slots), "main fixture raw doubleSided contract")
+    if mode == "unused":
+        need(all(item["name"] != "ShellPaint.001" for item in opacity["visible_materials"]),
+             "unused ShellPaint.001 leaked into used material findings")
+        need(all(slot["material_index"] == 0 for slot in target_slots),
+             "unused transparent material index leaked into target contract")
+    if mode == "panel_low":
+        need(all(slot["double_sided"] is False for slot in target_slots),
+             "single-sided front panel contract")
+    if mode == "double":
+        need(any(slot["double_sided"] is True for slot in target_slots),
+             "double-sided control contract")
     if expected_dims is not None:
         got = target["dimensions_m"]
         need(len(got) == 3 and all(abs(got[i] - expected_dims[i]) <= 1e-4 for i in range(3)),
@@ -451,17 +506,26 @@ def main():
     need(variants[1]["material"]["name"] == material_a["name"], "variant A material")
     need(variants[2]["material"]["name"] == material_b["name"], "variant B material")
     need(variants[3]["material"]["name"] == material_a["name"], "control material name")
-    for variant, expected in ((variants[1], "BK_Studio_Material_A"),
-                              (variants[2], "BK_Studio_Material_B"),
-                              (variants[3], "BK_Studio_Material_A")):
+    need(material_a.get("culled_name") == "BK_Studio_Material_A_Culled"
+         and material_b.get("culled_name") == "BK_Studio_Material_B_Culled",
+         "controlled culled material names")
+    slot_double_sided = [slot["double_sided"] for slot in target_slots] or [False]
+    for variant, base_name in ((variants[1], "BK_Studio_Material_A"),
+                               (variants[2], "BK_Studio_Material_B"),
+                               (variants[3], "BK_Studio_Material_A")):
         slots = variant["target_material_state"]["slots"]
-        need(len(slots) > 0 and all(slot["link"] == "OBJECT" and slot["material"] == expected
-                                    for slot in slots),
-             "controlled override slots: " + variant["name"])
+        need(len(slots) == len(slot_double_sided),
+             "controlled override slot count: " + variant["name"])
+        for index, slot in enumerate(slots):
+            expected = base_name if slot_double_sided[index] else base_name + "_Culled"
+            need(slot["link"] == "OBJECT" and slot["material"] == expected,
+                 "controlled override slot %d on %s expected %s got %r" %
+                 (index, variant["name"], expected, slot))
 
     cleanup = result["cleanup"]
     for key in ("target_materials_restored", "source_lights_restored",
-                "scene_camera_world_restored", "render_settings_restored", "helpers_removed"):
+                "scene_camera_world_restored", "render_settings_restored",
+                "backface_culling_restored", "helpers_removed"):
         need(cleanup[key] is True, "cleanup flag " + key)
     need(cleanup["original_objects"] == cleanup["final_objects"], "object count restored")
     need(result["target"]["material_slots"] == result["target"]["material_slots_restored"],
@@ -492,26 +556,68 @@ def main():
     need(mask_report["locked"]["camera"] == locked0["camera"], "mask camera changed")
     need(mask_report["locked"]["render"] == locked0["render"], "mask render changed")
     need(mask_report["locked"]["color_management"] == locked0["color_management"], "mask color changed")
+    need(mask_report["locked"]["target"] == locked0["target"], "mask target changed")
+
+    target_only_report = result["target_only_mask"]
+    need(target_only_report["path"] == os.path.join(out_dir, "product-closeup-target-only-mask.png"),
+         "target-only mask path")
+    need((target_only_report["render"]["engine"], target_only_report["render"]["device"]) == ("CYCLES", "CPU"),
+         "target-only mask render engine")
+    need((target_only_report["render"]["width"], target_only_report["render"]["height"]) == (resolution, resolution),
+         "target-only mask dimensions")
+    for key in ("camera", "render", "color_management", "target"):
+        need(target_only_report["locked"][key] == locked0[key], "target-only mask %s changed" % key)
+
+    no_target_report = result["no_target"]
+    need(no_target_report["path"] == os.path.join(out_dir, "product-closeup-no-target.png"),
+         "no-target reference path")
+    need((no_target_report["render"]["engine"], no_target_report["render"]["device"]) == ("CYCLES", "CPU"),
+         "no-target reference render engine")
+    need((no_target_report["render"]["width"], no_target_report["render"]["height"]) == (resolution, resolution),
+         "no-target reference dimensions")
+    need(no_target_report["locked"] == locked0, "no-target reference changed locked parameters")
 
     need(sorted(os.listdir(out_dir)) == sorted(
-        ["product-closeup.png", "product-closeup-mask.png", "material-a.png",
-         "material-b.png", "material-control.png"]), "unexpected output directory contents")
+        ["product-closeup.png", "product-closeup-mask.png",
+         "product-closeup-target-only-mask.png", "product-closeup-no-target.png",
+         "material-a.png", "material-b.png", "material-control.png"]),
+         "unexpected output directory contents")
 
     primary = image_info(os.path.join(out_dir, "product-closeup.png"), resolution)
     mask_image = image_info(os.path.join(out_dir, "product-closeup-mask.png"), resolution)
+    target_only_image = image_info(os.path.join(out_dir, "product-closeup-target-only-mask.png"), resolution)
+    no_target = image_info(os.path.join(out_dir, "product-closeup-no-target.png"), resolution)
     image_a = image_info(os.path.join(out_dir, "material-a.png"), resolution)
     image_b = image_info(os.path.join(out_dir, "material-b.png"), resolution)
     control = image_info(os.path.join(out_dir, "material-control.png"), resolution)
-    for label, info in (("primary", primary), ("mask", mask_image), ("material-a", image_a),
+    for label, info in (("primary", primary), ("material-a", image_a),
                         ("material-b", image_b), ("material-control", control)):
         need(info["non_empty"], label + " render failed independent non-empty check")
     mask_info = mask_from_image(mask_image)
+    target_only_info = mask_from_image(target_only_image)
     need(mask_info["pixels"] >= max(16, (resolution * resolution) // 200), "mask coverage low")
+    need(target_only_info["pixels"] >= max(16, (resolution * resolution) // 200),
+         "target-only mask coverage low")
+    visible_ratio = mask_info["pixels"] / target_only_info["pixels"]
+    occlusion_ratio = 1.0 - visible_ratio
+    if mode == "occluded":
+        need(0.20 <= visible_ratio < 0.30,
+             "occluded fixture should leave about 24.2%% visible, got %.3f" % (visible_ratio * 100.0))
+        print("ok occluded visible=%d target_only=%d ratio=%.4f occlusion=%.4f"
+              % (mask_info["pixels"], target_only_info["pixels"], visible_ratio, occlusion_ratio))
+        return
+    need(visible_ratio >= 0.5,
+         "visible target fraction %.4f below 0.5" % visible_ratio)
     region = region_stats(primary, mask_info)
     need(region["pixels"] == mask_info["pixels"], "mask region pixel count")
-    need(region["differs_fraction"] >= 0.2, "primary target region does not differ from background")
-    need(region["luma_std"] >= 0.005, "primary target region has no shading")
-    need(region["distinct_colors"] >= 2, "primary target region is flat")
+    if mode == "panel_low":
+        need(region["luma_std"] < 0.005,
+             "low-variance panel fixture should have luma_std < 0.005, got %r" % (region["luma_std"],))
+    contribution = target_contribution(primary, no_target, mask_info)
+    min_contrib = max(64, mask_info["pixels"] // 4)
+    need(contribution["significant"] >= min_contrib and
+         contribution["significant"] * 2 >= mask_info["pixels"],
+         "target contribution too small: %r" % (contribution,))
 
     need(image_a["sha256"] == control["sha256"], "same-material control hash differs from material A")
     ac = compare_images(image_a, control, mask_info)
@@ -699,15 +805,28 @@ reopen_fresh() {
   save_result "$WORK/probe.json" "$probe_out"
 }
 
+# Add the current raw GLB path to studio params unless the test probes its absence.
+inject_glb() {
+  python3 - "$1" <<'PY'
+import json, os, sys
+doc = json.loads(sys.argv[1])
+if os.environ.get("STUDIO_GLB"):
+    doc.setdefault("glb", os.environ["STUDIO_GLB"])
+print(json.dumps(doc))
+PY
+}
+
 # Run studio capture and save its JSON result; prints error text and fails on error.
 run_studio() {
   local session="$1" out_dir="$2" params_json="$3" result_out="$4"
+  params_json="$(inject_glb "$params_json")"
   fresh_ba "$session" script.run --path "$STUDIO" --root "$WORK" --params "$params_json" > "$WORK/studio.raw.json"
   save_result "$WORK/studio.raw.json" "$result_out"
 }
 
 expect_studio_error() {
   local session="$1" out_dir="$2" params_json="$3" needle="$4" raw="$WORK/studio-error.raw"
+  params_json="$(inject_glb "$params_json")"
   if fresh_ba "$session" script.run --path "$STUDIO" --root "$WORK" --params "$params_json" > "$raw" 2>&1; then
     fail "studio.js unexpectedly succeeded: $needle"
   fi
@@ -758,7 +877,8 @@ for got, want in zip(bounds["min"] + bounds["max"],
 assert ins["triangles"] >= 100, ins["triangles"]
 PY
 
-log "2. Controlled product close-up + material A/B/control + target mask (1024, 16 samples)"
+export STUDIO_GLB="$STAGING/web/asset.glb"
+log "2. Controlled product close-up + material A/B/control + masks (1024, 16 samples)"
 run_studio main "$STAGING/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"shell"}))' "$STAGING/renders")" "$WORK/main-capture.json"
 validate_dir "$STAGING/renders" "$WORK/main-capture.json" shell 1024 16 20261219 "0.04,0.06,0.08" main
 
@@ -785,6 +905,7 @@ PY
 # ---------------------------------------------------------------------------
 # 4. Zero-material-slot target, multi-mesh selection and zero-slot cleanup
 # ---------------------------------------------------------------------------
+export STUDIO_GLB="$WORK/zero/asset.glb"
 log "4. Zero-slot target override/restore on a two-mesh GLB (128, 4 samples, seed 123)"
 mkdir -p "$WORK/zero-src" "$WORK/zero/renders"
 src_ba session.reset --width 64 --height 64 >/dev/null
@@ -880,6 +1001,7 @@ import_guard() {
   fresh_ba guard session.reset --width 64 --height 64 >/dev/null
   fresh_ba guard script.run --path "$GLB_JS" --params "$(python3 -c 'import json,sys; print(json.dumps({"action":"import","path":sys.argv[1]}))' "$glb")" > "$WORK/import.json"
   save_result "$WORK/import.json" "$WORK/import-guard.json"
+  export STUDIO_GLB="$glb"
 }
 
 # Transparent target in front of an opaque backer: previously the backer made
@@ -915,9 +1037,235 @@ expect_studio_error guard "$NEG_TRANS" "$(python3 -c 'import json,sys; print(jso
 [ "$(sha256sum "$WORK/guard/"*.glb)" = "$GUARD_GLB_HASHES" ] || fail "guard GLB variants changed during rejection tests"
 
 # ---------------------------------------------------------------------------
-# 6. Negative guards: stale outputs, target errors, scene/param errors
+# 6. Raw doubleSided/winding, target-only visibility, contribution and raw IDs
 # ---------------------------------------------------------------------------
-log "6. Negative guards leave scenes and files untouched"
+export STUDIO_GLB="$WORK/guard/base.glb"
+log "6. Single-sided winding, double-sided control, visibility ratio, contribution and raw IDs"
+mkdir -p "$WORK/panel"
+python3 - "$WORK/panel" "$STAGING/web/asset.glb" "$WORK/guard/base.glb" <<'PY'
+import copy
+import json
+import math
+import os
+import struct
+import sys
+
+out_dir, main_glb_path, guard_base = sys.argv[1:4]
+
+
+def pack_glb(document, blob=b""):
+    body = json.dumps(document, separators=(",", ":")).encode()
+    body += b" " * ((4 - len(body) % 4) % 4)
+    blob = bytes(blob) + b"\0" * ((4 - len(blob) % 4) % 4)
+    total = 12 + 8 + len(body) + (8 + len(blob) if blob else 0)
+    out = struct.pack("<III", 0x46546C67, 2, total)
+    out += struct.pack("<II", len(body), 0x4E4F534A) + body
+    if blob:
+        out += struct.pack("<II", len(blob), 0x004E4942) + blob
+    return out
+
+
+def panel_geometry(size=0.08, winding="front"):
+    verts = [(-size / 2, -size / 2, 0), (size / 2, -size / 2, 0),
+             (size / 2, size / 2, 0), (-size / 2, size / 2, 0)]
+    pos = b"".join(struct.pack("<3f", *v) for v in verts)
+    nz = 1 if winding == "front" else -1
+    normals = b"".join(struct.pack("<3f", 0, 0, nz) for _ in verts)
+    indices = [0, 1, 2, 0, 2, 3] if winding == "front" else [0, 2, 1, 0, 3, 2]
+    idx = b"".join(struct.pack("<H", i) for i in indices)
+    return verts, pos, normals, idx
+
+
+def single_panel(bk_id, winding, double_sided):
+    verts, pos, normals, idx = panel_geometry(size=0.08, winding=winding)
+    blob = pos + normals + idx
+    views = [{"buffer": 0, "byteOffset": 0, "byteLength": len(pos)},
+             {"buffer": 0, "byteOffset": len(pos), "byteLength": len(normals)},
+             {"buffer": 0, "byteOffset": len(pos) + len(normals), "byteLength": len(idx)}]
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": bk_id, "mesh": 0, "extras": {"bk_id": bk_id}}],
+        "meshes": [{"name": bk_id + "Mesh", "primitives": [{
+            "attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0, "mode": 4
+        }]}],
+        "materials": [{
+            "name": "PureColor",
+            "doubleSided": double_sided,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.4, 0.3, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+        }],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+             "min": [-0.04, -0.04, 0], "max": [0.04, 0.04, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+    return pack_glb(document, blob)
+
+
+def occlusion_fixture(occluder_scale, occluder_winding):
+    size = 0.08
+    _, pos, normals_f, idx_f = panel_geometry(size=size, winding="front")
+    _, _, normals_b, idx_b = panel_geometry(size=size, winding="back")
+    blob = pos + normals_f + normals_b + idx_f + idx_b
+    chunks = [pos, normals_f, normals_b, idx_f, idx_b]
+    offsets = []
+    cursor = 0
+    for chunk in chunks:
+        offsets.append(cursor)
+        cursor += len(chunk)
+    views = [{"buffer": 0, "byteOffset": offsets[i], "byteLength": len(chunk)}
+             for i, chunk in enumerate(chunks)]
+    accessors = [
+        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+         "min": [-size / 2, -size / 2, 0], "max": [size / 2, size / 2, 0]},
+        {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+        {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC3"},
+        {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
+    ]
+    direction = math.sqrt(3.0) / 3.0
+    translation = [direction * 0.05, direction * 0.05, direction * 0.05]
+    occluder_mesh = 1 if occluder_winding == "back" else 0
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "target", "mesh": 0, "extras": {"bk_id": "target"}},
+            {"name": "occluder", "mesh": occluder_mesh,
+             "translation": translation, "scale": [occluder_scale] * 3,
+             "extras": {"bk_id": "occluder"}},
+        ],
+        "meshes": [
+            {"name": "FrontMesh", "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 3, "material": 0, "mode": 4
+            }]},
+            {"name": "BackMesh", "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 2}, "indices": 4, "material": 0, "mode": 4
+            }]},
+        ],
+        "materials": [{
+            "name": "TargetMat",
+            "doubleSided": False,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.4, 0.3, 1.0],
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+        }],
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+    return pack_glb(document, blob)
+
+
+def read_glb_json(path):
+    raw = open(path, "rb").read()
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    assert json_type == 0x4E4F534A
+    return json.loads(raw[20:20 + json_len]), raw[20 + json_len:]
+
+
+open(os.path.join(out_dir, "front.glb"), "wb").write(single_panel("front", "front", False))
+open(os.path.join(out_dir, "back.glb"), "wb").write(single_panel("back", "back", False))
+open(os.path.join(out_dir, "double_back.glb"), "wb").write(single_panel("double_back", "back", True))
+open(os.path.join(out_dir, "occluded.glb"), "wb").write(occlusion_fixture(0.681, "front"))
+open(os.path.join(out_dir, "occluder_back.glb"), "wb").write(occlusion_fixture(1.0, "back"))
+
+main_doc, main_rest = read_glb_json(main_glb_path)
+main_doc = copy.deepcopy(main_doc)
+main_doc.setdefault("materials", []).append({
+    "name": "ShellPaint.001",
+    "alphaMode": "BLEND",
+    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 0.0]},
+})
+open(os.path.join(out_dir, "unused.glb"), "wb").write(pack_glb(main_doc, main_rest[8:] if len(main_rest) > 8 else b""))
+
+guard_doc, guard_rest = read_glb_json(guard_base)
+guard_blob = guard_rest[8:] if len(guard_rest) > 8 else b""
+dup_doc = copy.deepcopy(guard_doc)
+for node in dup_doc["nodes"]:
+    if node.get("extras", {}).get("bk_id") == "backer":
+        node["extras"]["bk_id"] = "target"
+open(os.path.join(out_dir, "dup_id.glb"), "wb").write(pack_glb(dup_doc, guard_blob))
+missing_doc = copy.deepcopy(guard_doc)
+for node in missing_doc["nodes"]:
+    if node.get("extras", {}).get("bk_id") == "target":
+        node.get("extras", {}).pop("bk_id", None)
+open(os.path.join(out_dir, "missing_id.glb"), "wb").write(pack_glb(missing_doc, guard_blob))
+PY
+
+import_fixture() {
+  local session="$1" glb="$2"
+  fresh_ba "$session" session.reset --width 64 --height 64 >/dev/null
+  fresh_ba "$session" script.run --path "$GLB_JS" --params "$(python3 -c 'import json,sys; print(json.dumps({"action":"import","path":sys.argv[1]}))' "$glb")" > "$WORK/import.json"
+  save_result "$WORK/import.json" "$WORK/import-fixture.json"
+  export STUDIO_GLB="$glb"
+}
+
+# Front-facing single-sided pure-color panel: low luminance variance is only a
+# diagnostic and target contribution is proven through the target-removed pass.
+import_fixture panel "$WORK/panel/front.glb"
+mkdir -p "$WORK/panel-front/renders"
+run_studio panel "$WORK/panel-front/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"front","resolution":512,"samples":16,"seed":1}))' "$WORK/panel-front/renders")" "$WORK/panel-front/capture.json"
+validate_dir "$WORK/panel-front/renders" "$WORK/panel-front/capture.json" front 512 16 1 "0.08,0.0,0.08" panel_low
+
+# Back-facing single-sided panel must be culled and must not pass.
+import_fixture panel "$WORK/panel/back.glb"
+mkdir -p "$WORK/panel-back/renders"
+expect_studio_error panel "$WORK/panel-back/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"back","resolution":256,"samples":4,"seed":1}))' "$WORK/panel-back/renders")" "no camera-facing triangles under raw GLB winding and doubleSided"
+[ -z "$(ls -A "$WORK/panel-back/renders")" ] || fail "back-facing single-sided panel wrote renders"
+
+# Double-sided control with the same reverse winding passes.
+import_fixture panel "$WORK/panel/double_back.glb"
+mkdir -p "$WORK/panel-double/renders"
+run_studio panel "$WORK/panel-double/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"double_back","resolution":256,"samples":4,"seed":1}))' "$WORK/panel-double/renders")" "$WORK/panel-double/capture.json"
+validate_dir "$WORK/panel-double/renders" "$WORK/panel-double/capture.json" double_back 256 4 1 "0.08,0.0,0.08" double
+
+# Back-facing single-sided occluder is culled; target remains fully visible.
+import_fixture panel "$WORK/panel/occluder_back.glb"
+mkdir -p "$WORK/panel-occluder-back/renders"
+run_studio panel "$WORK/panel-occluder-back/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":256,"samples":4,"seed":1}))' "$WORK/panel-occluder-back/renders")" "$WORK/panel-occluder-back/capture.json"
+validate_dir "$WORK/panel-occluder-back/renders" "$WORK/panel-occluder-back/capture.json" target 256 4 1 "0.08,0.0,0.08" panel
+
+# Front-facing single-sided occluder leaves about 24.2% of the target visible.
+# JS captures both masks; Rust independently rejects target_visibility ratio.
+import_fixture panel "$WORK/panel/occluded.glb"
+mkdir -p "$WORK/panel-occluded/renders"
+run_studio panel "$WORK/panel-occluded/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":256,"samples":4,"seed":1}))' "$WORK/panel-occluded/renders")" "$WORK/panel-occluded/capture.json"
+validate_dir "$WORK/panel-occluded/renders" "$WORK/panel-occluded/capture.json" target 256 4 1 "0.08,0.0,0.08" occluded
+
+# Unused transparent ShellPaint.001 must not reject the real opaque primitive index.
+import_fixture panel "$WORK/panel/unused.glb"
+mkdir -p "$WORK/panel-unused/renders"
+run_studio panel "$WORK/panel-unused/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"shell","resolution":128,"samples":4,"seed":1}))' "$WORK/panel-unused/renders")" "$WORK/panel-unused/capture.json"
+validate_dir "$WORK/panel-unused/renders" "$WORK/panel-unused/capture.json" shell 128 4 1 "0.04,0.06,0.08" unused
+
+# Original duplicate or missing node ids are rejected before scene fidelity is considered.
+for variant in dup_id missing_id; do
+  import_fixture panel "$WORK/panel/$variant.glb"
+  mkdir -p "$WORK/panel-$variant/renders"
+  needle="repeat bk_id"
+  [ "$variant" = "missing_id" ] && needle="must have a non-empty string extras.bk_id"
+  expect_studio_error panel "$WORK/panel-$variant/renders" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"target","resolution":64,"samples":2}))' "$WORK/panel-$variant/renders")" "$needle"
+  [ -z "$(ls -A "$WORK/panel-$variant/renders")" ] || fail "$variant raw id guard wrote renders"
+done
+
+# ---------------------------------------------------------------------------
+# 7. Negative guards: stale outputs, target errors, scene/param errors
+# ---------------------------------------------------------------------------
+export STUDIO_GLB="$WORK/zero/asset.glb"
+log "7. Negative guards leave scenes and files untouched"
 NEG_MISSING="$WORK/neg-missing/renders"
 mkdir -p "$NEG_MISSING"
 expect_studio_error zero "$NEG_MISSING" "$(python3 -c 'import json,sys; print(json.dumps({"action":"capture","out_dir":sys.argv[1],"target":"absent"}))' "$NEG_MISSING")" "no MESH with bk_id"
@@ -964,5 +1312,5 @@ save_result "$WORK/inspect.json" "$WORK/zero-inspect-final.json"
 cmp -s "$WORK/zero-inspect-pre.json" "$WORK/zero-inspect-final.json" || fail "negative tests left scene modified"
 [ "$(sha256sum "$WORK/zero/asset.glb" | cut -d' ' -f1)" = "$ZERO_GLB_SHA_BEFORE" ] || fail "negative tests changed zero GLB"
 
-printf 'ok: studio capture, target mask, A/B/control, opaque-only guards, isolation and negative guards passed\n'
+printf 'ok: studio capture, target visibility/contribution, winding/culling, A/B/control, opaque-only guards, isolation and negative guards passed\n'
 printf 'sample output: staging/renders/product-closeup.png (in %s)\n' "$WORK"

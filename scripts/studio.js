@@ -9,7 +9,10 @@
 //
 // params:
 //   action: "capture" (required)
-//   out_dir: existing absolute directory for the five PNG renders (required;
+//   glb: path to the raw reopened GLB under the script.run root (required;
+//        used to verify original node ids, primitive/material references,
+//        dependency URIs, triangle winding and doubleSided culling)
+//   out_dir: existing absolute directory for the seven PNG renders (required;
 //            must be writable through script.run root for fresh-file checks)
 //   target?: non-empty string bk_id of one visible MESH part. Required when
 //            the reopened scene has more than one visible MESH; omitted only
@@ -19,11 +22,13 @@
 //   seed?: integer 0..2147483647, default 20261219 (Cycles fixed seed)
 //
 // Outputs (fresh files, existing paths fail before scene changes):
-//   product-closeup.png          source material, locked studio rig
-//   product-closeup-mask.png     white target emission / black occluders
-//   material-a.png               controlled material A on target only
-//   material-b.png               controlled material B on target only
-//   material-control.png         material A again (same-material control)
+//   product-closeup.png                  source material, locked studio rig
+//   product-closeup-mask.png             visible target / black occluders
+//   product-closeup-target-only-mask.png isolated target, same camera
+//   product-closeup-no-target.png        target hidden, same camera and light
+//   material-a.png                       controlled material A on target only
+//   material-b.png                       controlled material B on target only
+//   material-control.png                 material A again (same-material control)
 //
 // All physical lengths are metres; scene unit_settings METRIC scale_length is
 // honoured like preview.js/inspect.js. Camera, framing, world, three-point
@@ -83,13 +88,16 @@ function vecArray(value, length) {
 
 const req = (typeof params === "object" && params !== null) ? params : {};
 if (!isObj(req)) fail("params must be a JSON object with action \"capture\"");
-const ALLOWED = ["action", "out_dir", "target", "resolution", "samples", "seed"];
+const ALLOWED = ["action", "glb", "out_dir", "target", "resolution", "samples", "seed"];
 for (const key of Object.keys(req)) {
   if (!ALLOWED.includes(key)) {
     fail("unknown parameter " + JSON.stringify(key) + "; accepted: " + ALLOWED.join(", "));
   }
 }
 if (req.action !== "capture") fail("params.action must be \"capture\"");
+if (typeof req.glb !== "string" || req.glb.length === 0) {
+  fail("params.glb must be a non-empty path to the reopened GLB under the script.run root");
+}
 
 if (typeof req.out_dir !== "string" || req.out_dir.length === 0) {
   fail("params.out_dir must be a non-empty directory path");
@@ -134,6 +142,8 @@ if (req.seed !== undefined && req.seed !== null) {
 const OUTPUT_FILES = {
   primary: "product-closeup.png",
   mask: "product-closeup-mask.png",
+  target_only_mask: "product-closeup-target-only-mask.png",
+  no_target: "product-closeup-no-target.png",
   material_a: "material-a.png",
   material_b: "material-b.png",
   material_control: "material-control.png",
@@ -162,6 +172,323 @@ for (const key of Object.keys(outputPaths)) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Raw GLB contract: original node ids, dependency URIs, primitive/material
+// references, triangle counts and doubleSided flags. Nothing here trusts the
+// importer to add bk_ids, rename materials or apply backface culling.
+// ---------------------------------------------------------------------------
+function decodeUtf8(bytes) {
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      continue;
+    }
+    let cp = 0;
+    let extra = 0;
+    if ((b0 & 0xe0) === 0xc0) { cp = b0 & 0x1f; extra = 1; }
+    else if ((b0 & 0xf0) === 0xe0) { cp = b0 & 0x0f; extra = 2; }
+    else if ((b0 & 0xf8) === 0xf0) { cp = b0 & 0x07; extra = 3; }
+    else fail("GLB JSON chunk contains invalid UTF-8");
+    if (i + extra > bytes.length) fail("GLB JSON chunk contains truncated UTF-8");
+    for (let j = 0; j < extra; j++) {
+      const next = bytes[i++];
+      if ((next & 0xc0) !== 0x80) fail("GLB JSON chunk contains invalid UTF-8");
+      cp = (cp << 6) | (next & 0x3f);
+    }
+    if (cp <= 0xffff) {
+      out += String.fromCharCode(cp);
+    } else {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    }
+  }
+  return out;
+}
+
+function parseGlbContract(path) {
+  let bytes;
+  try {
+    bytes = fs.read_bytes(path);
+  } catch (err) {
+    fail("could not read params.glb " + JSON.stringify(path) + " under the script.run root: " + String(err));
+  }
+  if (!bytes || typeof bytes.length !== "number" || bytes.length < 20) {
+    fail("GLB input is shorter than its header and first chunk");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  const version = view.getUint32(4, true);
+  const total = view.getUint32(8, true);
+  if (magic !== 0x46546c67 || version !== 2 || total !== bytes.length) {
+    fail("GLB header magic, version or declared length is invalid");
+  }
+  const jsonLength = view.getUint32(12, true);
+  const jsonType = view.getUint32(16, true);
+  const jsonEnd = 20 + jsonLength;
+  if (jsonType !== 0x4e4f534a || jsonEnd > bytes.length) {
+    fail("GLB first chunk is not a complete JSON chunk");
+  }
+  let jsonBytes = bytes.subarray(20, jsonEnd);
+  while (jsonBytes.length > 0 && jsonBytes[jsonBytes.length - 1] === 0) {
+    jsonBytes = jsonBytes.subarray(0, jsonBytes.length - 1);
+  }
+  let doc;
+  try {
+    doc = JSON.parse(decodeUtf8(jsonBytes));
+  } catch (err) {
+    fail("could not parse GLB JSON chunk: " + String(err));
+  }
+  if (!isObj(doc)) fail("GLB JSON root is not an object");
+
+  for (const key of ["buffers", "images"]) {
+    if (doc[key] === undefined) continue;
+    if (!Array.isArray(doc[key])) fail("GLB " + key + " must be an array");
+    for (let index = 0; index < doc[key].length; index++) {
+      const item = doc[key][index];
+      if (!isObj(item)) fail("GLB " + key + "[" + index + "] must be an object");
+      if (Object.prototype.hasOwnProperty.call(item, "uri")) {
+        const uri = item.uri;
+        if (typeof uri !== "string" || !uri.startsWith("data:")) {
+          fail("GLB " + key + "[" + index + "] references external URI " + JSON.stringify(uri) +
+            "; external dependencies are rejected, embed resources as data URIs or GLB buffer views");
+        }
+      }
+    }
+  }
+
+  const scenes = doc.scenes;
+  if (!Array.isArray(scenes) || scenes.length === 0) fail("GLB has no scenes");
+  let activeScene = doc.scene;
+  if (activeScene === undefined || activeScene === null) activeScene = 0;
+  if (!Number.isInteger(activeScene) || activeScene < 0 || activeScene >= scenes.length) {
+    fail("GLB active scene index is invalid");
+  }
+  const sceneDef = scenes[activeScene];
+  if (!isObj(sceneDef)) fail("GLB active scene is not an object");
+  const nodes = doc.nodes;
+  if (!Array.isArray(nodes)) fail("GLB nodes are missing");
+  const roots = sceneDef.nodes === undefined ? [] : sceneDef.nodes;
+  if (!Array.isArray(roots)) fail("GLB active scene nodes must be an array");
+  const visited = new Set();
+  const activeIndices = [];
+  function visitNode(rawIndex) {
+    if (!Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= nodes.length) {
+      fail("GLB active scene references invalid node index " + JSON.stringify(rawIndex));
+    }
+    if (visited.has(rawIndex)) {
+      fail("GLB active scene reuses node " + rawIndex + "; instancing or cycles are not supported");
+    }
+    visited.add(rawIndex);
+    const node = nodes[rawIndex];
+    if (!isObj(node)) fail("GLB node " + rawIndex + " is not an object");
+    if (node.skin !== undefined && node.skin !== null) {
+      fail("GLB active node " + rawIndex + " uses skinning; cannot preserve winding and culling fidelity");
+    }
+    if (Array.isArray(node.weights) && node.weights.length > 0) {
+      fail("GLB active node " + rawIndex + " uses morph weights; cannot preserve winding and culling fidelity");
+    }
+    if (node.children !== undefined) {
+      if (!Array.isArray(node.children)) fail("GLB node " + rawIndex + " children must be an array");
+      for (const child of node.children) visitNode(child);
+    }
+    activeIndices.push(rawIndex);
+  }
+  for (const root of roots) visitNode(root);
+  activeIndices.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (doc.animations !== undefined) {
+    if (!Array.isArray(doc.animations)) fail("GLB animations must be an array");
+    for (let ai = 0; ai < doc.animations.length; ai++) {
+      const anim = doc.animations[ai];
+      if (!isObj(anim) || !Array.isArray(anim.channels)) continue;
+      for (const channel of anim.channels) {
+        const target = isObj(channel) && isObj(channel.target) ? channel.target : null;
+        if (target && Number.isInteger(target.node) && visited.has(target.node)) {
+          fail("GLB animation " + ai + " targets active node " + target.node +
+            "; static winding and transforms are required");
+        }
+      }
+    }
+  }
+
+  const meshList = doc.meshes === undefined ? [] : doc.meshes;
+  if (!Array.isArray(meshList)) fail("GLB meshes must be an array");
+  const materials = doc.materials === undefined ? [] : doc.materials;
+  if (!Array.isArray(materials)) fail("GLB materials must be an array");
+  const accessors = doc.accessors === undefined ? [] : doc.accessors;
+  if (!Array.isArray(accessors)) fail("GLB accessors must be an array");
+
+  function accessorCount(index, label) {
+    if (!Number.isInteger(index) || index < 0 || index >= accessors.length) {
+      fail("GLB " + label + " references invalid accessor " + JSON.stringify(index));
+    }
+    const accessor = accessors[index];
+    if (!isObj(accessor)) fail("GLB accessor " + index + " is not an object");
+    if (!Number.isInteger(accessor.count) || accessor.count < 0) {
+      fail("GLB accessor " + index + " has an invalid count");
+    }
+    return accessor.count;
+  }
+  function materialDoubleSided(mat, label) {
+    if (!Object.prototype.hasOwnProperty.call(mat, "doubleSided")) return false;
+    if (typeof mat.doubleSided !== "boolean") {
+      fail("GLB " + label + " doubleSided must be a boolean");
+    }
+    return mat.doubleSided;
+  }
+
+  const seenIds = new Set();
+  const contractNodes = [];
+  for (const nodeIndex of activeIndices) {
+    const node = nodes[nodeIndex];
+    const extras = isObj(node.extras) ? node.extras : null;
+    const hasId = extras !== null && Object.prototype.hasOwnProperty.call(extras, "bk_id") &&
+      extras.bk_id !== undefined && extras.bk_id !== null;
+    const hasMesh = Object.prototype.hasOwnProperty.call(node, "mesh") &&
+      node.mesh !== undefined && node.mesh !== null;
+    if (hasMesh) {
+      if (!hasId || typeof extras.bk_id !== "string" || extras.bk_id.trim().length === 0) {
+        fail("GLB active mesh node " + nodeIndex +
+          " must have a non-empty string extras.bk_id; importer-generated ids are not accepted");
+      }
+    } else if (hasId) {
+      if (typeof extras.bk_id !== "string" || extras.bk_id.trim().length === 0) {
+        fail("GLB active node " + nodeIndex + " has an invalid extras.bk_id");
+      }
+    }
+    let bkId = null;
+    if (hasId) {
+      bkId = extras.bk_id;
+      if (seenIds.has(bkId)) {
+        fail("GLB active nodes repeat bk_id " + JSON.stringify(bkId) +
+          "; unique original bk_id is required before import");
+      }
+      seenIds.add(bkId);
+    }
+    if (!hasMesh) continue;
+    const meshIndex = node.mesh;
+    if (!Number.isInteger(meshIndex) || meshIndex < 0 || meshIndex >= meshList.length) {
+      fail("GLB active node " + nodeIndex + " references invalid mesh " + JSON.stringify(meshIndex));
+    }
+    const mesh = meshList[meshIndex];
+    if (!isObj(mesh)) fail("GLB mesh " + meshIndex + " is not an object");
+    const primitives = mesh.primitives;
+    if (!Array.isArray(primitives) || primitives.length === 0) {
+      fail("GLB mesh " + meshIndex + " has no primitives");
+    }
+    const rawPrimitives = [];
+    for (let primitiveIndex = 0; primitiveIndex < primitives.length; primitiveIndex++) {
+      const primitive = primitives[primitiveIndex];
+      if (!isObj(primitive)) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex + " is not an object");
+      }
+      const mode = primitive.mode === undefined ? 4 : primitive.mode;
+      if (!Number.isInteger(mode) || mode !== 4) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex + " uses mode " +
+          JSON.stringify(mode) + "; only TRIANGLES (4) can preserve raw winding");
+      }
+      if (Array.isArray(primitive.targets) && primitive.targets.length > 0) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex +
+          " uses morph targets; cannot preserve static winding and culling fidelity");
+      }
+      if (isObj(primitive.extensions) &&
+          (primitive.extensions.KHR_draco_mesh_compression !== undefined ||
+           primitive.extensions.EXT_meshopt_compression !== undefined)) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex +
+          " uses compressed geometry; cannot verify raw winding fidelity");
+      }
+      const attributes = primitive.attributes;
+      if (!isObj(attributes) || !Number.isInteger(attributes.POSITION)) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex + " has no POSITION accessor");
+      }
+      const positionCount = accessorCount(attributes.POSITION, "primitive POSITION");
+      if (positionCount <= 0) {
+        fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex + " has no vertices");
+      }
+      let triangleCount = 0;
+      if (primitive.indices !== undefined && primitive.indices !== null) {
+        const indexCount = accessorCount(primitive.indices, "primitive indices");
+        if (indexCount < 3 || indexCount % 3 !== 0) {
+          fail("GLB primitive indices count " + indexCount + " is not divisible by 3");
+        }
+        triangleCount = indexCount / 3;
+      } else {
+        if (positionCount < 3 || positionCount % 3 !== 0) {
+          fail("GLB non-indexed POSITION count " + positionCount + " is not divisible by 3");
+        }
+        triangleCount = positionCount / 3;
+      }
+      let materialIndex = null;
+      let doubleSided = false;
+      if (primitive.material !== undefined && primitive.material !== null) {
+        if (!Number.isInteger(primitive.material) || primitive.material < 0 ||
+            primitive.material >= materials.length) {
+          fail("GLB primitive " + primitiveIndex + " on mesh " + meshIndex +
+            " references invalid material index " + JSON.stringify(primitive.material));
+        }
+        materialIndex = primitive.material;
+        const material = materials[materialIndex];
+        if (!isObj(material)) fail("GLB material " + materialIndex + " is not an object");
+        doubleSided = materialDoubleSided(material, "material " + materialIndex);
+      }
+      rawPrimitives.push({
+        primitive: primitiveIndex,
+        mode: 4,
+        material_index: materialIndex,
+        double_sided: doubleSided,
+        triangles: triangleCount,
+      });
+    }
+    const anyNamed = rawPrimitives.some((prim) => prim.material_index !== null);
+    const slots = [];
+    if (anyNamed) {
+      const slotByKey = new Map();
+      for (const primitive of rawPrimitives) {
+        const key = primitive.material_index === null ? "default" : "m:" + primitive.material_index;
+        let slotIndex = slotByKey.get(key);
+        if (slotIndex === undefined) {
+          slotIndex = slots.length;
+          slotByKey.set(key, slotIndex);
+          slots.push({
+            slot: slotIndex,
+            material_index: primitive.material_index,
+            double_sided: primitive.double_sided,
+            triangles: 0,
+          });
+        }
+        slots[slotIndex].triangles += primitive.triangles;
+        primitive.slot_index = slotIndex;
+      }
+    } else {
+      for (const primitive of rawPrimitives) primitive.slot_index = null;
+    }
+    contractNodes.push({
+      node_index: nodeIndex,
+      mesh_index: meshIndex,
+      bk_id: bkId,
+      slots: slots,
+      primitives: rawPrimitives,
+    });
+  }
+  return {
+    contract: { schema: "bk.glb.contract/1", active_scene: activeScene, nodes: contractNodes },
+    materials: materials.map((material, index) => ({
+      index: index,
+      name: isObj(material) && typeof material.name === "string" ? material.name : null,
+      double_sided: isObj(material) ? materialDoubleSided(material, "material " + index) : false,
+    })),
+  };
+}
+
+const glbSource = parseGlbContract(req.glb);
+const assetContract = glbSource.contract;
+const rawGlbMaterials = glbSource.materials;
+const assetContractById = new Map();
+for (const node of assetContract.nodes) assetContractById.set(node.bk_id, node);
+
 // Locked studio rig constants.
 const STUDIO_SCHEMA = "bk.studio.capture/1";
 const HELPER_TAG = "_bk_studio_generated";
@@ -175,8 +502,12 @@ const LIGHT_SPECS = [
 ];
 const MATERIAL_A_NAME = "BK_Studio_Material_A";
 const MATERIAL_B_NAME = "BK_Studio_Material_B";
+const MATERIAL_A_CULLED_NAME = "BK_Studio_Material_A_Culled";
+const MATERIAL_B_CULLED_NAME = "BK_Studio_Material_B_Culled";
 const MASK_TARGET_NAME = "BK_Studio_Mask_Target";
 const MASK_OCCLUDER_NAME = "BK_Studio_Mask_Occluder";
+const MASK_TARGET_CULLED_NAME = "BK_Studio_Mask_Target_Culled";
+const MASK_OCCLUDER_CULLED_NAME = "BK_Studio_Mask_Occluder_Culled";
 const MATERIAL_A_SPEC = {
   base_color: [0.72, 0.16, 0.08, 1.0],
   metallic: 0.0,
@@ -222,7 +553,10 @@ for (const light of LIGHT_SPECS) {
   preflightName(D.objects, light.name, "object");
   preflightName(D.lights, light.name, "light data");
 }
-for (const name of [MATERIAL_A_NAME, MATERIAL_B_NAME, MASK_TARGET_NAME, MASK_OCCLUDER_NAME]) {
+for (const name of [
+  MATERIAL_A_NAME, MATERIAL_B_NAME, MATERIAL_A_CULLED_NAME, MATERIAL_B_CULLED_NAME,
+  MASK_TARGET_NAME, MASK_OCCLUDER_NAME, MASK_TARGET_CULLED_NAME, MASK_OCCLUDER_CULLED_NAME,
+]) {
   preflightName(D.materials, name, "material");
 }
 
@@ -280,6 +614,145 @@ function idList(objects) {
   }
   ids.sort();
   return ids;
+}
+
+// Verify that the reopened scene preserves the raw GLB mesh identity,
+// primitive-to-slot order, triangle counts and doubleSided flags. Importer
+// generated ids, renamed/suffixed material guesses and geometry rewrites are
+// not accepted as proof.
+const objectSlotDoubleSided = new Map();
+(function verifyImportedContract() {
+  const rawNodes = assetContract.nodes;
+  if (meshes.length !== rawNodes.length) {
+    fail("reopened scene has " + meshes.length + " MESH objects but raw GLB contract has " + rawNodes.length +
+      "; importer-generated or extra meshes are not accepted");
+  }
+  const byId = new Map();
+  for (const ob of meshes) {
+    const id = objectId(ob);
+    if (id === null) {
+      fail("reopened MESH " + JSON.stringify(ob.name) +
+        " has no original bk_id; importer-generated ids are not accepted");
+    }
+    if (byId.has(id)) fail("reopened MESH objects repeat bk_id " + JSON.stringify(id));
+    byId.set(id, ob);
+  }
+  for (const rawNode of rawNodes) {
+    const ob = byId.get(rawNode.bk_id);
+    if (!ob) {
+      fail("raw GLB mesh node " + JSON.stringify(rawNode.bk_id) +
+        " is missing from the reopened scene; importer-generated ids are not accepted");
+    }
+    const rawSlots = rawNode.slots;
+    const slots = ob.material_slots;
+    if (rawSlots.length === 0) {
+      if (slots.length !== 0) {
+        fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " has " + slots.length +
+          " material slots but raw primitives reference no material");
+      }
+    } else if (slots.length !== rawSlots.length) {
+      fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " has " + slots.length +
+        " material slots but raw primitive order requires " + rawSlots.length);
+    }
+    const doubleSided = [];
+    for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
+      const rawSlot = rawSlots[slotIndex];
+      const slot = slots[slotIndex];
+      doubleSided.push(rawSlot.double_sided);
+      if (rawSlot.material_index === null) {
+        if (slot.material !== null) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " default material slot " + slotIndex +
+            " is unexpectedly bound to " + JSON.stringify(slot.material.name));
+        }
+      } else {
+        if (!slot.material) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " material slot " + slotIndex +
+            " is unassigned but raw primitive references material " + rawSlot.material_index);
+        }
+        const flag = safeMaterialProp(slot.material, "use_backface_culling");
+        if (typeof flag !== "boolean" || flag !== !rawSlot.double_sided) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " material slot " + slotIndex +
+            " backface flag " + String(flag) + " does not match raw GLB doubleSided=" +
+            rawSlot.double_sided + "; cannot preserve culling fidelity");
+        }
+      }
+    }
+    const polygons = ob.data && ob.data.polygons ? ob.data.polygons : null;
+    if (!polygons) fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " has no polygon data");
+    const polygonCounts = new Array(slots.length).fill(0);
+    for (const poly of polygons) {
+      if (Number(poly.loop_total) !== 3) {
+        fail("reopened MESH " + JSON.stringify(rawNode.bk_id) +
+          " has a non-triangle polygon; cannot preserve GLB winding and culling");
+      }
+      const materialIndex = Number(poly.material_index);
+      if (!Number.isInteger(materialIndex) || materialIndex < 0) {
+        fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " has an invalid polygon material_index");
+      }
+      if (slots.length === 0) {
+        if (materialIndex !== 0) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) +
+            " has material_index " + materialIndex + " without material slots");
+        }
+      } else {
+        if (materialIndex >= slots.length) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " polygon material_index " +
+            materialIndex + " exceeds slot count " + slots.length);
+        }
+        polygonCounts[materialIndex] += 1;
+      }
+    }
+    let expectedTriangles = 0;
+    for (const primitive of rawNode.primitives) expectedTriangles += primitive.triangles;
+    if (polygons.length !== expectedTriangles) {
+      fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " has " + polygons.length +
+        " polygons but raw GLB primitives have " + expectedTriangles +
+        " triangles; importer changed topology or winding");
+    }
+    if (slots.length > 0) {
+      for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
+        if (polygonCounts[slotIndex] !== rawSlots[slotIndex].triangles) {
+          fail("reopened MESH " + JSON.stringify(rawNode.bk_id) + " material slot " + slotIndex +
+            " has " + polygonCounts[slotIndex] + " polygons but raw primitive material index " +
+            rawSlots[slotIndex].material_index + " has " + rawSlots[slotIndex].triangles + " triangles");
+        }
+      }
+    }
+    objectSlotDoubleSided.set(ob, doubleSided);
+  }
+})();
+
+function rawNodeFor(ob) {
+  const id = objectId(ob);
+  return id === null ? null : (assetContractById.get(id) || null);
+}
+
+function slotDoubleSidedFor(ob, slotIndex) {
+  const flags = objectSlotDoubleSided.get(ob);
+  if (!flags || flags.length === 0) return false;
+  return !!flags[slotIndex];
+}
+
+function rawSlotFor(ob, slotIndex) {
+  const rawNode = rawNodeFor(ob);
+  if (!rawNode) return null;
+  if (rawNode.slots.length === 0) {
+    return { slot: null, material_index: null, double_sided: false, default_surface: true };
+  }
+  const rawSlot = rawNode.slots[slotIndex];
+  if (!rawSlot) return null;
+  return {
+    slot: rawSlot.slot,
+    material_index: rawSlot.material_index,
+    double_sided: rawSlot.double_sided,
+    default_surface: rawSlot.material_index === null,
+  };
+}
+
+function rawMaterialName(index) {
+  if (index === null || index === undefined) return null;
+  const mat = rawGlbMaterials[index];
+  return mat ? mat.name : null;
 }
 
 let targetOb = null;
@@ -540,6 +1013,24 @@ function inspectMaterialOpacity(mat) {
   return detail;
 }
 
+function rawMaterialFields(ob, slotIndex) {
+  const raw = rawSlotFor(ob, slotIndex);
+  if (!raw) {
+    return {
+      raw_material_index: null,
+      raw_material_name: null,
+      double_sided: false,
+      default_surface: true,
+    };
+  }
+  return {
+    raw_material_index: raw.material_index,
+    raw_material_name: rawMaterialName(raw.material_index),
+    double_sided: raw.double_sided,
+    default_surface: raw.material_index === null,
+  };
+}
+
 const opacityFindings = [];
 let visibleMaterialsChecked = 0;
 for (const ob of visibleMeshes) {
@@ -550,6 +1041,7 @@ for (const ob of visibleMeshes) {
       object: ob.name,
       object_id: objectId(ob),
       material_index: index,
+      ...rawMaterialFields(ob, index),
       ...detail,
     });
     if (!detail.opaque) {
@@ -566,7 +1058,7 @@ function usedMaterialReport(ob) {
   const out = [];
   for (const index of usedMaterialIndices(ob)) {
     const detail = inspectMaterialOpacity(materialForSlotIndex(ob, index));
-    out.push({ material_index: index, ...detail });
+    out.push({ material_index: index, ...rawMaterialFields(ob, index), ...detail });
   }
   return out;
 }
@@ -694,6 +1186,44 @@ const cameraRotation = Matrix([
   [right[2], up[2], viewDir[2]],
 ]).to_euler("XYZ").toArray();
 
+// Reject a single-sided target that has no camera-facing triangle under the raw
+// GLB doubleSided/winding contract before any render file can be written.
+function targetHasCameraFacingTriangle() {
+  const mw = targetOb.matrix_world;
+  const vertices = targetOb.data.vertices;
+  const worldVertex = (index) => {
+    const co = vertices[index].co;
+    return [
+      mw[0][0] * co[0] + mw[0][1] * co[1] + mw[0][2] * co[2] + mw[0][3],
+      mw[1][0] * co[0] + mw[1][1] * co[1] + mw[1][2] * co[2] + mw[1][3],
+      mw[2][0] * co[0] + mw[2][1] * co[1] + mw[2][2] * co[2] + mw[2][3],
+    ];
+  };
+  for (const poly of targetOb.data.polygons) {
+    const materialIndex = Number(poly.material_index);
+    if (slotDoubleSidedFor(targetOb, materialIndex)) return true;
+    const a = worldVertex(poly.vertices[0]);
+    const b = worldVertex(poly.vertices[1]);
+    const c = worldVertex(poly.vertices[2]);
+    const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const normal = cross(ab, ac);
+    const center = [(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3];
+    const toCamera = [
+      cameraLocationBu[0] - center[0],
+      cameraLocationBu[1] - center[1],
+      cameraLocationBu[2] - center[2],
+    ];
+    const facing = normal[0] * toCamera[0] + normal[1] * toCamera[1] + normal[2] * toCamera[2];
+    if (facing > 1e-12) return true;
+  }
+  return false;
+}
+if (!targetHasCameraFacingTriangle()) {
+  fail("target MESH " + JSON.stringify(targetId) +
+    " has no camera-facing triangles under raw GLB winding and doubleSided; backface culling leaves the target blank");
+}
+
 function tag(block) {
   block[HELPER_TAG] = HELPER_TAG_VALUE;
   return block;
@@ -818,6 +1348,56 @@ if (sc.display_settings) setChecked(sc.display_settings, "display_device", LOCKE
 setChecked(sc, "frame_current", 1);
 C.view_layer.update();
 
+const culledMaterialCache = new Map();
+const DEFAULT_SURFACE_KEY = "__bk_studio_default_surface__";
+
+function wrapBackfaceTransparentMix(nt, label) {
+  const outputs = Array.from(nt.nodes).filter((node) => String(node.type) === "OUTPUT_MATERIAL");
+  if (outputs.length !== 1) {
+    fail(label + " has " + outputs.length + " Material Output nodes; cannot preserve backface culling");
+  }
+  const out = outputs[0];
+  const surfaceLinks = Array.from(nt.links).filter((link) =>
+    String(link.to_node.name) === String(out.name) && String(link.to_socket.name) === "Surface");
+  if (surfaceLinks.length !== 1) {
+    fail(label + " Material Output has " + surfaceLinks.length + " Surface links; cannot preserve backface culling");
+  }
+  const sourceNode = surfaceLinks[0].from_node;
+  const sourceOutName = String(surfaceLinks[0].from_socket.name);
+  const sourceOutIndex = Number(surfaceLinks[0].from_socket.index);
+  nt.links.remove(surfaceLinks[0]);
+  const geom = nt.nodes.new("ShaderNodeNewGeometry");
+  const transparent = nt.nodes.new("ShaderNodeBsdfTransparent");
+  const mix = nt.nodes.new("ShaderNodeMixShader");
+  let sourceSocket = sourceOutName ? sourceNode.outputs.get(sourceOutName) : null;
+  if (!sourceSocket) sourceSocket = sourceNode.outputs[sourceOutIndex];
+  if (!sourceSocket) fail(label + " source output socket disappeared during culling setup");
+  nt.links.new(sourceSocket, mix.inputs[1]);
+  nt.links.new(transparent.outputs.get("BSDF") || transparent.outputs[0], mix.inputs[2]);
+  nt.links.new(geom.outputs.get("Backfacing"), mix.inputs[0]);
+  nt.links.new(mix.outputs[0], out.inputs.get("Surface"));
+}
+
+function backfaceCulledCopy(sourceMaterial, explicitName) {
+  const key = sourceMaterial === null || sourceMaterial === undefined ? DEFAULT_SURFACE_KEY : sourceMaterial;
+  if (culledMaterialCache.has(key)) return culledMaterialCache.get(key);
+  let copy;
+  if (sourceMaterial === null || sourceMaterial === undefined) {
+    copy = tag(D.materials.new(explicitName || "BK_Studio_Default_Culled"));
+    copy.use_nodes = true;
+    helperMaterials.push(copy);
+  } else {
+    copy = sourceMaterial.copy();
+    copy.name = explicitName || (String(sourceMaterial.name) + "_Culled");
+    tag(copy);
+    helperMaterials.push(copy);
+  }
+  if (!copy.node_tree) fail("cannot create backface-culling material copy without a node_tree");
+  wrapBackfaceTransparentMix(copy.node_tree, JSON.stringify(String(copy.name)));
+  culledMaterialCache.set(key, copy);
+  return copy;
+}
+
 function makePrincipledMaterial(name, spec) {
   const mat = tag(D.materials.new(name));
   mat.use_nodes = true;
@@ -851,7 +1431,7 @@ function makePrincipledMaterial(name, spec) {
   };
 }
 
-function makeEmissionMaterial(name, color, strength) {
+function makeEmissionMaterial(name, color, strength, culled) {
   const mat = tag(D.materials.new(name));
   mat.use_nodes = true;
   const nt = mat.node_tree;
@@ -860,13 +1440,31 @@ function makeEmissionMaterial(name, color, strength) {
   const em = nt.nodes.new("ShaderNodeEmission");
   em.inputs.get("Color").default_value = [color[0], color[1], color[2], 1.0];
   em.inputs.get("Strength").default_value = strength;
-  nt.links.new(em.outputs.get("Emission"), out.inputs.get("Surface"));
+  if (!culled) {
+    nt.links.new(em.outputs.get("Emission"), out.inputs.get("Surface"));
+  } else {
+    const geom = nt.nodes.new("ShaderNodeNewGeometry");
+    const transparent = nt.nodes.new("ShaderNodeBsdfTransparent");
+    const mix = nt.nodes.new("ShaderNodeMixShader");
+    nt.links.new(em.outputs.get("Emission"), mix.inputs[1]);
+    nt.links.new(transparent.outputs.get("BSDF") || transparent.outputs[0], mix.inputs[2]);
+    nt.links.new(geom.outputs.get("Backfacing"), mix.inputs[0]);
+    nt.links.new(mix.outputs[0], out.inputs.get("Surface"));
+  }
   helperMaterials.push(mat);
   return mat;
 }
 
 const materialA = makePrincipledMaterial(MATERIAL_A_NAME, MATERIAL_A_SPEC);
 const materialB = makePrincipledMaterial(MATERIAL_B_NAME, MATERIAL_B_SPEC);
+materialA.culledMaterial = backfaceCulledCopy(materialA.material, MATERIAL_A_CULLED_NAME);
+materialB.culledMaterial = backfaceCulledCopy(materialB.material, MATERIAL_B_CULLED_NAME);
+materialA.info.culled_name = MATERIAL_A_CULLED_NAME;
+materialB.info.culled_name = MATERIAL_B_CULLED_NAME;
+const maskTargetMat = makeEmissionMaterial(MASK_TARGET_NAME, [1.0, 1.0, 1.0], 1.0, false);
+const maskTargetCulledMat = makeEmissionMaterial(MASK_TARGET_CULLED_NAME, [1.0, 1.0, 1.0], 1.0, true);
+const maskOccluderMat = makeEmissionMaterial(MASK_OCCLUDER_NAME, [0.0, 0.0, 0.0], 0.0, false);
+const maskOccluderCulledMat = makeEmissionMaterial(MASK_OCCLUDER_CULLED_NAME, [0.0, 0.0, 0.0], 0.0, true);
 
 function captureLocked() {
   C.view_layer.update();
@@ -967,7 +1565,8 @@ function captureLocked() {
   };
 }
 
-async function renderLocked(path, label) {
+async function renderLocked(path, label, options) {
+  const allowBlank = !!(options && options.allowBlank);
   const reply = await ba.render.frame({
     path: path,
     camera: CAMERA_NAME,
@@ -984,7 +1583,7 @@ async function renderLocked(path, label) {
     fail("render " + label + " returned " + String(reply.width) + "x" + String(reply.height) + ", expected " + resolution + "x" + resolution);
   }
   if (reply.samples !== samples) fail("render " + label + " used " + String(reply.samples) + " samples, expected " + samples);
-  if (!reply.stats || reply.stats.is_blank !== false) {
+  if (!allowBlank && (!reply.stats || reply.stats.is_blank !== false)) {
     fail("render " + label + " reported blank or missing stats");
   }
   if (!fs.exists(path)) fail("render " + label + " did not create " + path);
@@ -1000,17 +1599,17 @@ async function renderLocked(path, label) {
   };
 }
 
-function setTargetMaterial(mat) {
+function setTargetMaterial(matPlain, matCulled) {
   if (targetOb.material_slots.length === 0) {
     const copied = targetOb.data.copy();
     copiedMeshes.push(copied);
     targetOb.data = copied;
-    targetOb.data.materials.append(mat);
+    targetOb.data.materials.append(matCulled);
   }
   for (let i = 0; i < targetOb.material_slots.length; i++) {
     const slot = targetOb.material_slots[i];
     slot.link = "OBJECT";
-    slot.material = mat;
+    slot.material = slotDoubleSidedFor(targetOb, i) ? matPlain : matCulled;
   }
 }
 
@@ -1026,34 +1625,79 @@ function restoreTargetBaseline() {
   }
 }
 
-function applyObjectOverride(ob, mat) {
-  if (ob.material_slots.length > 0) {
-    const saved = [];
-    for (let i = 0; i < ob.material_slots.length; i++) {
-      const slot = ob.material_slots[i];
-      saved.push({ slot: slot, link: String(slot.link), material: slot.material });
-      slot.link = "OBJECT";
-      slot.material = mat;
-    }
-    return { kind: "slots", ob: ob, saved: saved };
+function applySourceCulling(ob) {
+  if (ob.material_slots.length === 0) {
+    const originalData = ob.data;
+    const copied = originalData.copy();
+    copiedMeshes.push(copied);
+    ob.data = copied;
+    ob.data.materials.append(backfaceCulledCopy(null, "BK_Studio_Default_Culled"));
+    return { kind: "data", ob: ob, originalData: originalData };
   }
-  const originalData = ob.data;
-  const copied = originalData.copy();
-  copiedMeshes.push(copied);
-  ob.data = copied;
-  ob.data.materials.append(mat);
-  return { kind: "data", ob: ob, originalData: originalData };
+  let needsCulling = false;
+  for (let i = 0; i < ob.material_slots.length; i++) {
+    if (!slotDoubleSidedFor(ob, i)) {
+      needsCulling = true;
+      break;
+    }
+  }
+  if (!needsCulling) return { kind: "none", ob: ob };
+  const saved = [];
+  for (let i = 0; i < ob.material_slots.length; i++) {
+    const slot = ob.material_slots[i];
+    const originalMaterial = slot.material;
+    saved.push({ slot: slot, link: String(slot.link), material: originalMaterial });
+    slot.link = "OBJECT";
+    slot.material = slotDoubleSidedFor(ob, i)
+      ? originalMaterial
+      : backfaceCulledCopy(originalMaterial);
+  }
+  return { kind: "slots", ob: ob, saved: saved };
+}
+
+function applyEmissionOverride(ob, role) {
+  const plain = role === "target" ? maskTargetMat : maskOccluderMat;
+  const culled = role === "target" ? maskTargetCulledMat : maskOccluderCulledMat;
+  if (ob.material_slots.length === 0) {
+    const originalData = ob.data;
+    const copied = originalData.copy();
+    copiedMeshes.push(copied);
+    ob.data = copied;
+    ob.data.materials.append(culled);
+    return { kind: "data", ob: ob, originalData: originalData };
+  }
+  const saved = [];
+  for (let i = 0; i < ob.material_slots.length; i++) {
+    const slot = ob.material_slots[i];
+    saved.push({ slot: slot, link: String(slot.link), material: slot.material });
+    slot.link = "OBJECT";
+    slot.material = slotDoubleSidedFor(ob, i) ? plain : culled;
+  }
+  return { kind: "slots", ob: ob, saved: saved };
 }
 
 function restoreObjectOverride(state) {
+  if (!state || state.kind === "none") return;
   if (state.kind === "slots") {
     for (const saved of state.saved) {
       saved.slot.link = saved.link;
       saved.slot.material = saved.material;
     }
-  } else {
+  } else if (state.kind === "data") {
     state.ob.data = state.originalData;
   }
+}
+
+function sameMaskLock(a, b) {
+  return JSON.stringify(a.camera) === JSON.stringify(b.camera) &&
+    JSON.stringify(a.color_management) === JSON.stringify(b.color_management) &&
+    JSON.stringify(a.target) === JSON.stringify(b.target) &&
+    a.render.seed === b.render.seed &&
+    a.render.samples === b.render.samples &&
+    a.render.resolution_x === b.render.resolution_x &&
+    a.render.resolution_y === b.render.resolution_y &&
+    a.render.engine === b.render.engine &&
+    a.render.device === b.render.device;
 }
 
 const variants = [];
@@ -1068,7 +1712,10 @@ function recordVariant(name, materialInfo, path, render, locked) {
   });
 }
 
-// Primary: reopened GLB source material.
+// Primary: reopened GLB source material with raw-primitive doubleSided culling.
+const sourceCullStates = new Map();
+for (const ob of visibleMeshes) sourceCullStates.set(ob, applySourceCulling(ob));
+C.view_layer.update();
 const primaryLock = captureLocked();
 const primaryRender = await renderLocked(outputPaths.primary, "primary");
 recordVariant("primary", {
@@ -1076,38 +1723,44 @@ recordVariant("primary", {
   name: baselineTargetSlots.slots.length > 0 ? (baselineTargetSlots.slots[0].material || "unassigned") : "unassigned",
   slots: baselineTargetSlots.slots,
 }, outputPaths.primary, primaryRender, primaryLock);
+restoreObjectOverride(sourceCullStates.get(targetOb));
+sourceCullStates.delete(targetOb);
+C.view_layer.update();
 
 // Controlled material A.
-setTargetMaterial(materialA.material);
+setTargetMaterial(materialA.material, materialA.culledMaterial);
 const lockA = captureLocked();
 const renderA = await renderLocked(outputPaths.material_a, "material_a");
 recordVariant("material_a", {
   mode: "controlled",
   name: materialA.info.name,
+  culled_name: materialA.info.culled_name,
   spec: materialA.info.spec,
 }, outputPaths.material_a, renderA, lockA);
 
 // Controlled material B.
-setTargetMaterial(materialB.material);
+setTargetMaterial(materialB.material, materialB.culledMaterial);
 const lockB = captureLocked();
 const renderB = await renderLocked(outputPaths.material_b, "material_b");
 recordVariant("material_b", {
   mode: "controlled",
   name: materialB.info.name,
+  culled_name: materialB.info.culled_name,
   spec: materialB.info.spec,
 }, outputPaths.material_b, renderB, lockB);
 
 // Same-material control: material A again after B.
-setTargetMaterial(materialA.material);
+setTargetMaterial(materialA.material, materialA.culledMaterial);
 const lockControl = captureLocked();
 const renderControl = await renderLocked(outputPaths.material_control, "material_control");
 recordVariant("material_control", {
   mode: "controlled_control",
   name: materialA.info.name,
+  culled_name: materialA.info.culled_name,
   spec: materialA.info.spec,
 }, outputPaths.material_control, renderControl, lockControl);
 
-// Restore target material baseline before target-mask pass.
+// Restore target material baseline before target-mask passes.
 restoreTargetBaseline();
 const restoredSlots = slotSnapshot(targetOb);
 if (JSON.stringify(restoredSlots.slots) !== JSON.stringify(baselineTargetSlots.slots) ||
@@ -1119,11 +1772,12 @@ const lockStrings = [primaryLock, lockA, lockB, lockControl].map((v) => JSON.str
 const lockedIdentical = lockStrings.every((v) => v === lockStrings[0]);
 if (!lockedIdentical) fail("locked studio parameters changed between material variants");
 
-// Target visibility mask: white emission on target, black emission on all other
-// visible MESH parts, black world, lights hidden. Camera/render/seed unchanged.
-const maskTargetMat = makeEmissionMaterial(MASK_TARGET_NAME, [1.0, 1.0, 1.0], 1.0);
-const maskOccluderMat = makeEmissionMaterial(MASK_OCCLUDER_NAME, [0.0, 0.0, 0.0], 0.0);
-const savedWorldColor = worldBg.inputs.get("Color").default_value;
+// Target visibility mask: white target emission, black occluder emission,
+// per-slot culling from raw doubleSided, black world, lights hidden.
+const savedWorldColorRaw = worldBg.inputs.get("Color").default_value;
+const savedWorldColor = [
+  savedWorldColorRaw[0], savedWorldColorRaw[1], savedWorldColorRaw[2], savedWorldColorRaw[3],
+];
 const savedWorldStrength = worldBg.inputs.get("Strength").default_value;
 const savedLightVisibility = studioLights.map((lo) => ({ ob: lo, hide_render: !!lo.hide_render }));
 worldBg.inputs.get("Color").default_value = [0.0, 0.0, 0.0, 1.0];
@@ -1131,7 +1785,10 @@ worldBg.inputs.get("Strength").default_value = 0.0;
 for (const lo of studioLights) lo.hide_render = true;
 const maskStates = [];
 for (const ob of visibleMeshes) {
-  maskStates.push({ ob: ob, state: applyObjectOverride(ob, ob === targetOb ? maskTargetMat : maskOccluderMat) });
+  maskStates.push({
+    ob: ob,
+    state: applyEmissionOverride(ob, ob === targetOb ? "target" : "occluder"),
+  });
 }
 C.view_layer.update();
 const maskLock = captureLocked();
@@ -1139,26 +1796,60 @@ const maskRender = await renderLocked(outputPaths.mask, "target_mask");
 for (let i = maskStates.length - 1; i >= 0; i--) {
   restoreObjectOverride(maskStates[i].state);
 }
-worldBg.inputs.get("Color").default_value = [savedWorldColor[0], savedWorldColor[1], savedWorldColor[2], savedWorldColor[3]];
+C.view_layer.update();
+
+// Isolated target mask: identical locked camera and emission setup, with all
+// non-target visible meshes hidden to measure the full unoccluded silhouette.
+const targetOnlyHiddenStates = [];
+for (const ob of visibleMeshes) {
+  if (ob === targetOb) continue;
+  targetOnlyHiddenStates.push({ ob: ob, hide: !!ob.hide_render });
+  ob.hide_render = true;
+}
+const targetOnlyState = applyEmissionOverride(targetOb, "target");
+C.view_layer.update();
+const targetOnlyMaskLock = captureLocked();
+const targetOnlyMaskRender = await renderLocked(outputPaths.target_only_mask, "target_only_mask");
+restoreObjectOverride(targetOnlyState);
+for (let i = targetOnlyHiddenStates.length - 1; i >= 0; i--) {
+  targetOnlyHiddenStates[i].ob.hide_render = targetOnlyHiddenStates[i].hide;
+}
+worldBg.inputs.get("Color").default_value = [
+  savedWorldColor[0], savedWorldColor[1], savedWorldColor[2], savedWorldColor[3],
+];
 worldBg.inputs.get("Strength").default_value = savedWorldStrength;
 for (const saved of savedLightVisibility) saved.ob.hide_render = saved.hide_render;
 C.view_layer.update();
 
-if (JSON.stringify(maskLock.camera) !== JSON.stringify(primaryLock.camera) ||
-    JSON.stringify(maskLock.color_management) !== JSON.stringify(primaryLock.color_management) ||
-    maskLock.render.seed !== primaryLock.render.seed ||
-    maskLock.render.samples !== primaryLock.render.samples ||
-    maskLock.render.resolution_x !== primaryLock.render.resolution_x ||
-    maskLock.render.resolution_y !== primaryLock.render.resolution_y ||
-    maskLock.render.engine !== primaryLock.render.engine ||
-    maskLock.render.device !== primaryLock.render.device) {
+if (!sameMaskLock(maskLock, primaryLock)) {
   fail("target mask changed locked camera or render parameters");
 }
+if (!sameMaskLock(targetOnlyMaskLock, primaryLock)) {
+  fail("target-only mask changed locked camera or render parameters");
+}
+
+// Target-removed reference: same locked camera, lights, world and occluder
+// culling, with the target hidden. This reference may legitimately be flat.
+const targetWasHidden = !!targetOb.hide_render;
+targetOb.hide_render = true;
+C.view_layer.update();
+const noTargetLock = captureLocked();
+const noTargetRender = await renderLocked(outputPaths.no_target, "no_target_reference", { allowBlank: true });
+targetOb.hide_render = targetWasHidden;
+C.view_layer.update();
+if (JSON.stringify(noTargetLock) !== JSON.stringify(primaryLock)) {
+  fail("target-removed reference changed locked camera, light or render parameters");
+}
+
+// Restore source culling overrides for non-target visible meshes.
+for (const [, state] of sourceCullStates) restoreObjectOverride(state);
+sourceCullStates.clear();
+C.view_layer.update();
 
 const finalTargetSlots = slotSnapshot(targetOb);
 if (JSON.stringify(finalTargetSlots.slots) !== JSON.stringify(baselineTargetSlots.slots) ||
     JSON.stringify(finalTargetSlots.data_materials) !== JSON.stringify(baselineTargetSlots.data_materials)) {
-  fail("target materials are not at baseline after mask pass");
+  fail("target materials are not at baseline after mask passes");
 }
 
 // Restore original scene state and remove all studio helpers.
@@ -1197,7 +1888,10 @@ const helperNamesRemain = [];
 for (const name of [CAMERA_NAME, WORLD_NAME].concat(LIGHT_SPECS.map((l) => l.name))) {
   if (D.objects.get(name)) helperNamesRemain.push(name);
 }
-for (const name of [MATERIAL_A_NAME, MATERIAL_B_NAME, MASK_TARGET_NAME, MASK_OCCLUDER_NAME]) {
+for (const name of [
+  MATERIAL_A_NAME, MATERIAL_B_NAME, MATERIAL_A_CULLED_NAME, MATERIAL_B_CULLED_NAME,
+  MASK_TARGET_NAME, MASK_OCCLUDER_NAME, MASK_TARGET_CULLED_NAME, MASK_OCCLUDER_CULLED_NAME,
+]) {
   if (D.materials.get(name)) helperNamesRemain.push(name);
 }
 if (D.worlds.get(WORLD_NAME)) helperNamesRemain.push(WORLD_NAME);
@@ -1233,6 +1927,7 @@ const cleanup = {
   source_lights_restored: true,
   scene_camera_world_restored: true,
   render_settings_restored: true,
+  backface_culling_restored: true,
   helpers_removed: true,
   original_objects: originalObjectNames.length,
   final_objects: finalObjectNames.length,
@@ -1242,6 +1937,13 @@ return {
   schema: STUDIO_SCHEMA,
   action: "capture",
   out_dir: outDir,
+  asset_contract: assetContract,
+  culling: {
+    policy: "raw_primitive_double_sided_default_false",
+    method: "backfacing_transparent_mix",
+    importer_slot_mapping_verified: true,
+    primary_a_b_control_and_masks_consistent: true,
+  },
   target: {
     id: targetId,
     name: targetOb.name,
@@ -1301,7 +2003,12 @@ return {
     },
     a: materialA.info,
     b: materialB.info,
-    mask: { target: MASK_TARGET_NAME, occluder: MASK_OCCLUDER_NAME },
+    mask: {
+      target: MASK_TARGET_NAME,
+      target_culled: MASK_TARGET_CULLED_NAME,
+      occluder: MASK_OCCLUDER_NAME,
+      occluder_culled: MASK_OCCLUDER_CULLED_NAME,
+    },
   },
   variants: variants,
   locked_identical: lockedIdentical,
@@ -1309,7 +2016,19 @@ return {
     path: outputPaths.mask,
     locked: maskLock,
     render: maskRender,
-    note: "white emission target, black emission occluders, black world, lights hidden",
+    note: "white target emission, black occluder emission, raw doubleSided culling, black world, lights hidden",
+  },
+  target_only_mask: {
+    path: outputPaths.target_only_mask,
+    locked: targetOnlyMaskLock,
+    render: targetOnlyMaskRender,
+    note: "isolated target white emission, non-target meshes hidden, raw doubleSided culling, same camera, black world, lights hidden",
+  },
+  no_target: {
+    path: outputPaths.no_target,
+    locked: noTargetLock,
+    render: noTargetRender,
+    note: "target hidden, source materials and raw doubleSided culling on other meshes, same camera, locked lights and world",
   },
   cleanup: cleanup,
 };

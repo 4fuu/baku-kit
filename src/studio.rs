@@ -32,8 +32,8 @@ use crate::runtime::commands;
 use crate::runtime::protocol::{
     BkError, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_STATE, EXPECTED_BA_VERSION,
 };
-use crate::runtime::{Config, io_error, resolve_existing_path, resolve_output_path};
-use serde_json::{Map, Value, json};
+use crate::runtime::{io_error, resolve_existing_path, resolve_output_path, Config};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -55,10 +55,14 @@ const MAX_SEED: u64 = 2147483647;
 const FOREGROUND_THRESHOLD: i32 = 8;
 const MASK_LUMA_THRESHOLD: f64 = 0.5;
 const DILATE_RADIUS: i32 = 3;
+const MIN_VISIBLE_TARGET_FRACTION: f64 = 0.5;
+const LUMINANCE_VARIANCE_DIAGNOSTIC: f64 = 0.005;
 
-const OUTPUT_FILES: [(&str, &str); 6] = [
+const OUTPUT_FILES: [(&str, &str); 8] = [
     ("primary", "product-closeup.png"),
     ("mask", "product-closeup-mask.png"),
+    ("target_only_mask", "product-closeup-target-only-mask.png"),
+    ("no_target", "product-closeup-no-target.png"),
     ("material_a", "material-a.png"),
     ("material_b", "material-b.png"),
     ("material_control", "material-control.png"),
@@ -165,14 +169,577 @@ fn parse_glb_json(bytes: &[u8]) -> Result<Value, BkError> {
     })
 }
 
-fn strip_numeric_suffix(name: &str) -> &str {
-    if let Some((base, suffix)) = name.rsplit_once('.') {
-        if !base.is_empty() && suffix.len() == 3 && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return base;
+fn validate_glb_dependencies(doc: &Value, glb: &Path) -> Result<(), BkError> {
+    for key in ["buffers", "images"] {
+        let Some(value) = doc.get(key) else {
+            continue;
+        };
+        let Some(items) = value.as_array() else {
+            return Err(verification_error(
+                "INVALID_GLB",
+                format!("GLB {key} must be an array"),
+            ));
+        };
+        for (index, item) in items.iter().enumerate() {
+            let Some(object) = item.as_object() else {
+                return Err(verification_error(
+                    "INVALID_GLB",
+                    format!("GLB {key}[{index}] must be an object"),
+                ));
+            };
+            if let Some(uri) = object.get("uri") {
+                let Some(text) = uri.as_str() else {
+                    return Err(verification_error(
+                        "EXTERNAL_URI",
+                        format!(
+                            "GLB {key}[{index}] has a non-string uri; external dependencies are rejected"
+                        ),
+                    )
+                    .details(json!({ "kind": key, "index": index })));
+                };
+                if !text.starts_with("data:") {
+                    return Err(verification_error(
+                        "EXTERNAL_URI",
+                        format!(
+                            "GLB {key}[{index}] references external URI {text:?}; external dependencies are rejected, embed resources as data URIs or GLB buffer views"
+                        ),
+                    )
+                    .details(json!({
+                        "kind": key,
+                        "index": index,
+                        "file": glb.display().to_string(),
+                    })));
+                }
+            }
         }
     }
-    name
+    Ok(())
+}
+
+fn glb_accessor_count(accessors: &[Value], index: u64, context: &str) -> Result<u64, BkError> {
+    let index_usize = usize::try_from(index).map_err(|_| {
+        verification_error(
+            "INVALID_GLB",
+            format!("GLB {context} references invalid accessor {index}"),
+        )
+    })?;
+    let accessor = accessors.get(index_usize).ok_or_else(|| {
+        verification_error(
+            "INVALID_GLB",
+            format!("GLB {context} references invalid accessor {index}"),
+        )
+    })?;
+    if !accessor.is_object() {
+        return Err(verification_error(
+            "INVALID_GLB",
+            format!("GLB accessor {index} is not an object"),
+        ));
+    }
+    accessor
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            verification_error(
+                "INVALID_GLB",
+                format!("GLB accessor {index} has an invalid count"),
+            )
+        })
+}
+
+fn visit_active_node(
+    nodes: &[Value],
+    raw_index: u64,
+    visited: &mut HashSet<usize>,
+    active: &mut Vec<usize>,
+) -> Result<(), BkError> {
+    let index = usize::try_from(raw_index).map_err(|_| {
+        verification_error(
+            "INVALID_GLB",
+            format!("GLB active scene references invalid node index {raw_index}"),
+        )
+    })?;
+    let node = nodes.get(index).ok_or_else(|| {
+        verification_error(
+            "INVALID_GLB",
+            format!("GLB active scene references invalid node index {raw_index}"),
+        )
+    })?;
+    if !visited.insert(index) {
+        return Err(verification_error(
+            "UNSUPPORTED_GLB",
+            format!(
+                "GLB active scene reuses node {raw_index}; instancing or cycles are not supported"
+            ),
+        ));
+    }
+    if !node.is_object() {
+        return Err(verification_error(
+            "INVALID_GLB",
+            format!("GLB node {raw_index} is not an object"),
+        ));
+    }
+    if node.get("skin").is_some_and(|value| !value.is_null()) {
+        return Err(verification_error(
+            "UNSUPPORTED_GLB",
+            format!(
+                "GLB active node {raw_index} uses skinning; cannot preserve winding and culling fidelity"
+            ),
+        ));
+    }
+    if node
+        .get("weights")
+        .and_then(Value::as_array)
+        .is_some_and(|weights| !weights.is_empty())
+    {
+        return Err(verification_error(
+            "UNSUPPORTED_GLB",
+            format!(
+                "GLB active node {raw_index} uses morph weights; cannot preserve winding and culling fidelity"
+            ),
+        ));
+    }
+    if let Some(children) = node.get("children") {
+        let Some(children) = children.as_array() else {
+            return Err(verification_error(
+                "INVALID_GLB",
+                format!("GLB node {raw_index} children must be an array"),
+            ));
+        };
+        for child in children {
+            let child_index = child.as_u64().ok_or_else(|| {
+                verification_error(
+                    "INVALID_GLB",
+                    format!("GLB node {raw_index} has an invalid child node index {child}"),
+                )
+            })?;
+            visit_active_node(nodes, child_index, visited, active)?;
+        }
+    }
+    active.push(index);
+    Ok(())
+}
+
+struct RawPrimitive {
+    primitive: usize,
+    material_index: Option<u64>,
+    double_sided: bool,
+    triangles: u64,
+}
+
+struct RawSlot {
+    material_index: Option<u64>,
+    double_sided: bool,
+    triangles: u64,
+}
+
+/// Parse the raw GLB JSON and validate active-scene ids, dependencies and
+/// primitive/material references before the importer can sanitize anything.
+/// Returns `(document, contract)` where the contract is compared with the
+/// capture returned by `scripts/studio.js`.
+fn validate_glb_source(bytes: &[u8], glb: &Path) -> Result<(Value, Value), BkError> {
+    let document = parse_glb_json(bytes)?;
+    validate_glb_dependencies(&document, glb)?;
+
+    let scenes = document
+        .get("scenes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| verification_error("INVALID_GLB", "GLB has no scenes"))?;
+    if scenes.is_empty() {
+        return Err(verification_error("INVALID_GLB", "GLB has no scenes"));
+    }
+    let active_scene_index = match document.get("scene") {
+        None | Some(Value::Null) => 0u64,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            verification_error("INVALID_GLB", "GLB active scene index is invalid")
+        })?,
+    };
+    if active_scene_index as usize >= scenes.len() {
+        return Err(verification_error(
+            "INVALID_GLB",
+            "GLB active scene index is invalid",
+        ));
+    }
+    let scene = scenes[active_scene_index as usize]
+        .as_object()
+        .ok_or_else(|| verification_error("INVALID_GLB", "GLB active scene is not an object"))?;
+    let nodes = document
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| verification_error("INVALID_GLB", "GLB nodes are missing"))?;
+    let roots = match scene.get("nodes") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| {
+                verification_error("INVALID_GLB", "GLB active scene nodes must be an array")
+            })?
+            .clone(),
+    };
+    let mut visited = HashSet::new();
+    let mut active_indices = Vec::new();
+    for root in &roots {
+        let root_index = root.as_u64().ok_or_else(|| {
+            verification_error(
+                "INVALID_GLB",
+                format!("GLB active scene references invalid node index {root}"),
+            )
+        })?;
+        visit_active_node(nodes, root_index, &mut visited, &mut active_indices)?;
+    }
+    active_indices.sort_unstable();
+
+    if let Some(animations) = document.get("animations") {
+        let animations = animations
+            .as_array()
+            .ok_or_else(|| verification_error("INVALID_GLB", "GLB animations must be an array"))?;
+        for (animation_index, animation) in animations.iter().enumerate() {
+            let Some(channels) = animation.get("channels").and_then(Value::as_array) else {
+                continue;
+            };
+            for channel in channels {
+                let Some(target_node) = channel
+                    .get("target")
+                    .and_then(|target| target.get("node"))
+                    .and_then(Value::as_u64)
+                else {
+                    continue;
+                };
+                if usize::try_from(target_node)
+                    .ok()
+                    .is_some_and(|index| visited.contains(&index))
+                {
+                    return Err(verification_error(
+                        "UNSUPPORTED_GLB",
+                        format!(
+                            "GLB animation {animation_index} targets active node {target_node}; static winding and transforms are required"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mesh_list = match document.get("meshes") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| verification_error("INVALID_GLB", "GLB meshes must be an array"))?
+            .clone(),
+    };
+    let materials = match document.get("materials") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| verification_error("INVALID_GLB", "GLB materials must be an array"))?
+            .clone(),
+    };
+    let accessors = match document.get("accessors") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| verification_error("INVALID_GLB", "GLB accessors must be an array"))?
+            .clone(),
+    };
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut contract_nodes = Vec::new();
+    for node_index in active_indices {
+        let node = &nodes[node_index];
+        let extras = node.get("extras").and_then(Value::as_object);
+        let raw_id_value = extras.and_then(|extras| extras.get("bk_id"));
+        let has_id = raw_id_value.is_some_and(|value| !value.is_null());
+        let has_mesh = node.get("mesh").is_some_and(|value| !value.is_null());
+        let raw_id = raw_id_value.and_then(Value::as_str);
+        if has_mesh {
+            if !has_id || raw_id.is_none_or(|id| id.trim().is_empty()) {
+                return Err(verification_error(
+                    "INVALID_BK_ID",
+                    format!(
+                        "GLB active mesh node {node_index} must have a non-empty string extras.bk_id; importer-generated ids are not accepted"
+                    ),
+                )
+                .details(json!({ "node_index": node_index })));
+            }
+        } else if has_id && raw_id.is_none_or(|id| id.trim().is_empty()) {
+            return Err(verification_error(
+                "INVALID_BK_ID",
+                format!("GLB active node {node_index} has an invalid extras.bk_id"),
+            )
+            .details(json!({ "node_index": node_index })));
+        }
+        let mut bk_id = None;
+        if has_id {
+            let id = raw_id.expect("validated non-empty bk_id");
+            if !seen_ids.insert(id.to_string()) {
+                return Err(verification_error(
+                    "DUPLICATE_BK_ID",
+                    format!(
+                        "GLB active nodes repeat bk_id {id:?}; unique original bk_id is required before import"
+                    ),
+                )
+                .details(json!({ "bk_id": id, "node_index": node_index })));
+            }
+            bk_id = Some(id.to_string());
+        }
+        if !has_mesh {
+            continue;
+        }
+        let mesh_index = node.get("mesh").and_then(Value::as_u64).ok_or_else(|| {
+            verification_error(
+                "INVALID_GLB",
+                format!("GLB active node {node_index} references an invalid mesh"),
+            )
+        })?;
+        let mesh = mesh_list.get(mesh_index as usize).ok_or_else(|| {
+            verification_error(
+                "INVALID_GLB",
+                format!("GLB active node {node_index} references invalid mesh {mesh_index}"),
+            )
+        })?;
+        let mesh_object = mesh.as_object().ok_or_else(|| {
+            verification_error(
+                "INVALID_GLB",
+                format!("GLB mesh {mesh_index} is not an object"),
+            )
+        })?;
+        let primitives = mesh_object
+            .get("primitives")
+            .and_then(Value::as_array)
+            .filter(|primitives| !primitives.is_empty())
+            .ok_or_else(|| {
+                verification_error(
+                    "INVALID_GLB",
+                    format!("GLB mesh {mesh_index} has no primitives"),
+                )
+            })?;
+        let mut raw_primitives = Vec::new();
+        for (primitive_index, primitive) in primitives.iter().enumerate() {
+            let primitive_object = primitive.as_object().ok_or_else(|| {
+                verification_error(
+                    "INVALID_GLB",
+                    format!(
+                        "GLB primitive {primitive_index} on mesh {mesh_index} is not an object"
+                    ),
+                )
+            })?;
+            let mode = match primitive_object.get("mode") {
+                None => 4u64,
+                Some(value) => value.as_u64().ok_or_else(|| {
+                    verification_error(
+                        "INVALID_GLB",
+                        format!(
+                            "GLB primitive {primitive_index} on mesh {mesh_index} has an invalid mode"
+                        ),
+                    )
+                })?,
+            };
+            if mode != 4 {
+                return Err(verification_error(
+                    "UNSUPPORTED_GLB",
+                    format!(
+                        "GLB primitive {primitive_index} on mesh {mesh_index} uses mode {mode}; only TRIANGLES (4) can preserve raw winding"
+                    ),
+                ));
+            }
+            if primitive_object
+                .get("targets")
+                .and_then(Value::as_array)
+                .is_some_and(|targets| !targets.is_empty())
+            {
+                return Err(verification_error(
+                    "UNSUPPORTED_GLB",
+                    format!(
+                        "GLB primitive {primitive_index} on mesh {mesh_index} uses morph targets; cannot preserve static winding and culling fidelity"
+                    ),
+                ));
+            }
+            if let Some(extensions) = primitive_object
+                .get("extensions")
+                .and_then(Value::as_object)
+            {
+                if extensions.contains_key("KHR_draco_mesh_compression")
+                    || extensions.contains_key("EXT_meshopt_compression")
+                {
+                    return Err(verification_error(
+                        "UNSUPPORTED_GLB",
+                        format!(
+                            "GLB primitive {primitive_index} on mesh {mesh_index} uses compressed geometry; cannot verify raw winding fidelity"
+                        ),
+                    ));
+                }
+            }
+            let attributes = primitive_object
+                .get("attributes")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    verification_error(
+                        "INVALID_GLB",
+                        format!(
+                            "GLB primitive {primitive_index} on mesh {mesh_index} has no attributes"
+                        ),
+                    )
+                })?;
+            let position_index = attributes
+                .get("POSITION")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    verification_error(
+                        "INVALID_GLB",
+                        format!(
+                            "GLB primitive {primitive_index} on mesh {mesh_index} has no POSITION accessor"
+                        ),
+                    )
+                })?;
+            let position_count =
+                glb_accessor_count(&accessors, position_index, "primitive POSITION")?;
+            if position_count == 0 {
+                return Err(verification_error(
+                    "INVALID_GLB",
+                    format!("GLB primitive {primitive_index} on mesh {mesh_index} has no vertices"),
+                ));
+            }
+            let triangles = match primitive_object.get("indices") {
+                Some(Value::Null) | None => {
+                    if position_count < 3 || !position_count.is_multiple_of(3) {
+                        return Err(verification_error(
+                            "INVALID_GLB",
+                            format!(
+                                "GLB non-indexed POSITION count {position_count} on mesh {mesh_index} is not divisible by 3"
+                            ),
+                        ));
+                    }
+                    position_count / 3
+                }
+                Some(value) => {
+                    let index = value.as_u64().ok_or_else(|| {
+                        verification_error(
+                            "INVALID_GLB",
+                            format!(
+                                "GLB primitive {primitive_index} on mesh {mesh_index} has an invalid indices accessor"
+                            ),
+                        )
+                    })?;
+                    let index_count = glb_accessor_count(&accessors, index, "primitive indices")?;
+                    if index_count < 3 || !index_count.is_multiple_of(3) {
+                        return Err(verification_error(
+                            "INVALID_GLB",
+                            format!(
+                                "GLB primitive indices count {index_count} is not divisible by 3"
+                            ),
+                        ));
+                    }
+                    index_count / 3
+                }
+            };
+            let mut material_index = None;
+            let mut double_sided = false;
+            if let Some(value) = primitive_object.get("material") {
+                if !value.is_null() {
+                    let index = value.as_u64().ok_or_else(|| {
+                        verification_error(
+                            "INVALID_GLB",
+                            format!(
+                                "GLB primitive {primitive_index} on mesh {mesh_index} references invalid material index {value}"
+                            ),
+                        )
+                    })?;
+                    let material = materials.get(index as usize).ok_or_else(|| {
+                        verification_error(
+                            "INVALID_GLB",
+                            format!(
+                                "GLB primitive {primitive_index} on mesh {mesh_index} references invalid material index {index}"
+                            ),
+                        )
+                    })?;
+                    if !material.is_object() {
+                        return Err(verification_error(
+                            "INVALID_GLB",
+                            format!("GLB material {index} is not an object"),
+                        ));
+                    }
+                    double_sided = match material.get("doubleSided") {
+                        None => false,
+                        Some(Value::Bool(value)) => *value,
+                        Some(_) => {
+                            return Err(verification_error(
+                                "INVALID_GLB",
+                                format!("GLB material {index} doubleSided must be a boolean"),
+                            ));
+                        }
+                    };
+                    material_index = Some(index);
+                }
+            }
+            raw_primitives.push(RawPrimitive {
+                primitive: primitive_index,
+                material_index,
+                double_sided,
+                triangles,
+            });
+        }
+        let any_named = raw_primitives
+            .iter()
+            .any(|primitive| primitive.material_index.is_some());
+        let mut slot_keys: Vec<Option<u64>> = Vec::new();
+        let mut slots: Vec<RawSlot> = Vec::new();
+        let mut primitive_values = Vec::new();
+        for primitive in &raw_primitives {
+            let mut slot_index = None;
+            if any_named {
+                let position = slot_keys
+                    .iter()
+                    .position(|key| *key == primitive.material_index);
+                let index = match position {
+                    Some(index) => index,
+                    None => {
+                        let index = slot_keys.len();
+                        slot_keys.push(primitive.material_index);
+                        slots.push(RawSlot {
+                            material_index: primitive.material_index,
+                            double_sided: primitive.double_sided,
+                            triangles: 0,
+                        });
+                        index
+                    }
+                };
+                slots[index].triangles += primitive.triangles;
+                slot_index = Some(index);
+            }
+            primitive_values.push(json!({
+                "primitive": primitive.primitive,
+                "mode": 4,
+                "material_index": primitive.material_index,
+                "double_sided": primitive.double_sided,
+                "triangles": primitive.triangles,
+                "slot_index": slot_index,
+            }));
+        }
+        let slot_values: Vec<Value> = slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                json!({
+                    "slot": index,
+                    "material_index": slot.material_index,
+                    "double_sided": slot.double_sided,
+                    "triangles": slot.triangles,
+                })
+            })
+            .collect();
+        contract_nodes.push(json!({
+            "node_index": node_index,
+            "mesh_index": mesh_index,
+            "bk_id": bk_id,
+            "slots": slot_values,
+            "primitives": primitive_values,
+        }));
+    }
+    let contract = json!({
+        "schema": "bk.glb.contract/1",
+        "active_scene": active_scene_index,
+        "nodes": contract_nodes,
+    });
+    Ok((document, contract))
 }
 
 fn glb_material_opacity_reasons(material: &Value) -> Vec<String> {
@@ -244,80 +811,184 @@ fn glb_material_opacity_reasons(material: &Value) -> Vec<String> {
     reasons
 }
 
-fn verify_named_glb_material(
-    glb_materials: &[Value],
-    name: &str,
-    glb: &Path,
-    scope: &str,
-    unresolved_code: &str,
-    non_opaque_code: &str,
-) -> Result<Value, BkError> {
-    let normalized = strip_numeric_suffix(name);
-    let matches: Vec<&Value> = glb_materials
-        .iter()
-        .filter(|material| {
-            material
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|glb_name| {
-                    glb_name == name || strip_numeric_suffix(glb_name) == normalized
-                })
+fn raw_material_index_field(value: &Value, label: &str) -> Result<Option<u64>, BkError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| protocol_error(format!("Studio capture {label} is not an object")))?;
+    let raw = object.get("raw_material_index").ok_or_else(|| {
+        protocol_error(format!("Studio capture {label} has no raw_material_index"))
+    })?;
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        raw.as_u64().map(Some).ok_or_else(|| {
+            protocol_error(format!(
+                "Studio capture {label} raw_material_index is not a null or non-negative integer"
+            ))
         })
-        .collect();
-    if matches.is_empty() {
+    }
+}
+
+fn double_sided_field(value: &Value, label: &str) -> Result<bool, BkError> {
+    value
+        .get("double_sided")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            protocol_error(format!(
+                "Studio capture {label} has no boolean double_sided"
+            ))
+        })
+}
+
+fn validate_material_binding(
+    contract_node: &Value,
+    slot_index: u64,
+    raw_material_index: Option<u64>,
+    double_sided: bool,
+    code: &str,
+    label: &str,
+) -> Result<(), BkError> {
+    let slots = contract_node
+        .get("slots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("Raw GLB contract node has no slots array"))?;
+    if slots.is_empty() {
+        if raw_material_index.is_some() || double_sided {
+            return Err(verification_error(
+                code,
+                format!(
+                    "{label} reports raw material {raw_material_index:?} / doubleSided {double_sided} but the raw primitive uses the default surface"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let slot = usize::try_from(slot_index)
+        .ok()
+        .and_then(|index| slots.get(index))
+        .ok_or_else(|| {
+            verification_error(
+                code,
+                format!(
+                    "{label} slot material_index {slot_index} is outside the raw primitive's {} material slots",
+                    slots.len()
+                ),
+            )
+        })?;
+    let expected_raw = match slot.get("material_index") {
+        Some(Value::Null) => None,
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            protocol_error("Raw GLB contract slot has a non-integer material_index")
+        })?,
+        None => {
+            return Err(protocol_error(
+                "Raw GLB contract slot has no material_index",
+            ))
+        }
+    };
+    let expected_double_sided = slot
+        .get("double_sided")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if raw_material_index != expected_raw || double_sided != expected_double_sided {
         return Err(verification_error(
-            unresolved_code,
+            code,
             format!(
-                "Could not resolve {} material {name:?} in raw GLB JSON; cannot prove opacity",
-                scope.to_ascii_lowercase()
+                "{label} maps to raw material {raw_material_index:?} (doubleSided={double_sided}) but primitive slot {slot_index} references {expected_raw:?} (doubleSided={expected_double_sided})"
             ),
         )
         .details(json!({
-            "scope": scope.to_ascii_lowercase(),
-            "material": name,
-            "glb_materials": glb_materials.iter().filter_map(|material| material.get("name").and_then(Value::as_str)).collect::<Vec<_>>(),
+            "slot_index": slot_index,
+            "expected_material_index": expected_raw,
+            "expected_double_sided": expected_double_sided,
+            "actual_material_index": raw_material_index,
+            "actual_double_sided": double_sided,
         })));
     }
-    let mut reasons = Vec::new();
-    let mut matched_names = Vec::new();
-    for material in &matches {
-        let glb_name = material
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unnamed>");
-        matched_names.push(glb_name.to_string());
-        for reason in glb_material_opacity_reasons(material) {
-            reasons.push(format!("{glb_name}: {reason}"));
-        }
-    }
+    Ok(())
+}
+
+fn verify_raw_material_opacity(
+    document: &Value,
+    glb: &Path,
+    raw_material_index: Option<u64>,
+    scope: &str,
+    code: &str,
+) -> Result<Value, BkError> {
+    let Some(index) = raw_material_index else {
+        return Ok(json!({
+            "material_index": Value::Null,
+            "name": Value::Null,
+            "double_sided": false,
+            "default_surface": true,
+            "opaque": true,
+        }));
+    };
+    let materials = document
+        .get("materials")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let material = materials.get(index as usize).ok_or_else(|| {
+        verification_error(
+            code,
+            format!("{scope} material index {index} is outside the raw GLB materials array"),
+        )
+    })?;
+    let name = material
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("<unnamed>");
+    let reasons = glb_material_opacity_reasons(material);
     if !reasons.is_empty() {
         return Err(verification_error(
-            non_opaque_code,
+            code,
             format!(
-                "{scope} material {name:?} in {} is not provably opaque: {}",
+                "{scope} material index {index} {name:?} in {} is not provably opaque: {}",
                 glb.display(),
                 reasons.join("; ")
             ),
         )
         .details(json!({
-            "scope": scope.to_ascii_lowercase(),
-            "material": name,
+            "scope": scope,
+            "material_index": index,
+            "name": name,
             "reasons": reasons,
-            "glb_materials": matched_names,
         })));
     }
     Ok(json!({
+        "material_index": index,
         "name": name,
-        "glb_materials": matched_names,
+        "double_sided": matches!(material.get("doubleSided"), Some(Value::Bool(true))),
         "default_surface": false,
         "opaque": true,
     }))
 }
 
+fn add_raw_material_record(records: &mut Vec<Value>, mut record: Value, scope: &str) {
+    let material_index = record.get("material_index").cloned().unwrap_or(Value::Null);
+    if let Some(existing) = records
+        .iter_mut()
+        .find(|item| item.get("material_index") == Some(&material_index))
+    {
+        if let Some(scopes) = existing.get_mut("scopes").and_then(Value::as_array_mut) {
+            if !scopes.iter().any(|item| item.as_str() == Some(scope)) {
+                scopes.push(json!(scope));
+            }
+        }
+        return;
+    }
+    if let Some(object) = record.as_object_mut() {
+        object.insert("scopes".into(), json!([scope]));
+    }
+    records.push(record);
+}
+
 fn validate_target_opacity(
     capture: &Value,
     glb: &Path,
-    glb_bytes: &[u8],
+    contract: &Value,
+    document: &Value,
 ) -> Result<Value, BkError> {
     let target = capture
         .get("target")
@@ -361,14 +1032,26 @@ fn validate_target_opacity(
         .get("used_materials")
         .and_then(Value::as_array)
         .ok_or_else(|| protocol_error("Studio capture target has no used_materials report"))?;
-    let document = parse_glb_json(glb_bytes)?;
-    let glb_materials = document
-        .get("materials")
+    let target_id = target
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("Studio capture target has no id"))?;
+    let contract_nodes = contract
+        .get("nodes")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut verified = Vec::new();
-    let mut target_verified_names: Vec<String> = Vec::new();
+        .ok_or_else(|| protocol_error("Raw GLB contract has no nodes array"))?;
+    let target_node = contract_nodes
+        .iter()
+        .find(|node| node.get("bk_id").and_then(Value::as_str) == Some(target_id))
+        .ok_or_else(|| {
+            verification_error(
+                "TARGET_MATERIAL_UNRESOLVED",
+                format!(
+                    "Target bk_id {target_id:?} is not present in the raw GLB active mesh contract"
+                ),
+            )
+        })?;
+    let mut raw_records = Vec::new();
     for used in used_materials {
         let name = used.get("name").and_then(Value::as_str);
         if used.get("opaque").and_then(Value::as_bool) != Some(true) {
@@ -378,59 +1061,79 @@ fn validate_target_opacity(
             )
             .details(json!({ "material": used })));
         }
-        let Some(name) = name else {
-            verified.push(json!({
-                "scope": "target",
-                "name": Value::Null,
-                "default_surface": true,
-                "opaque": true,
-            }));
-            continue;
-        };
-        let mut record = verify_named_glb_material(
-            &glb_materials,
-            name,
+        let slot_index = used
+            .get("material_index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| protocol_error("Target used material has no integer material_index"))?;
+        let raw_material_index = raw_material_index_field(used, "target used material")?;
+        let double_sided = double_sided_field(used, "target used material")?;
+        validate_material_binding(
+            target_node,
+            slot_index,
+            raw_material_index,
+            double_sided,
+            "TARGET_NOT_OPAQUE",
+            &format!("Target material {name:?}"),
+        )?;
+        let record = verify_raw_material_opacity(
+            document,
             glb,
+            raw_material_index,
             "Target",
-            "TARGET_MATERIAL_UNRESOLVED",
             "TARGET_NOT_OPAQUE",
         )?;
-        if let Some(object) = record.as_object_mut() {
-            object.insert("scope".into(), json!("target"));
-        }
-        verified.push(record);
-        target_verified_names.push(name.to_string());
+        add_raw_material_record(&mut raw_records, record, "target");
     }
-    let mut scene_verified_names: Vec<String> = Vec::new();
     for item in visible_materials {
-        let Some(name) = item.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if target_verified_names.iter().any(|seen| seen == name)
-            || scene_verified_names.iter().any(|seen| seen == name)
-        {
-            continue;
-        }
-        let mut record = verify_named_glb_material(
-            &glb_materials,
-            name,
+        let object_id = item.get("object_id").and_then(Value::as_str).ok_or_else(|| {
+            verification_error(
+                "SCENE_NOT_OPAQUE",
+                "Studio capture visible material has no object_id; cannot bind it to a raw GLB node",
+            )
+        })?;
+        let contract_node = contract_nodes
+            .iter()
+            .find(|node| node.get("bk_id").and_then(Value::as_str) == Some(object_id))
+            .ok_or_else(|| {
+                verification_error(
+                    "SCENE_NOT_OPAQUE",
+                    format!(
+                        "Visible scene object {object_id:?} is not present in the raw GLB active mesh contract"
+                    ),
+                )
+            })?;
+        let name = item.get("name").and_then(Value::as_str);
+        let slot_index = item
+            .get("material_index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                protocol_error("Visible material finding has no integer material_index")
+            })?;
+        let raw_material_index = raw_material_index_field(item, "visible material finding")?;
+        let double_sided = double_sided_field(item, "visible material finding")?;
+        validate_material_binding(
+            contract_node,
+            slot_index,
+            raw_material_index,
+            double_sided,
+            "SCENE_NOT_OPAQUE",
+            &format!("Visible scene material {name:?} on object {object_id:?}"),
+        )?;
+        let record = verify_raw_material_opacity(
+            document,
             glb,
+            raw_material_index,
             "Visible scene",
             "SCENE_NOT_OPAQUE",
-            "SCENE_NOT_OPAQUE",
         )?;
-        if let Some(object) = record.as_object_mut() {
-            object.insert("scope".into(), json!("visible_scene"));
-        }
-        verified.push(record);
-        scene_verified_names.push(name.to_string());
+        add_raw_material_record(&mut raw_records, record, "visible_scene");
     }
     Ok(json!({
         "policy": "opaque_only",
         "target_opaque": true,
         "scene_visible_opaque": true,
         "target_used_materials": used_materials,
-        "raw_glb_materials": verified,
+        "raw_glb_materials": raw_records,
         "visible_materials_checked": opacity.get("visible_materials_checked").cloned().unwrap_or(Value::Null),
         "visible_materials": opacity.get("visible_materials").cloned().unwrap_or(Value::Null),
     }))
@@ -905,6 +1608,92 @@ fn minimum_material_changed_pixels(mask_pixels: u64) -> u64 {
     (mask_pixels / 4).max(64)
 }
 
+fn visibility_ratio_policy_met(visible_pixels: u64, target_only_pixels: u64) -> bool {
+    target_only_pixels > 0
+        && visible_pixels > 0
+        && visible_pixels.saturating_mul(2) >= target_only_pixels
+}
+
+#[derive(Debug, Clone)]
+struct ContributionComparison {
+    mask_pixels: u64,
+    changed_pixels: u64,
+    significant_pixels: u64,
+    max_channel_delta: u8,
+    mean_channel_delta: f64,
+}
+
+fn compare_target_contribution(
+    primary: &DecodedPng,
+    no_target: &DecodedPng,
+    mask: &MaskAnalysis,
+) -> ContributionComparison {
+    let mut mask_pixels = 0u64;
+    let mut changed_pixels = 0u64;
+    let mut significant_pixels = 0u64;
+    let mut max_delta = 0u8;
+    let mut delta_sum = 0u64;
+    for (pixel, included) in mask.mask.iter().enumerate() {
+        if !*included {
+            continue;
+        }
+        mask_pixels += 1;
+        let left = rgb_at(&primary.rgba, pixel);
+        let right = rgb_at(&no_target.rgba, pixel);
+        let max_channel = max_channel_diff(left, right);
+        delta_sum += left[0].abs_diff(right[0]) as u64
+            + left[1].abs_diff(right[1]) as u64
+            + left[2].abs_diff(right[2]) as u64;
+        max_delta = max_delta.max(max_channel);
+        if max_channel > 0 {
+            changed_pixels += 1;
+        }
+        if max_channel >= FOREGROUND_THRESHOLD as u8 {
+            significant_pixels += 1;
+        }
+    }
+    ContributionComparison {
+        mask_pixels,
+        changed_pixels,
+        significant_pixels,
+        max_channel_delta: max_delta,
+        mean_channel_delta: if mask_pixels > 0 {
+            delta_sum as f64 / (mask_pixels as f64 * 3.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn target_contribution_policy_met(comparison: &ContributionComparison) -> bool {
+    if comparison.mask_pixels == 0 {
+        return false;
+    }
+    let minimum = minimum_material_changed_pixels(comparison.mask_pixels);
+    comparison.significant_pixels >= minimum
+        && comparison.significant_pixels.saturating_mul(2) >= comparison.mask_pixels
+}
+
+fn contribution_json(comparison: &ContributionComparison) -> Value {
+    json!({
+        "mask_pixels": comparison.mask_pixels,
+        "changed_pixels": comparison.changed_pixels,
+        "significant_pixels": comparison.significant_pixels,
+        "significant_fraction": if comparison.mask_pixels > 0 {
+            comparison.significant_pixels as f64 / comparison.mask_pixels as f64
+        } else {
+            0.0
+        },
+        "max_channel_delta": comparison.max_channel_delta,
+        "mean_channel_delta": comparison.mean_channel_delta,
+        "minimum_significant_pixels": minimum_material_changed_pixels(comparison.mask_pixels),
+        "thresholds": {
+            "foreground_channel_delta": FOREGROUND_THRESHOLD,
+            "significant_fraction": 0.5,
+        },
+    })
+}
+
 /// Target-internal material comparison gate: at least half the target mask
 /// must change and enough significant changes must occur inside that mask,
 /// independent of any indirect-light spill elsewhere in the frame.
@@ -1295,6 +2084,53 @@ fn validate_capture_spec(
             "Studio target mask changed locked camera, render or color settings",
         ));
     }
+    let target_only_mask = capture
+        .get("target_only_mask")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio capture has no target_only_mask block"))?;
+    let target_only_locked = target_only_mask
+        .get("locked")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio target-only mask has no locked snapshot"))?;
+    if target_only_locked.get("camera") != primary_locked.get("camera")
+        || target_only_locked.get("render") != primary_locked.get("render")
+        || target_only_locked.get("color_management") != primary_locked.get("color_management")
+        || target_only_locked.get("target") != primary_locked.get("target")
+    {
+        return Err(verification_error(
+            "MASK_LOCK_CHANGED",
+            "Studio target-only mask changed locked camera, render or color settings",
+        ));
+    }
+    let no_target = capture
+        .get("no_target")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio capture has no no_target block"))?;
+    if no_target.get("locked") != Some(primary_locked) {
+        return Err(verification_error(
+            "MASK_LOCK_CHANGED",
+            "Studio target-removed reference changed locked camera, light, world or render settings",
+        ));
+    }
+    let culling = capture
+        .get("culling")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| protocol_error("Studio capture has no culling report"))?;
+    if culling.get("policy").and_then(Value::as_str)
+        != Some("raw_primitive_double_sided_default_false")
+        || culling
+            .get("importer_slot_mapping_verified")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || culling
+            .get("primary_a_b_control_and_masks_consistent")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Err(protocol_error(
+            "Studio culling report does not confirm raw doubleSided handling across all renders",
+        ));
+    }
     let cleanup = capture
         .get("cleanup")
         .filter(|value| value.is_object())
@@ -1304,6 +2140,7 @@ fn validate_capture_spec(
         "source_lights_restored",
         "scene_camera_world_restored",
         "render_settings_restored",
+        "backface_culling_restored",
         "helpers_removed",
     ] {
         if cleanup.get(key).and_then(Value::as_bool) != Some(true) {
@@ -1360,28 +2197,117 @@ fn validate_materials(capture: &Value, variants: &[Value]) -> Result<(), BkError
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| protocol_error("Studio material B has no name"))?;
-    let check_override = |variant: &Value, expected: &str| -> Result<(), BkError> {
+    let culled_a = mat_a
+        .get("culled_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("Studio material A has no culled_name"))?;
+    let culled_b = mat_b
+        .get("culled_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("Studio material B has no culled_name"))?;
+    let target_id = capture
+        .get("target")
+        .and_then(|target| target.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("Studio capture target has no id"))?;
+    let target_node = capture
+        .get("asset_contract")
+        .and_then(|contract| contract.get("nodes"))
+        .and_then(Value::as_array)
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node.get("bk_id").and_then(Value::as_str) == Some(target_id))
+        })
+        .ok_or_else(|| protocol_error("Studio capture asset contract has no target node"))?;
+    let raw_slots = target_node
+        .get("slots")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("Studio capture target contract has no slots"))?;
+    let slot_double_sided: Vec<bool> = if raw_slots.is_empty() {
+        vec![false]
+    } else {
+        raw_slots
+            .iter()
+            .map(|slot| slot.get("double_sided").and_then(Value::as_bool) == Some(true))
+            .collect()
+    };
+    let check_override = |variant: &Value, plain: &str, culled: &str| -> Result<(), BkError> {
         let state = variant
             .get("target_material_state")
             .and_then(|value| value.get("slots"))
             .and_then(Value::as_array)
             .ok_or_else(|| protocol_error("Studio variant has no target material state"))?;
-        if state.is_empty()
-            || state.iter().any(|slot| {
-                slot.get("link").and_then(Value::as_str) != Some("OBJECT")
-                    || slot.get("material").and_then(Value::as_str) != Some(expected)
-            })
-        {
+        if state.len() != slot_double_sided.len() {
             return Err(verification_error(
                 "MATERIAL_OVERRIDE_FAILED",
-                format!("Studio variant target slots are not object-linked to {expected}"),
+                format!(
+                    "Studio variant target has {} material slots but raw contract requires {}",
+                    state.len(),
+                    slot_double_sided.len()
+                ),
             ));
+        }
+        for (index, slot) in state.iter().enumerate() {
+            let expected = if slot_double_sided[index] {
+                plain
+            } else {
+                culled
+            };
+            if slot.get("link").and_then(Value::as_str) != Some("OBJECT")
+                || slot.get("material").and_then(Value::as_str) != Some(expected)
+            {
+                return Err(verification_error(
+                        "MATERIAL_OVERRIDE_FAILED",
+                        format!(
+                            "Studio variant target slot {index} is not object-linked to {expected} (doubleSided={})",
+                            slot_double_sided[index]
+                        ),
+                    ));
+            }
         }
         Ok(())
     };
-    check_override(&variants[1], name_a)?;
-    check_override(&variants[2], name_b)?;
-    check_override(&variants[3], name_a)?;
+    check_override(&variants[1], name_a, culled_a)?;
+    check_override(&variants[2], name_b, culled_b)?;
+    check_override(&variants[3], name_a, culled_a)?;
+    Ok(())
+}
+
+fn validate_aux_render_report(
+    capture: &Value,
+    key: &str,
+    expected_path: &Path,
+    resolution: u32,
+    samples: u32,
+    label: &str,
+) -> Result<(), BkError> {
+    let report = capture
+        .get(key)
+        .and_then(Value::as_object)
+        .ok_or_else(|| protocol_error(format!("Studio capture result has no {key} block")))?;
+    if report.get("path").and_then(Value::as_str) != Some(expected_path.to_string_lossy().as_ref())
+    {
+        return Err(protocol_error(format!(
+            "Studio {label} wrote an unexpected path"
+        )));
+    }
+    if report
+        .get("render")
+        .and_then(Value::as_object)
+        .is_none_or(|render| {
+            render.get("engine").and_then(Value::as_str) != Some("CYCLES")
+                || render.get("device").and_then(Value::as_str) != Some("CPU")
+                || render.get("width").and_then(Value::as_u64) != Some(resolution as u64)
+                || render.get("height").and_then(Value::as_u64) != Some(resolution as u64)
+                || render.get("samples").and_then(Value::as_u64) != Some(samples as u64)
+        })
+    {
+        return Err(verification_error(
+            "RENDER_MODE_MISMATCH",
+            format!("Studio {label} render parameters differ from the locked request"),
+        ));
+    }
     Ok(())
 }
 
@@ -1480,6 +2406,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         .map_err(|err| io_error(format!("Could not read {}: {err}", glb.display())))?;
     let input_sha_before = sha256_hex(&input_file_bytes);
     let input_bytes_before = input_file_bytes.len() as u64;
+    let (glb_document, expected_contract) = validate_glb_source(&input_file_bytes, &glb)?;
 
     let base = config.adapter()?;
     let version = base.version().map_err(|err| {
@@ -1515,6 +2442,13 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         io_error(format!(
             "Could not create studio work renders {}: {err}",
             work_renders.display()
+        ))
+    })?;
+    let script_glb = work.path().join("input.glb");
+    fs::write(&script_glb, &input_file_bytes).map_err(|err| {
+        io_error(format!(
+            "Could not stage raw GLB for studio verification {}: {err}",
+            script_glb.display()
         ))
     })?;
     let adapter = BaAdapter::new(base.path.clone(), runtime_dir);
@@ -1578,6 +2512,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
 
     let mut studio_params = Map::new();
     studio_params.insert("action".into(), json!("capture"));
+    studio_params.insert("glb".into(), json!(script_glb.display().to_string()));
     studio_params.insert("out_dir".into(), json!(work_renders.display().to_string()));
     studio_params.insert("resolution".into(), json!(resolution));
     studio_params.insert("samples".into(), json!(samples));
@@ -1604,6 +2539,19 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         return Err(protocol_error(
             "Studio capture did not return the bk.studio.capture/1 contract",
         ));
+    }
+    let captured_contract = capture_object.get("asset_contract").ok_or_else(|| {
+        protocol_error("Studio capture did not return its raw GLB asset contract")
+    })?;
+    if captured_contract != &expected_contract {
+        return Err(verification_error(
+            "GLB_CONTRACT_MISMATCH",
+            "Studio capture raw GLB contract differs from the pre-import contract",
+        )
+        .details(json!({
+            "expected_contract": expected_contract,
+            "captured_contract": captured_contract,
+        })));
     }
     let target = capture_object
         .get("target")
@@ -1694,46 +2642,45 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         check_render_reply(variant, label, resolution, samples)?;
     }
     validate_materials(&capture, variants)?;
-    let opacity_evidence = validate_target_opacity(&capture, &glb, &input_file_bytes)?;
-    let mask_report = capture
-        .get("mask")
-        .and_then(Value::as_object)
-        .ok_or_else(|| protocol_error("Studio capture result has no mask block"))?;
-    if mask_report.get("path").and_then(Value::as_str)
-        != Some(
-            work_renders
-                .join("product-closeup-mask.png")
-                .to_string_lossy()
-                .as_ref(),
-        )
-    {
-        return Err(protocol_error("Studio mask wrote an unexpected path"));
-    }
-    if mask_report
-        .get("render")
-        .and_then(Value::as_object)
-        .is_none_or(|render| {
-            render.get("engine").and_then(Value::as_str) != Some("CYCLES")
-                || render.get("device").and_then(Value::as_str) != Some("CPU")
-                || render.get("width").and_then(Value::as_u64) != Some(resolution as u64)
-                || render.get("height").and_then(Value::as_u64) != Some(resolution as u64)
-                || render.get("samples").and_then(Value::as_u64) != Some(samples as u64)
-        })
-    {
-        return Err(verification_error(
-            "RENDER_MODE_MISMATCH",
-            "Studio target mask render parameters differ from the locked request",
-        ));
-    }
+    let opacity_evidence =
+        validate_target_opacity(&capture, &glb, &expected_contract, &glb_document)?;
+    validate_aux_render_report(
+        &capture,
+        "mask",
+        &work_renders.join("product-closeup-mask.png"),
+        resolution,
+        samples,
+        "target mask",
+    )?;
+    validate_aux_render_report(
+        &capture,
+        "target_only_mask",
+        &work_renders.join("product-closeup-target-only-mask.png"),
+        resolution,
+        samples,
+        "target-only mask",
+    )?;
+    validate_aux_render_report(
+        &capture,
+        "no_target",
+        &work_renders.join("product-closeup-no-target.png"),
+        resolution,
+        samples,
+        "target-removed reference",
+    )?;
 
     let primary_png = decode_png(&work_renders.join("product-closeup.png"))?;
     let mask_png = decode_png(&work_renders.join("product-closeup-mask.png"))?;
+    let target_only_png = decode_png(&work_renders.join("product-closeup-target-only-mask.png"))?;
+    let no_target_png = decode_png(&work_renders.join("product-closeup-no-target.png"))?;
     let a_png = decode_png(&work_renders.join("material-a.png"))?;
     let b_png = decode_png(&work_renders.join("material-b.png"))?;
     let control_png = decode_png(&work_renders.join("material-control.png"))?;
     for (label, image) in [
         ("primary", &primary_png),
         ("mask", &mask_png),
+        ("target_only_mask", &target_only_png),
+        ("no_target", &no_target_png),
         ("material_a", &a_png),
         ("material_b", &b_png),
         ("material_control", &control_png),
@@ -1751,18 +2698,18 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
 
     let primary_stats = analyze_image(&primary_png, resolution)?;
     let mask_stats = analyze_image(&mask_png, resolution)?;
+    let target_only_stats = analyze_image(&target_only_png, resolution)?;
+    let no_target_stats = analyze_image(&no_target_png, resolution)?;
     let a_stats = analyze_image(&a_png, resolution)?;
     let b_stats = analyze_image(&b_png, resolution)?;
     let control_stats = analyze_image(&control_png, resolution)?;
     if !primary_stats.non_empty
-        || !mask_stats.non_empty
         || !a_stats.non_empty
         || !b_stats.non_empty
         || !control_stats.non_empty
     {
         let empty: Vec<&str> = [
             ("primary", primary_stats.non_empty),
-            ("mask", mask_stats.non_empty),
             ("material_a", a_stats.non_empty),
             ("material_b", b_stats.non_empty),
             ("material_control", control_stats.non_empty),
@@ -1776,7 +2723,6 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         )
         .details(json!({
             "primary": image_stats_json("renders/product-closeup.png", &primary_png, &primary_stats, &Value::Null),
-            "mask": image_stats_json("renders/product-closeup-mask.png", &mask_png, &mask_stats, &Value::Null),
             "material_a": image_stats_json("renders/material-a.png", &a_png, &a_stats, &Value::Null),
             "material_b": image_stats_json("renders/material-b.png", &b_png, &b_stats, &Value::Null),
             "material_control": image_stats_json("renders/material-control.png", &control_png, &control_stats, &Value::Null),
@@ -1784,6 +2730,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
     }
 
     let mask = analyze_mask(&mask_png, resolution);
+    let target_only = analyze_mask(&target_only_png, resolution);
     let primary_region = primary_region_stats(&primary_png, &primary_stats, &mask);
     let region_differs = primary_region
         .get("differs_from_background_fraction")
@@ -1797,15 +2744,20 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         .get("distinct_colors")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let target_visible =
-        mask.valid && region_differs >= 0.2 && region_luma_std >= 0.005 && region_colors >= 2;
-    if !target_visible {
+    let visible_ratio = if target_only.pixels > 0 {
+        mask.pixels as f64 / target_only.pixels as f64
+    } else {
+        0.0
+    };
+    let occlusion_ratio = (1.0 - visible_ratio).clamp(0.0, 1.0);
+    let visibility_ratio_met = visibility_ratio_policy_met(mask.pixels, target_only.pixels);
+    if !mask.valid || !target_only.valid || mask.pixels == 0 || target_only.pixels == 0 {
         return Err(verification_error(
             "TARGET_NOT_VISIBLE",
-            format!("Decoded target visibility check failed for target '{target_id}'"),
+            format!("Decoded target visibility masks failed for target '{target_id}'"),
         )
         .details(json!({
-            "mask": {
+            "visible_mask": {
                 "pixels": mask.pixels,
                 "coverage": mask.coverage,
                 "bbox": mask.bbox,
@@ -1815,9 +2767,57 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
                 "centered": mask.centered,
                 "valid": mask.valid,
             },
-            "primary_region": primary_region,
+            "target_only_mask": {
+                "pixels": target_only.pixels,
+                "coverage": target_only.coverage,
+                "bbox": target_only.bbox,
+                "centroid": target_only.centroid,
+                "margins": target_only.margins,
+                "clipped": target_only.clipped,
+                "centered": target_only.centered,
+                "valid": target_only.valid,
+            },
+            "visible_ratio": visible_ratio,
+            "occlusion_ratio": occlusion_ratio,
         })));
     }
+    if !visibility_ratio_met {
+        return Err(verification_error(
+            "TARGET_OCCLUDED",
+            format!(
+                "Visible target pixels {} of {} isolated target pixels are below the {:.0}% visibility floor",
+                mask.pixels,
+                target_only.pixels,
+                MIN_VISIBLE_TARGET_FRACTION * 100.0
+            ),
+        )
+        .details(json!({
+            "visible_pixels": mask.pixels,
+            "target_only_pixels": target_only.pixels,
+            "visible_ratio": visible_ratio,
+            "occlusion_ratio": occlusion_ratio,
+            "minimum_visible_ratio": MIN_VISIBLE_TARGET_FRACTION,
+        })));
+    }
+
+    let contribution = compare_target_contribution(&primary_png, &no_target_png, &mask);
+    let contribution_met = target_contribution_policy_met(&contribution);
+    if !contribution_met {
+        return Err(verification_error(
+            "TARGET_NO_CONTRIBUTION",
+            format!(
+                "Primary image does not show sufficient target contribution for target '{target_id}'"
+            ),
+        )
+        .details(json!({
+            "contribution": contribution_json(&contribution),
+            "visible_pixels": mask.pixels,
+            "target_only_pixels": target_only.pixels,
+            "visible_ratio": visible_ratio,
+            "occlusion_ratio": occlusion_ratio,
+        })));
+    }
+    let low_luma_variance = region_luma_std < LUMINANCE_VARIANCE_DIAGNOSTIC;
 
     let control_comparison = compare_pairs(&a_png, &control_png, &mask);
     let control_exact = a_png.sha256 == control_png.sha256
@@ -1911,7 +2911,9 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
 
     let output_entries = json!({
         "primary": image_stats_json("renders/product-closeup.png", &primary_png, &primary_stats, &primary_render_meta),
-        "target_mask": image_stats_json("renders/product-closeup-mask.png", &mask_png, &mask_stats, &mask_report["render"]),
+        "target_mask": image_stats_json("renders/product-closeup-mask.png", &mask_png, &mask_stats, &capture["mask"]["render"]),
+        "target_only_mask": image_stats_json("renders/product-closeup-target-only-mask.png", &target_only_png, &target_only_stats, &capture["target_only_mask"]["render"]),
+        "no_target_reference": image_stats_json("renders/product-closeup-no-target.png", &no_target_png, &no_target_stats, &capture["no_target"]["render"]),
         "material_a": image_stats_json("renders/material-a.png", &a_png, &a_stats, &a_render_meta),
         "material_b": image_stats_json("renders/material-b.png", &b_png, &b_stats, &b_render_meta),
         "material_control": image_stats_json("renders/material-control.png", &control_png, &control_stats, &control_render_meta),
@@ -1921,20 +2923,46 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         "visible": true,
         "decoded": true,
         "mask_path": "renders/product-closeup-mask.png",
+        "target_only_mask_path": "renders/product-closeup-target-only-mask.png",
+        "no_target_reference_path": "renders/product-closeup-no-target.png",
         "mask_luma_threshold": MASK_LUMA_THRESHOLD,
+        "visible_pixels": mask.pixels,
         "mask_pixels": mask.pixels,
+        "target_only_pixels": target_only.pixels,
+        "visible_ratio": visible_ratio,
+        "occlusion_ratio": occlusion_ratio,
+        "minimum_visible_ratio": MIN_VISIBLE_TARGET_FRACTION,
         "coverage_ratio": mask.coverage,
+        "target_only_coverage_ratio": target_only.coverage,
         "bbox_px": mask.bbox,
+        "target_only_bbox_px": target_only.bbox,
         "margins_px": { "left": mask.margins.map(|m| m[0]), "top": mask.margins.map(|m| m[1]), "right": mask.margins.map(|m| m[2]), "bottom": mask.margins.map(|m| m[3]) },
+        "target_only_margins_px": { "left": target_only.margins.map(|m| m[0]), "top": target_only.margins.map(|m| m[1]), "right": target_only.margins.map(|m| m[2]), "bottom": target_only.margins.map(|m| m[3]) },
         "centroid_px": mask.centroid,
+        "target_only_centroid_px": target_only.centroid,
         "clipped": mask.clipped,
         "centered": mask.centered,
+        "target_only_clipped": target_only.clipped,
+        "target_only_centered": target_only.centered,
         "primary_region": primary_region,
+        "contribution": contribution_json(&contribution),
+        "diagnostics": {
+            "luma_std_threshold": LUMINANCE_VARIANCE_DIAGNOSTIC,
+            "low_luma_variance": low_luma_variance,
+            "luma_std": region_luma_std,
+            "distinct_colors": region_colors,
+            "differs_from_background_fraction": region_differs,
+        },
         "checks": {
             "mask_valid": mask.valid,
             "mask_not_clipped": !mask.clipped,
             "mask_centered": mask.centered,
-            "primary_region_has_content": region_differs >= 0.2 && region_luma_std >= 0.005 && region_colors >= 2,
+            "target_only_mask_valid": target_only.valid,
+            "target_only_mask_not_clipped": !target_only.clipped,
+            "target_only_mask_centered": target_only.centered,
+            "visible_ratio_met": visibility_ratio_met,
+            "target_contribution_met": contribution_met,
+            "primary_region_has_content": contribution_met,
         },
     });
 
@@ -1985,6 +3013,8 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         "non_empty": {
             "primary": primary_stats.non_empty,
             "target_mask": mask_stats.non_empty,
+            "target_only_mask": target_only_stats.non_empty,
+            "no_target_reference": no_target_stats.non_empty,
             "material_a": a_stats.non_empty,
             "material_b": b_stats.non_empty,
             "material_control": control_stats.non_empty,
@@ -2035,6 +3065,8 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
             "inspection": inspection_before,
         },
         "target": target,
+        "asset_contract": expected_contract,
+        "culling": capture["culling"].clone(),
         "opacity": opacity_evidence,
         "locked": {
             "schema": STUDIO_LOCKED_SCHEMA,
@@ -2042,6 +3074,7 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
             "identical_across_variants": true,
             "parameters": locked,
             "mask_camera_render_and_color_equal": true,
+            "target_only_mask_and_no_target_locks_verified": true,
         },
         "render": {
             "resolution": resolution,
@@ -2063,10 +3096,14 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
         "checks": {
             "input_digest_bound": true,
             "fresh_glb_reopen": true,
+            "raw_glb_contract_verified": true,
+            "backface_culling_faithful": true,
             "locked_camera_and_rig": true,
             "locked_params_identical_across_variants": true,
             "renders_non_empty": true,
             "target_visible": true,
+            "target_visible_fraction": true,
+            "target_contribution": true,
             "control_matches_material": true,
             "materials_differ": true,
             "target_and_scene_opaque": true,
@@ -2088,6 +3125,14 @@ pub fn render_product(config: &Config, request: &StudioRequest) -> Result<Value,
             (
                 "product-closeup-mask.png",
                 "renders/product-closeup-mask.png",
+            ),
+            (
+                "product-closeup-target-only-mask.png",
+                "renders/product-closeup-target-only-mask.png",
+            ),
+            (
+                "product-closeup-no-target.png",
+                "renders/product-closeup-no-target.png",
             ),
             ("material-a.png", "renders/material-a.png"),
             ("material-b.png", "renders/material-b.png"),
@@ -2378,18 +3423,14 @@ mod tests {
         });
         let blend_reasons = glb_material_opacity_reasons(&blend);
         assert!(blend_reasons.iter().any(|reason| reason.contains("BLEND")));
-        assert!(
-            blend_reasons
-                .iter()
-                .any(|reason| reason.contains("alpha 0"))
-        );
+        assert!(blend_reasons
+            .iter()
+            .any(|reason| reason.contains("alpha 0")));
 
         let mask = json!({ "name": "Mask", "alphaMode": "MASK", "alphaCutoff": 0.5 });
-        assert!(
-            glb_material_opacity_reasons(&mask)
-                .iter()
-                .any(|reason| reason.contains("MASK"))
-        );
+        assert!(glb_material_opacity_reasons(&mask)
+            .iter()
+            .any(|reason| reason.contains("MASK")));
 
         let transmission = json!({
             "name": "Glass",
@@ -2397,11 +3438,9 @@ mod tests {
                 "KHR_materials_transmission": { "transmissionFactor": 0.9 }
             }
         });
-        assert!(
-            glb_material_opacity_reasons(&transmission)
-                .iter()
-                .any(|reason| reason.contains("transmissionFactor=0.9"))
-        );
+        assert!(glb_material_opacity_reasons(&transmission)
+            .iter()
+            .any(|reason| reason.contains("transmissionFactor=0.9")));
 
         let tex_transmission = json!({
             "name": "TexGlass",
@@ -2409,21 +3448,17 @@ mod tests {
                 "KHR_materials_transmission": { "transmissionTexture": { "index": 0 } }
             }
         });
-        assert!(
-            glb_material_opacity_reasons(&tex_transmission)
-                .iter()
-                .any(|reason| reason.contains("transmissionTexture"))
-        );
+        assert!(glb_material_opacity_reasons(&tex_transmission)
+            .iter()
+            .any(|reason| reason.contains("transmissionTexture")));
 
         let volume = json!({
             "name": "Volume",
             "extensions": { "KHR_materials_volume": { "thicknessFactor": 1.0 } }
         });
-        assert!(
-            glb_material_opacity_reasons(&volume)
-                .iter()
-                .any(|reason| reason.contains("KHR_materials_volume"))
-        );
+        assert!(glb_material_opacity_reasons(&volume)
+            .iter()
+            .any(|reason| reason.contains("KHR_materials_volume")));
     }
 
     #[test]
@@ -2464,68 +3499,250 @@ mod tests {
         glb
     }
 
-    fn test_capture(target_materials: &[&str], visible_materials: &[&str]) -> Value {
-        let used: Vec<Value> = target_materials
+    fn contract_document(
+        target_material: Option<u64>,
+        env_material: Option<u64>,
+        materials: Vec<Value>,
+    ) -> Value {
+        let mut target_primitive = json!({
+            "attributes": { "POSITION": 0 },
+            "indices": 1
+        });
+        if let Some(material) = target_material {
+            target_primitive["material"] = json!(material);
+        }
+        let mut env_primitive = json!({
+            "attributes": { "POSITION": 0 },
+            "indices": 1
+        });
+        if let Some(material) = env_material {
+            env_primitive["material"] = json!(material);
+        }
+        json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "Target", "mesh": 0, "extras": { "bk_id": "target" } },
+                { "name": "Env", "mesh": 1, "extras": { "bk_id": "env" } }
+            ],
+            "meshes": [
+                { "primitives": [target_primitive] },
+                { "primitives": [env_primitive] }
+            ],
+            "materials": materials,
+            "accessors": [{ "count": 4 }, { "count": 6 }],
+            "buffers": []
+        })
+    }
+
+    fn opaque_materials() -> Vec<Value> {
+        vec![
+            json!({ "name": "TargetMat", "alphaMode": "OPAQUE", "doubleSided": false }),
+            json!({ "name": "EnvMat", "alphaMode": "OPAQUE", "doubleSided": true }),
+            json!({ "name": "OccluderMat", "alphaMode": "MASK", "alphaCutoff": 0.5 }),
+            json!({
+                "name": "UnusedTransparent",
+                "alphaMode": "BLEND",
+                "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 0.0] }
+            }),
+        ]
+    }
+
+    fn material_finding(document: &Value, node: &Value, slot_index: usize) -> Value {
+        let slots = node["slots"].as_array().unwrap();
+        if slots.is_empty() {
+            return json!({
+                "material_index": 0,
+                "name": Value::Null,
+                "opaque": true,
+                "raw_material_index": Value::Null,
+                "double_sided": false,
+                "default_surface": true
+            });
+        }
+        let slot = &slots[slot_index];
+        let raw_index = slot["material_index"].as_u64();
+        let name = raw_index
+            .and_then(|index| document["materials"].get(index as usize))
+            .and_then(|material| material.get("name"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        json!({
+            "material_index": slot_index,
+            "name": name,
+            "opaque": true,
+            "raw_material_index": raw_index,
+            "double_sided": slot["double_sided"].as_bool().unwrap_or(false),
+            "default_surface": raw_index.is_none()
+        })
+    }
+
+    fn capture_for_contract(contract: &Value, document: &Value) -> Value {
+        let nodes = contract["nodes"].as_array().unwrap();
+        let target = nodes
             .iter()
-            .enumerate()
-            .map(|(index, name)| json!({"material_index": index, "name": name, "opaque": true}))
-            .collect();
-        let visible: Vec<Value> = visible_materials
-            .iter()
-            .map(|name| json!({"name": name, "opaque": true}))
-            .collect();
+            .find(|node| node["bk_id"].as_str() == Some("target"))
+            .unwrap();
+        let mut target_material = material_finding(document, target, 0);
+        target_material["object_id"] = json!("target");
+        let mut visible = Vec::new();
+        for node in nodes {
+            let id = node["bk_id"].as_str().unwrap();
+            let mut finding = material_finding(document, node, 0);
+            finding["object_id"] = json!(id);
+            finding["object"] = json!(id);
+            visible.push(finding);
+        }
         json!({
             "target": {
+                "id": "target",
                 "opaque": true,
                 "opacity_policy": "opaque_only",
-                "used_materials": used,
+                "used_materials": [target_material]
             },
             "opacity": {
                 "policy": "opaque_only",
                 "target_opaque": true,
                 "scene_visible_opaque": true,
                 "visible_materials_checked": visible.len(),
-                "visible_materials": visible,
+                "visible_materials": visible
             }
         })
     }
 
     #[test]
     fn raw_glb_opacity_gate_checks_target_and_visible_scene_materials() {
-        let document = json!({
-            "asset": { "version": "2.0" },
-            "materials": [
-                { "name": "TargetMat", "alphaMode": "OPAQUE" },
-                { "name": "OpaqueMat", "alphaMode": "OPAQUE" },
-                { "name": "OccluderMat", "alphaMode": "MASK", "alphaCutoff": 0.5,
-                  "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] } }
-            ]
-        });
-        let glb = test_glb(&document);
         let path = Path::new("/tmp/opaque-guard.glb");
 
-        let ok_capture = test_capture(&["TargetMat"], &["TargetMat", "OpaqueMat"]);
-        let report = validate_target_opacity(&ok_capture, path, &glb).unwrap();
-        assert_eq!(report["raw_glb_materials"].as_array().unwrap().len(), 2);
-        assert_eq!(report["raw_glb_materials"][1]["scope"], "visible_scene");
+        let valid_document = contract_document(Some(0), Some(1), opaque_materials());
+        let valid_glb = test_glb(&valid_document);
+        let (valid_parsed, valid_contract) = validate_glb_source(&valid_glb, path).unwrap();
+        let ok_capture = capture_for_contract(&valid_contract, &valid_parsed);
+        let report =
+            validate_target_opacity(&ok_capture, path, &valid_contract, &valid_parsed).unwrap();
+        let raw_materials = report["raw_glb_materials"].as_array().unwrap();
+        assert_eq!(raw_materials.len(), 2);
+        assert_eq!(
+            raw_materials[0]["scopes"],
+            json!(["target", "visible_scene"])
+        );
+        assert_eq!(raw_materials[1]["material_index"], json!(1));
+        assert_eq!(raw_materials[1]["scopes"], json!(["visible_scene"]));
 
-        let scene_cutout = test_capture(&["TargetMat"], &["TargetMat", "OccluderMat"]);
-        let err = validate_target_opacity(&scene_cutout, path, &glb).unwrap_err();
+        let mut mismatched = ok_capture.clone();
+        mismatched["opacity"]["visible_materials"][1]["raw_material_index"] = json!(0);
+        let err =
+            validate_target_opacity(&mismatched, path, &valid_contract, &valid_parsed).unwrap_err();
+        assert_eq!(err.code, "SCENE_NOT_OPAQUE");
+        assert!(err.message.contains("primitive slot"));
+
+        let scene_document = contract_document(Some(0), Some(2), opaque_materials());
+        let scene_glb = test_glb(&scene_document);
+        let (document, contract) = validate_glb_source(&scene_glb, path).unwrap();
+        let scene_cutout = capture_for_contract(&contract, &document);
+        let err = validate_target_opacity(&scene_cutout, path, &contract, &document).unwrap_err();
         assert_eq!(err.code, "SCENE_NOT_OPAQUE");
         assert!(err.message.contains("alphaMode MASK"));
 
-        let target_cutout = test_capture(&["OccluderMat"], &["OccluderMat"]);
-        let err = validate_target_opacity(&target_cutout, path, &glb).unwrap_err();
+        let target_document = contract_document(Some(2), Some(1), opaque_materials());
+        let target_glb = test_glb(&target_document);
+        let (document, contract) = validate_glb_source(&target_glb, path).unwrap();
+        let target_cutout = capture_for_contract(&contract, &document);
+        let err = validate_target_opacity(&target_cutout, path, &contract, &document).unwrap_err();
         assert_eq!(err.code, "TARGET_NOT_OPAQUE");
         assert!(err.message.contains("alphaMode MASK"));
 
-        let unresolved = test_capture(&["TargetMat"], &["TargetMat", "MissingMat"]);
-        let err = validate_target_opacity(&unresolved, path, &glb).unwrap_err();
-        assert_eq!(err.code, "SCENE_NOT_OPAQUE");
-        assert!(
-            err.message
-                .contains("Could not resolve visible scene material")
+        let zero_document = contract_document(None, Some(1), opaque_materials());
+        let zero_glb = test_glb(&zero_document);
+        let (document, contract) = validate_glb_source(&zero_glb, path).unwrap();
+        let zero_capture = capture_for_contract(&contract, &document);
+        let zero_report =
+            validate_target_opacity(&zero_capture, path, &contract, &document).unwrap();
+        assert_eq!(
+            zero_report["raw_glb_materials"][0]["default_surface"],
+            json!(true)
         );
+    }
+
+    #[test]
+    fn raw_glb_preflight_rejects_ids_external_uris_and_unsupported_geometry() {
+        let path = Path::new("/tmp/preflight.glb");
+        let base = contract_document(Some(0), Some(1), opaque_materials());
+
+        let mut duplicate = base.clone();
+        duplicate["nodes"][1]["extras"]["bk_id"] = json!("target");
+        let err = validate_glb_source(&test_glb(&duplicate), path).unwrap_err();
+        assert_eq!(err.code, "DUPLICATE_BK_ID");
+        assert!(err.message.contains("repeat bk_id"));
+
+        let mut missing = base.clone();
+        missing["nodes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("extras");
+        let err = validate_glb_source(&test_glb(&missing), path).unwrap_err();
+        assert_eq!(err.code, "INVALID_BK_ID");
+        assert!(err
+            .message
+            .contains("importer-generated ids are not accepted"));
+
+        let mut external_image = base.clone();
+        external_image["images"] = json!([{ "uri": "local.png" }]);
+        let err = validate_glb_source(&test_glb(&external_image), path).unwrap_err();
+        assert_eq!(err.code, "EXTERNAL_URI");
+        assert!(err.message.contains("local.png"));
+
+        let mut external_buffer = base.clone();
+        external_buffer["buffers"] = json!([{ "byteLength": 4, "uri": "buffers/data.bin" }]);
+        let err = validate_glb_source(&test_glb(&external_buffer), path).unwrap_err();
+        assert_eq!(err.code, "EXTERNAL_URI");
+
+        let mut embedded_data_uri = base.clone();
+        embedded_data_uri["images"] = json!([{ "uri": "data:image/png;base64,AAAA" }]);
+        assert!(validate_glb_source(&test_glb(&embedded_data_uri), path).is_ok());
+
+        let mut strip_mode = base.clone();
+        strip_mode["meshes"][0]["primitives"][0]["mode"] = json!(5);
+        let err = validate_glb_source(&test_glb(&strip_mode), path).unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_GLB");
+        assert!(err.message.contains("mode 5"));
+
+        let mut instanced = base.clone();
+        instanced["scenes"][0]["nodes"] = json!([0, 0]);
+        let err = validate_glb_source(&test_glb(&instanced), path).unwrap_err();
+        assert_eq!(err.code, "UNSUPPORTED_GLB");
+        assert!(err.message.contains("instancing or cycles"));
+    }
+
+    #[test]
+    fn visibility_ratio_and_contribution_thresholds_are_enforced() {
+        assert!(visibility_ratio_policy_met(50, 100));
+        assert!(visibility_ratio_policy_met(1, 2));
+        assert!(!visibility_ratio_policy_met(49, 100));
+        assert!(!visibility_ratio_policy_met(45_252, 187_016));
+        assert!(!visibility_ratio_policy_met(0, 100));
+        assert!(!visibility_ratio_policy_met(100, 0));
+
+        let passes = ContributionComparison {
+            mask_pixels: 400,
+            changed_pixels: 400,
+            significant_pixels: 200,
+            max_channel_delta: 120,
+            mean_channel_delta: 12.0,
+        };
+        assert!(target_contribution_policy_met(&passes));
+        assert!(!target_contribution_policy_met(&ContributionComparison {
+            significant_pixels: 199,
+            ..passes.clone()
+        }));
+        assert!(!target_contribution_policy_met(&ContributionComparison {
+            mask_pixels: 0,
+            changed_pixels: 0,
+            significant_pixels: 0,
+            max_channel_delta: 0,
+            mean_channel_delta: 0.0,
+        }));
     }
 
     #[test]
@@ -2542,9 +3759,6 @@ mod tests {
             report_path(Path::new("/tmp/external/asset.glb"), staging),
             ("asset.glb".to_string(), "basename")
         );
-        assert_eq!(strip_numeric_suffix("ShellPaint.001"), "ShellPaint");
-        assert_eq!(strip_numeric_suffix("ShellPaint"), "ShellPaint");
-        assert_eq!(strip_numeric_suffix("ShellPaint.1234"), "ShellPaint.1234");
     }
 
     #[test]
