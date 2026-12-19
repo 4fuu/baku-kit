@@ -2304,6 +2304,15 @@ fn cli_help_lists_phase_two_selection_and_edit_actions() {
         "{}",
         geometry_help.stdout
     );
+    let pattern_help = run_bk(home, &["pattern", "--help"], None, &[]);
+    assert_eq!(pattern_help.code, 0, "stderr={}", pattern_help.stderr);
+    for op in ["radial", "path", "scatter"] {
+        assert!(
+            pattern_help.stdout.contains(op),
+            "pattern help missing {op}: {}",
+            pattern_help.stdout
+        );
+    }
     let picking_help = run_bk(home, &["picking", "--help"], None, &[]);
     assert_eq!(picking_help.code, 0, "stderr={}", picking_help.stderr);
     for value in ["preview", "pick", "box", "selection"] {
@@ -2842,6 +2851,207 @@ esac
             format!("{op} geometry")
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pattern_command_assembles_flat_params_rejects_overrides_and_records_kind() {
+    let temp = TempDir::new("pattern-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("pattern-params.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_PATTERN_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_PATTERN_LOG"; fi
+        printf '%s\n' '{"result":{"ok":true,"changed":true,"generator":"baku-kit/pattern","schema":1,"operation":"radial"}}'
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_PATTERN_LOG", log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "pat", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let radial = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"label":"Radial Array","count":4,"angle_deg":360}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(radial["data"]["sequence"], 2);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let record = &history["data"]["ancestry"][1]["operation"];
+    assert_eq!(record["kind"], "pattern");
+    assert_eq!(record["version"], 1);
+    assert_eq!(record["params"]["op"], "radial");
+    assert_eq!(record["params"]["part"], "fixture/radial_src");
+    assert_eq!(record["params"]["label"], "Radial Array");
+    assert_eq!(record["params"]["count"], 4);
+
+    let options_file = write_file(
+        temp.path(),
+        "path.json",
+        r#"{"count":3,"path":[[0,0,0],[0.2,0,0]],"align":true}"#,
+    );
+    let options_arg = format!("@{options_file}");
+    let path_result = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "path",
+            "fixture/path_src",
+            &options_arg,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(path_result["data"]["sequence"], 3);
+    let scatter = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "scatter",
+            "fixture/scatter_src",
+            r#"{"count":12,"seed":7,"align":true,"offset":0.01}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(scatter["data"]["sequence"], 4);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let ancestry = history["data"]["ancestry"].as_array().unwrap();
+    assert_eq!(ancestry.len(), 4);
+    assert_eq!(ancestry[2]["operation"]["kind"], "pattern");
+    assert_eq!(ancestry[2]["operation"]["version"], 1);
+    assert_eq!(ancestry[2]["operation"]["params"]["op"], "path");
+    assert_eq!(
+        ancestry[2]["operation"]["params"]["part"],
+        "fixture/path_src"
+    );
+    assert_eq!(ancestry[3]["operation"]["params"]["op"], "scatter");
+    assert_eq!(
+        ancestry[3]["operation"]["params"]["part"],
+        "fixture/scatter_src"
+    );
+    assert_eq!(ancestry[3]["operation"]["params"]["seed"], 7);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(r#""op":"radial""#));
+    assert!(logged.contains(r#""op":"path""#));
+    assert!(logged.contains(r#""op":"scatter""#));
+
+    let log_before = logged;
+    let part_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"part":"other","count":2}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert!(part_override["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Pass op and part as positional arguments only"));
+    let op_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"op":"path","count":2}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert_eq!(op_override["error"]["code"], "INVALID_ARGUMENT");
+    let after = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after["data"]["sequence"], 4);
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
 }
 
 fn test_picking_hash(text: &str) -> String {

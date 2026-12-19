@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 const EDIT: &str = include_str!("../scripts/edit.js");
 const GEOMETRY: &str = include_str!("../scripts/geometry.js");
+const PATTERN: &str = include_str!("../scripts/pattern.js");
 const PICKING: &str = include_str!("../scripts/picking.js");
 
 #[derive(Debug, Subcommand)]
@@ -52,6 +53,18 @@ pub enum Model {
         /// Stable part key used in names and baku-kit/geometry/v1 object IDs
         part: String,
         /// JSON object with generation options, @FILE or - for stdin
+        options: String,
+    },
+    /// Build radial, path or scatter pattern copies from a source mesh part
+    #[command(
+        after_help = "Operations: radial, path, scatter.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object.\nExamples:\n  bk pattern radial fixture/radial_src '{\"count\":5,\"axis\":[0,0,1],\"angle_deg\":360}'\n  bk pattern path fixture/path_src '{\"count\":5,\"path\":[[0,0,0],[1,0,0]],\"align\":true}'\n  bk pattern scatter fixture/scatter_src '{\"count\":24,\"seed\":7,\"align\":true}'"
+    )]
+    Pattern {
+        /// Pattern operation: radial, path or scatter
+        op: String,
+        /// Unique source mesh bk_id
+        part: String,
+        /// JSON object with pattern options, @FILE or - for stdin
         options: String,
     },
     /// Run read-only diagnostic previews and visible picking against the live scene
@@ -128,6 +141,7 @@ impl Model {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
             Self::Geometry { .. } => "geometry",
+            Self::Pattern { .. } => "pattern",
             Self::Picking { .. } => "picking",
             Self::Select { .. } => "select",
             Self::Edit { .. } => "edit",
@@ -1240,6 +1254,18 @@ impl Scene<'_> {
                 params["op"] = json!(op);
                 params["part"] = json!(part);
                 self.edit(&baseline(&head)?, kind, GEOMETRY, params)
+            }
+            Model::Pattern { op, part, options } => {
+                let mut params = parse_json_object(&options, "pattern options", &mut false)?;
+                if params.get("op").is_some() || params.get("part").is_some() {
+                    return Err(BkError::usage(
+                        "INVALID_ARGUMENT",
+                        "Pass op and part as positional arguments only",
+                    ));
+                }
+                params["op"] = json!(op);
+                params["part"] = json!(part);
+                self.edit(&baseline(&head)?, kind, PATTERN, params)
             }
             Model::Edit {
                 action,
