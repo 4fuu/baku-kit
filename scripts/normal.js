@@ -27,6 +27,8 @@ const BK_TRANSMIT_COLOR = [0.2, 0.4, 0.8];
 const BK_TRANSMIT_TOLERANCE = 0.0005;
 const BK_NEIGHBOR_RISK_EPS = 1e-9;
 const BK_RAY_TIE_EPS = 1e-12;
+const BK_BVH_LEAF_SIZE = 8;
+const bkBvhStack = [];
 const bkFloat32Scratch = new Float32Array(1);
 const bkFloat32BitScratch = new Uint32Array(bkFloat32Scratch.buffer);
 
@@ -129,7 +131,7 @@ function bkResolveNormalParams(rawParams) {
   }
   const allowed = [
     "op", "part", "source_part", "target_uv", "resolution", "margin_px", "output",
-    "encoding", "green_channel", "cage_extrusion", "max_ray_distance"
+    "encoding", "green_channel", "cage_extrusion", "max_ray_distance", "projection_engine"
   ];
   const keys = Object.keys(source);
   for (let i = 0; i < keys.length; i++) {
@@ -217,6 +219,13 @@ function bkResolveNormalParams(rawParams) {
       "max_ray_distance must be a finite number greater than 0 and at most 1000 (got " + bkFormatValue(maxRayDistance) + ")",
       "Bind a positive maximum inward ray distance from the cage origin; 0/unlimited is rejected in this first sample");
   }
+  let projectionEngine = source.projection_engine;
+  if (projectionEngine === undefined || projectionEngine === null) projectionEngine = "bvh";
+  if (projectionEngine !== "bvh" && projectionEngine !== "naive") {
+    throw bkFail("INVALID_OPTION",
+      "projection_engine must be 'bvh' or 'naive' (got " + bkFormatValue(projectionEngine) + ")",
+      "Use bvh (default); naive is retained for regression comparison against the same ray set");
+  }
   return {
     op: BK_OP,
     part: part,
@@ -228,7 +237,8 @@ function bkResolveNormalParams(rawParams) {
     encoding: encoding,
     green_channel: greenChannel,
     cage_extrusion: bkClean(cageExtrusion),
-    max_ray_distance: bkClean(maxRayDistance)
+    max_ray_distance: bkClean(maxRayDistance),
+    projection_engine: projectionEngine
   };
 }
 
@@ -2017,7 +2027,9 @@ function bkReadWorldMeshTriangles(evalInfo, partId, role, strict) {
     const p0 = bkVWorldPoint(m, verts[3 * v0], verts[3 * v0 + 1], verts[3 * v0 + 2]);
     const p1 = bkVWorldPoint(m, verts[3 * v1], verts[3 * v1 + 1], verts[3 * v1 + 2]);
     const p2 = bkVWorldPoint(m, verts[3 * v2], verts[3 * v2 + 1], verts[3 * v2 + 2]);
-    const ngRaw = bkVCross(bkVSub(p1, p0), bkVSub(p2, p0));
+    const e1 = bkVSub(p1, p0);
+    const e2 = bkVSub(p2, p0);
+    const ngRaw = bkVCross(e1, e2);
     const ngLen = bkVLen(ngRaw);
     if (!(ngLen > 1e-16)) {
       degenerate++;
@@ -2038,7 +2050,8 @@ function bkReadWorldMeshTriangles(evalInfo, partId, role, strict) {
       if (bkVLen(n2) < 0.5) n2 = ng;
     }
     triangles.push({
-      p0: p0, p1: p1, p2: p2, n0: n0, n1: n1, n2: n2, ng: ng,
+      p0: p0, p1: p1, p2: p2, e1: e1, e2: e2,
+      n0: n0, n1: n1, n2: n2, ng: ng,
       poly: triPoly[ti], triangle: ti
     });
   }
@@ -2053,8 +2066,8 @@ function bkReadWorldMeshTriangles(evalInfo, partId, role, strict) {
 }
 
 function bkRayTriangle(origin, dir, tri) {
-  const e1x = tri.p1[0] - tri.p0[0], e1y = tri.p1[1] - tri.p0[1], e1z = tri.p1[2] - tri.p0[2];
-  const e2x = tri.p2[0] - tri.p0[0], e2y = tri.p2[1] - tri.p0[1], e2z = tri.p2[2] - tri.p0[2];
+  const e1x = tri.e1[0], e1y = tri.e1[1], e1z = tri.e1[2];
+  const e2x = tri.e2[0], e2y = tri.e2[1], e2z = tri.e2[2];
   const px = dir[1] * e2z - dir[2] * e2y;
   const py = dir[2] * e2x - dir[0] * e2z;
   const pz = dir[0] * e2y - dir[1] * e2x;
@@ -2115,6 +2128,174 @@ function bkHitBetter(t, key, bestT, bestKey) {
   return false;
 }
 
+function bkBuildBVH(tris) {
+  const n = tris.length;
+  if (n === 0) return null;
+  const triMinX = new Float64Array(n), triMinY = new Float64Array(n), triMinZ = new Float64Array(n);
+  const triMaxX = new Float64Array(n), triMaxY = new Float64Array(n), triMaxZ = new Float64Array(n);
+  const cenX = new Float64Array(n), cenY = new Float64Array(n), cenZ = new Float64Array(n);
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const tri = tris[i];
+    if (!tri || !tri.p0 || !tri.p1 || !tri.p2) continue;
+    let minX = tri.p0[0], maxX = tri.p0[0];
+    let minY = tri.p0[1], maxY = tri.p0[1];
+    let minZ = tri.p0[2], maxZ = tri.p0[2];
+    const pts = [tri.p0, tri.p1, tri.p2];
+    for (let k = 0; k < 3; k++) {
+      const p = pts[k];
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+      if (p[2] < minZ) minZ = p[2];
+      if (p[2] > maxZ) maxZ = p[2];
+    }
+    triMinX[i] = minX; triMinY[i] = minY; triMinZ[i] = minZ;
+    triMaxX[i] = maxX; triMaxY[i] = maxY; triMaxZ[i] = maxZ;
+    cenX[i] = (minX + maxX) * 0.5;
+    cenY[i] = (minY + maxY) * 0.5;
+    cenZ[i] = (minZ + maxZ) * 0.5;
+    ids.push(i);
+  }
+  if (ids.length === 0) return null;
+  function build(list) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let cminX = Infinity, cminY = Infinity, cminZ = Infinity;
+    let cmaxX = -Infinity, cmaxY = -Infinity, cmaxZ = -Infinity;
+    for (let k = 0; k < list.length; k++) {
+      const ti = list[k];
+      if (triMinX[ti] < minX) minX = triMinX[ti];
+      if (triMinY[ti] < minY) minY = triMinY[ti];
+      if (triMinZ[ti] < minZ) minZ = triMinZ[ti];
+      if (triMaxX[ti] > maxX) maxX = triMaxX[ti];
+      if (triMaxY[ti] > maxY) maxY = triMaxY[ti];
+      if (triMaxZ[ti] > maxZ) maxZ = triMaxZ[ti];
+      if (cenX[ti] < cminX) cminX = cenX[ti];
+      if (cenY[ti] < cminY) cminY = cenY[ti];
+      if (cenZ[ti] < cminZ) cminZ = cenZ[ti];
+      if (cenX[ti] > cmaxX) cmaxX = cenX[ti];
+      if (cenY[ti] > cmaxY) cmaxY = cenY[ti];
+      if (cenZ[ti] > cmaxZ) cmaxZ = cenZ[ti];
+    }
+    // Pad node bounds so a ray accepted by the triangle barycentric tolerance
+    // (or a ray grazing a shared edge/vertex) is never pruned before the
+    // triangle test; naive and BVH must return the exact same nearest hit.
+    const padX = 2 * BK_RAY_EPS * (maxX - minX) + 1e-9 * (1 + Math.abs(minX) + Math.abs(maxX));
+    const padY = 2 * BK_RAY_EPS * (maxY - minY) + 1e-9 * (1 + Math.abs(minY) + Math.abs(maxY));
+    const padZ = 2 * BK_RAY_EPS * (maxZ - minZ) + 1e-9 * (1 + Math.abs(minZ) + Math.abs(maxZ));
+    const node = {
+      min0: minX - padX, min1: minY - padY, min2: minZ - padZ,
+      max0: maxX + padX, max1: maxY + padY, max2: maxZ + padZ,
+      leaf: false, left: null, right: null, indices: null
+    };
+    if (list.length <= BK_BVH_LEAF_SIZE) {
+      node.leaf = true;
+      node.indices = list;
+      return node;
+    }
+    const sx = cmaxX - cminX, sy = cmaxY - cminY, sz = cmaxZ - cminZ;
+    const axis = sx >= sy && sx >= sz ? 0 : (sy >= sz ? 1 : 2);
+    const sorted = list.slice();
+    sorted.sort((a, b) => {
+      const va = axis === 0 ? cenX[a] : (axis === 1 ? cenY[a] : cenZ[a]);
+      const vb = axis === 0 ? cenX[b] : (axis === 1 ? cenY[b] : cenZ[b]);
+      return va < vb ? -1 : (va > vb ? 1 : (a < b ? -1 : (a > b ? 1 : 0)));
+    });
+    const mid = sorted.length >> 1;
+    node.left = build(sorted.slice(0, mid));
+    node.right = build(sorted.slice(mid));
+    return node;
+  }
+  return build(ids);
+}
+
+function bkBoxEntryNode(node, ox, oy, oz, dx, dy, dz, maxT) {
+  let tmin = 0;
+  let tmax = maxT;
+  if (Math.abs(dx) < 1e-15) {
+    if (ox < node.min0 || ox > node.max0) return Infinity;
+  } else {
+    let a = (node.min0 - ox) / dx;
+    let b = (node.max0 - ox) / dx;
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    if (a > tmin) tmin = a;
+    if (b < tmax) tmax = b;
+    if (tmin > tmax) return Infinity;
+  }
+  if (Math.abs(dy) < 1e-15) {
+    if (oy < node.min1 || oy > node.max1) return Infinity;
+  } else {
+    let a = (node.min1 - oy) / dy;
+    let b = (node.max1 - oy) / dy;
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    if (a > tmin) tmin = a;
+    if (b < tmax) tmax = b;
+    if (tmin > tmax) return Infinity;
+  }
+  if (Math.abs(dz) < 1e-15) {
+    if (oz < node.min2 || oz > node.max2) return Infinity;
+  } else {
+    let a = (node.min2 - oz) / dz;
+    let b = (node.max2 - oz) / dz;
+    if (a > b) { const tmp = a; a = b; b = tmp; }
+    if (a > tmin) tmin = a;
+    if (b < tmax) tmax = b;
+    if (tmin > tmax) return Infinity;
+  }
+  return tmin;
+}
+
+// Nearest any-hit BVH cast. Orientation is intentionally not filtered here:
+// the non-opposite/front-facing rule differs from the validation print check,
+// and prediction must return the nearest source hit (front or backface) so
+// classification matches the naive traversal exactly.
+function bkCastBVH(tris, bvh, origin, dir, maxT) {
+  if (bvh === null || bvh === undefined) return null;
+  const ox = origin[0], oy = origin[1], oz = origin[2];
+  const dx = dir[0], dy = dir[1], dz = dir[2];
+  let best = null;
+  let bestKey = 0;
+  const stack = bkBvhStack;
+  stack.length = 0;
+  stack.push(bvh);
+  while (stack.length > 0) {
+    const node = stack.pop();
+    const limit = best !== null ? best.t + BK_RAY_TIE_EPS + 1e-9 : maxT + 2e-9;
+    if (bkBoxEntryNode(node, ox, oy, oz, dx, dy, dz, limit) === Infinity) continue;
+    if (node.leaf) {
+      const list = node.indices;
+      for (let k = 0; k < list.length; k++) {
+        const idx = list[k];
+        const hit = bkRayTriangle(origin, dir, tris[idx]);
+        if (!hit || hit.t > maxT + 1e-9) continue;
+        if (bkHitBetter(hit.t, idx, best ? best.t : null, bestKey)) {
+          best = { t: hit.t, u: hit.u, v: hit.v, index: idx };
+          bestKey = idx;
+        }
+      }
+    } else {
+      const lEntry = bkBoxEntryNode(node.left, ox, oy, oz, dx, dy, dz, limit);
+      const rEntry = bkBoxEntryNode(node.right, ox, oy, oz, dx, dy, dz, limit);
+      if (lEntry !== Infinity && rEntry !== Infinity) {
+        if (lEntry <= rEntry) {
+          stack.push(node.right);
+          stack.push(node.left);
+        } else {
+          stack.push(node.left);
+          stack.push(node.right);
+        }
+      } else if (lEntry !== Infinity) {
+        stack.push(node.left);
+      } else if (rEntry !== Infinity) {
+        stack.push(node.right);
+      }
+    }
+  }
+  return best;
+}
+
 function bkProjectPixel(uvReport, tr, i, j, ctx) {
   const resolution = uvReport.resolution;
   const pu = (i + 0.5) / resolution, pv = (j + 0.5) / resolution;
@@ -2143,24 +2324,41 @@ function bkProjectPixel(uvReport, tr, i, j, ctx) {
   const maxD = ctx.maxRayDistance;
   let bestSource = null;
   let bestSourceKey = 0;
-  for (let st = 0; st < ctx.sourceTriangles.length; st++) {
-    const tri = ctx.sourceTriangles[st];
-    const hit = bkRayTriangle(O, D, tri);
-    if (!hit || hit.t > maxD + 1e-9) continue;
-    if (bkHitBetter(hit.t, st, bestSource ? bestSource.t : null, bestSourceKey)) {
-      bestSource = { t: hit.t, u: hit.u, v: hit.v, tri: tri };
-      bestSourceKey = st;
+  if (ctx.sourceBvh !== null && ctx.sourceBvh !== undefined) {
+    const bvhHit = bkCastBVH(ctx.sourceTriangles, ctx.sourceBvh, O, D, maxD);
+    if (bvhHit !== null) {
+      bestSource = { t: bvhHit.t, u: bvhHit.u, v: bvhHit.v, tri: ctx.sourceTriangles[bvhHit.index] };
+      bestSourceKey = bvhHit.index;
+    }
+  } else {
+    for (let st = 0; st < ctx.sourceTriangles.length; st++) {
+      const tri = ctx.sourceTriangles[st];
+      const hit = bkRayTriangle(O, D, tri);
+      if (!hit || hit.t > maxD + 1e-9) continue;
+      if (bkHitBetter(hit.t, st, bestSource ? bestSource.t : null, bestSourceKey)) {
+        bestSource = { t: hit.t, u: hit.u, v: hit.v, tri: tri };
+        bestSourceKey = st;
+      }
     }
   }
   let bestNeighbor = null;
   let bestNeighborKey = 0;
-  for (let nt = 0; nt < ctx.neighborTriangles.length; nt++) {
-    const item = ctx.neighborTriangles[nt];
-    const hit = bkRayTriangle(O, D, item.tri);
-    if (!hit || hit.t > maxD + 1e-9) continue;
-    if (bkHitBetter(hit.t, nt, bestNeighbor ? bestNeighbor.t : null, bestNeighborKey)) {
-      bestNeighbor = { t: hit.t, u: hit.u, v: hit.v, tri: item.tri, item: item };
-      bestNeighborKey = nt;
+  if (ctx.neighborBvh !== null && ctx.neighborBvh !== undefined) {
+    const bvhNeighbor = bkCastBVH(ctx.neighborTris, ctx.neighborBvh, O, D, maxD);
+    if (bvhNeighbor !== null) {
+      const item = ctx.neighborTriangles[bvhNeighbor.index];
+      bestNeighbor = { t: bvhNeighbor.t, u: bvhNeighbor.u, v: bvhNeighbor.v, tri: item.tri, item: item };
+      bestNeighborKey = bvhNeighbor.index;
+    }
+  } else {
+    for (let nt = 0; nt < ctx.neighborTriangles.length; nt++) {
+      const item = ctx.neighborTriangles[nt];
+      const hit = bkRayTriangle(O, D, item.tri);
+      if (!hit || hit.t > maxD + 1e-9) continue;
+      if (bkHitBetter(hit.t, nt, bestNeighbor ? bestNeighbor.t : null, bestNeighborKey)) {
+        bestNeighbor = { t: hit.t, u: hit.u, v: hit.v, tri: item.tri, item: item };
+        bestNeighborKey = nt;
+      }
     }
   }
   let neighborRisk = null;
@@ -2283,13 +2481,41 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
     operator_cage_extrusion: actualInput.operator_cage_extrusion,
     operator_max_ray_distance: p.max_ray_distance
   };
+  let sourceBvh = null;
+  let neighborBvh = null;
+  const neighborTris = [];
+  if (p.projection_engine === "bvh") {
+    sourceBvh = bkBuildBVH(sourceWorld.triangles);
+    for (let ni = 0; ni < neighborWorld.triangles.length; ni++) neighborTris.push(neighborWorld.triangles[ni].tri);
+    neighborBvh = bkBuildBVH(neighborTris);
+  }
   const ctx = {
     cageExtrusion: p.cage_extrusion,
     maxRayDistance: p.max_ray_distance,
     greenChannel: p.green_channel,
     sourceTriangles: sourceWorld.triangles,
-    neighborTriangles: neighborWorld.triangles
+    neighborTriangles: neighborWorld.triangles,
+    neighborTris: neighborTris,
+    sourceBvh: sourceBvh,
+    neighborBvh: neighborBvh
   };
+  let digestA = 7;
+  let digestB = 13;
+  function bkDigestMix(value) {
+    const x = value | 0;
+    digestA = ((digestA * 31) + x) | 0;
+    digestB = ((digestB * 37) ^ x) | 0;
+  }
+  function bkDigestDistance(value) {
+    const q = Math.round(value * 1e9);
+    bkDigestMix(q | 0);
+    bkDigestMix((q / 4294967296) | 0);
+  }
+  function bkDigestString(text) {
+    let h = 0;
+    for (let i = 0; i < text.length; i++) h = (h * 131 + text.charCodeAt(i)) | 0;
+    return h;
+  }
   for (let ti = 0; ti < uvReport.tris.length; ti++) {
     const tr = uvReport.tris[ti];
     if (!tr) continue;
@@ -2344,6 +2570,29 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
           if (examples.invalid_predictions.length < BK_MAX_PROJECTION_SAMPLES) examples.invalid_predictions.push(res);
         }
         const predictedValid = cat === "valid_source_hit";
+        let catCode = 4;
+        if (cat === "valid_source_hit") catCode = 1;
+        else if (cat === "source_backface_hit") catCode = 2;
+        else if (cat === "empty_ray") catCode = 3;
+        bkDigestMix(catCode);
+        bkDigestMix(res.source_triangle === undefined ? -1 : res.source_triangle);
+        bkDigestDistance(res.hit_distance === undefined ? 0 : res.hit_distance);
+        if (res.encoded) {
+          bkDigestMix(Math.round(res.encoded[0] * 1e6));
+          bkDigestMix(Math.round(res.encoded[1] * 1e6));
+          bkDigestMix(Math.round(res.encoded[2] * 1e6));
+        } else {
+          bkDigestMix(0); bkDigestMix(0); bkDigestMix(0);
+        }
+        const hasRisk = res.neighbor_risk && res.neighbor_risk.risk ? 1 : 0;
+        bkDigestMix(hasRisk);
+        if (hasRisk) {
+          bkDigestMix(bkDigestString(String(res.neighbor_risk.neighbor_part || "")));
+          bkDigestMix(res.neighbor_risk.neighbor_triangle);
+          bkDigestDistance(res.neighbor_risk.neighbor_hit_distance);
+        } else {
+          bkDigestMix(0); bkDigestMix(0); bkDigestMix(0); bkDigestMix(0);
+        }
         const actualHit = bkIsTransmitHit(actualInput.linear, idx);
         if (actualHit) {
           actualTotals.strict_interior_actual_hits++;
@@ -2385,6 +2634,14 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
     actualTotals.strict_interior_actual_hits_matching_predicted_valid === totals.valid_source_hits;
   return {
     report: {
+      engine: p.projection_engine,
+      bvh: {
+        source_triangles: sourceWorld.triangles.length,
+        neighbor_triangles: neighborWorld.triangles.length,
+        leaf_size: BK_BVH_LEAF_SIZE,
+        orientation_rule: "nearest any-hit only; front/back classification happens after the cast; no validation-style opposite-face filtering or skipping",
+        world_distance_preserved: true
+      },
       binding: {
         target_part: p.part,
         source_part: p.source_part,
@@ -2402,6 +2659,13 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
         passed: rayPassed,
         groups: groupRows,
         source_triangles: sourceWorld.triangles.length,
+        prediction_digest: {
+          engine: p.projection_engine,
+          rays: totals.total_rays,
+          hash_a: digestA,
+          hash_b: digestB,
+          fields: "category, source_triangle, hit_distance*1e9, encoded normal*1e6, neighbor risk flag/part/triangle/distance*1e9"
+        },
         examples: {
           empty_rays: examples.empty_rays,
           source_backface_hits: examples.source_backface_hits,

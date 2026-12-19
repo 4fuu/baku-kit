@@ -7,8 +7,10 @@
 # target UV and unexpanded EMIT occupancy, independent tangent-normal direction
 # checks after external PNG decode on normal/rotated/mirrored UV islands over a
 # slanted convex ridge, positive/negative green convention, source binding,
-# cage/range binding, empty/backface/neighbor projection failures, shape-key and
-# modifier rejection, failure-safe output, delivery-copy isolation and reopen.
+# cage/range world-scale binding, empty/backface/neighbor projection failures,
+# world-space BVH vs naive traversal parity on parallel rays, near-equidistant
+# hits, exact ties and far neighbors, shape-key/modifier/shading rejection,
+# failure-safe output, delivery-copy isolation and reopen.
 #
 # Environment:
 #   BK_BA        path to Baku 0.7.5 ba executable
@@ -35,14 +37,15 @@ RT="$WORK/rt"
 SOURCE="$WORK/source"
 DELIVERY="$WORK/delivery"
 MOVED="$WORK/moved"
-mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_world" "$DELIVERY/out_world_fail" "$MOVED"
+mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_world" "$DELIVERY/out_world_fail" "$DELIVERY/out_bvh" "$MOVED"
 export BAKU_GPU=0
 
 S_BUILD="bkn-build-$$"
 S_MAIN="bkn-main-$$"
 S_WORLD="bkn-world-$$"
+S_BVH="bkn-bvh-$$"
 S_REOPEN="bkn-reopen-$$"
-SESSIONS="$S_BUILD $S_MAIN $S_WORLD $S_REOPEN"
+SESSIONS="$S_BUILD $S_MAIN $S_WORLD $S_BVH $S_REOPEN"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -340,6 +343,105 @@ chmod u+w "$DELIVERY/world_delivery.blend" "$SOURCE/world_source.blend"
 sha256sum "$SOURCE/world_source.blend" >> "$WORK/source.sha256"
 sha256sum "$DELIVERY/world_delivery.blend" >> "$WORK/delivery.sha256"
 
+# BVH-vs-naive fixture: flat target (all rays parallel to -Z), two crossing
+# near-equidistant source planes with distinct normals separated by 5e-4 at
+# the target center, an exact-tie duplicate source quad with the same normal,
+# a far behind-source neighbor hit within range (farther than source), and a
+# spatially distant neighbor grid.
+cat > "$WORK/build_bvh.js" <<'JS'
+function makeMat(name) { const mat = D.materials.new(name); mat.use_nodes = true; return mat; }
+function makeObject(name, id, verts, faces, uvs, mat) {
+  const me = D.meshes.new(name + "Mesh");
+  me.from_pydata(verts, [], faces);
+  me.update();
+  const uv = me.uv_layers.new({ name: "BakeUV" });
+  for (let i = 0; i < uvs.length; i++) {
+    uv.data[i].uv.x = uvs[i][0];
+    uv.data[i].uv.y = uvs[i][1];
+  }
+  me.materials.append(mat);
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  return ob;
+}
+function appendPlane(verts, faces, uvs, nx, ny, x0, x1, y0, y1, zf, record) {
+  const base = verts.length;
+  for (let iy = 0; iy <= ny; iy++) {
+    const y = y0 + (y1 - y0) * iy / ny;
+    for (let ix = 0; ix <= nx; ix++) {
+      const x = x0 + (x1 - x0) * ix / nx;
+      verts.push([x, y, zf(x, y)]);
+    }
+  }
+  for (let iy = 0; iy < ny; iy++) {
+    for (let ix = 0; ix < nx; ix++) {
+      const a = base + iy * (nx + 1) + ix;
+      const b = a + 1;
+      const c = a + nx + 2;
+      const d = a + nx + 1;
+      faces.push([a, b, c, d]);
+      uvs.push([0, 0], [1, 0], [1, 1], [0, 1]);
+      if (record && ix === record.ix && iy === record.iy) {
+        record.quad = [[verts[a][0], verts[a][1], verts[a][2]],
+                       [verts[b][0], verts[b][1], verts[b][2]],
+                       [verts[c][0], verts[c][1], verts[c][2]],
+                       [verts[d][0], verts[d][1], verts[d][2]]];
+      }
+    }
+  }
+}
+
+const targetVerts = [];
+for (let iy = 0; iy < 2; iy++) {
+  const y = iy === 0 ? -0.5 : 0.5;
+  for (const x of [-1, 0.2, 1]) targetVerts.push([x, y, 0]);
+}
+const targetFaces = [[0, 1, 4, 3], [1, 2, 5, 4]];
+const targetUVs = [];
+for (const face of targetFaces) {
+  for (const vi of face) {
+    const p = targetVerts[vi];
+    targetUVs.push([0.125 + (p[0] + 1) * 0.375, 0.125 + (p[1] + 0.5) * 0.75]);
+  }
+}
+const low = makeObject("BvhLow", "bvh/low", targetVerts, targetFaces, targetUVs, makeMat("BvhLowMat"));
+
+const sourceVerts = [], sourceFaces = [], sourceUVs = [];
+const aRecord = { ix: 2, iy: 0, quad: null };
+appendPlane(sourceVerts, sourceFaces, sourceUVs, 4, 2, -1.05, 1.05, -0.55, 0.55,
+  (x) => 0.5 + 0.1 * x, aRecord);
+appendPlane(sourceVerts, sourceFaces, sourceUVs, 4, 2, -1.05, 1.05, -0.55, 0.55,
+  (x) => 0.5 - 0.1 * x - 0.0005, null);
+const dupBase = sourceVerts.length;
+for (const p of aRecord.quad) sourceVerts.push([p[0], p[1], p[2]]);
+sourceFaces.push([dupBase, dupBase + 1, dupBase + 2, dupBase + 3]);
+sourceUVs.push([0, 0], [1, 0], [1, 1], [0, 1]);
+makeObject("BvhHigh", "bvh/high", sourceVerts, sourceFaces, sourceUVs, makeMat("BvhHighMat"));
+
+const behindVerts = [], behindFaces = [], behindUVs = [];
+appendPlane(behindVerts, behindFaces, behindUVs, 4, 4, -1.05, 1.05, -0.55, 0.55,
+  () => -1.2, null);
+makeObject("BvhNeighborBehind", "bvh/neighbor-behind", behindVerts, behindFaces, behindUVs, makeMat("BvhNeighborMat"));
+const farVerts = [], farFaces = [], farUVs = [];
+appendPlane(farVerts, farFaces, farUVs, 4, 4, 8, 10, -1, 1, () => 0.5, null);
+makeObject("BvhNeighborFar", "bvh/neighbor-far", farVerts, farFaces, farUVs, makeMat("BvhFarMat"));
+
+for (const ob of C.scene.objects) ob.select_set(false);
+low.select_set(true);
+C.view_layer.objects.active = low;
+C.view_layer.update();
+bpy.ops.wm.save_as_mainfile({ filepath: params.root + "/bvh_source.blend" });
+return { ok: true, objects: Array.from(C.scene.objects, (o) => o.name) };
+JS
+reset_empty "$S_BUILD"
+run_script "$S_BUILD" "$WORK/build_bvh.js" "{\"root\":\"$SOURCE\"}" "$WORK/build_bvh.json"
+close_session "$S_BUILD"
+cp "$SOURCE/bvh_source.blend" "$DELIVERY/bvh_delivery.blend"
+chmod u+w "$DELIVERY/bvh_delivery.blend" "$SOURCE/bvh_source.blend"
+sha256sum "$SOURCE/bvh_source.blend" >> "$WORK/source.sha256"
+sha256sum "$DELIVERY/bvh_delivery.blend" >> "$WORK/delivery.sha256"
+
 cat > "$WORK/probe.js" <<'JS'
 function nums(arr) { return Array.from(arr || [], (v) => typeof v === "number" ? Math.round(v * 1e6) / 1e6 : v); }
 const objects = Array.from(D.objects, (ob) => ({
@@ -619,6 +721,7 @@ run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/custom-source-low\",
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/mod-low\",\"source_part\":\"fixture/mod-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/mod.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/mod.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/overlap-low\",\"source_part\":\"fixture/overlap-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/overlap.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.5}" "$WORK/overlap.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/bad_cage.png\",\"cage_extrusion\":0,\"max_ray_distance\":1.2}" "$WORK/bad_cage.json"
+run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/bad_engine.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.2,\"projection_engine\":\"octree\"}" "$WORK/bad_engine.json"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/bad_range.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":0}" "$WORK/bad_range.json"
 printf 'SENTINEL-NORMAL-PNG' > "$DELIVERY/out_fail/sentinel.png"
 run_normal "$S_MAIN" "{\"op\":\"normal\",\"part\":\"fixture/normal-low\",\"source_part\":\"fixture/normal-high\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/sentinel.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":1.2}" "$WORK/output_exists.json"
@@ -716,10 +819,11 @@ ov = expect_error("overlap", "UV_OVERLAP")
 assert ov["error"]["details"]["uv"]["overlap"]["pair_count"] > 0, ov["error"]["details"]
 expect_error("bad_cage", "INVALID_OPTION")
 expect_error("bad_range", "INVALID_OPTION")
+expect_error("bad_engine", "INVALID_OPTION")
 oe = expect_error("output_exists", "OUTPUT_EXISTS")
 assert oe["error"]["details"]["phase"] == "preflight"
 assert open(os.path.join(delivery, "out_fail", "sentinel.png"), "rb").read() == b"SENTINEL-NORMAL-PNG"
-for name in ["miss", "range", "back", "shape_target", "shape_source", "shade_two", "shade_six", "shade_sharp", "shade_custom_target", "shade_custom_source", "mod", "overlap", "bad_cage", "bad_range"]:
+for name in ["miss", "range", "back", "shape_target", "shape_source", "shade_two", "shade_six", "shade_sharp", "shade_custom_target", "shade_custom_source", "mod", "overlap", "bad_cage", "bad_range", "bad_engine"]:
     assert not os.path.exists(os.path.join(delivery, "out_fail", name + ".png")), name
 print("ok: projection categories / neighbor risk / shading / static / UV failures isolated; alpha is never source-hit evidence")
 PY
@@ -873,9 +977,82 @@ print("ok: world cage/range scale matrix (1x/object2x/parent2x) identical 960/96
 PY
 
 # ---------------------------------------------------------------------------
-# 5. Reopen delivery copy, residue and source/delivery hash checks
+# 5. BVH and naive traversal agreement on the same parallel ray set
 # ---------------------------------------------------------------------------
-log "5. Reopen delivery copy, restore check and source/delivery hashes"
+log "5. BVH vs naive traversal: parallel rays, near ties, far neighbor"
+open_existing "$S_BVH" "$DELIVERY/bvh_delivery.blend"
+run_normal "$S_BVH" "{\"op\":\"normal\",\"part\":\"bvh/low\",\"source_part\":\"bvh/high\",\"target_uv\":\"BakeUV\",\"resolution\":65,\"margin_px\":0,\"output\":\"$DELIVERY/out_bvh/naive.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":2.5,\"projection_engine\":\"naive\"}" "$WORK/bvh_naive.json"
+run_normal "$S_BVH" "{\"op\":\"normal\",\"part\":\"bvh/low\",\"source_part\":\"bvh/high\",\"target_uv\":\"BakeUV\",\"resolution\":65,\"margin_px\":0,\"output\":\"$DELIVERY/out_bvh/bvh.png\",\"cage_extrusion\":1.0,\"max_ray_distance\":2.5,\"projection_engine\":\"bvh\"}" "$WORK/bvh_bvh.json"
+run_script "$S_BVH" "$WORK/probe.js" "{}" "$WORK/probe_bvh_after.json"
+close_session "$S_BVH"
+
+python3 - "$WORK" "$DELIVERY" "$MOVED" "$CONVERT" <<'PY'
+import collections, json, math, os, subprocess, sys
+w, delivery, moved, convert = sys.argv[1:5]
+def load(name): return json.load(open(os.path.join(w, name + ".json.result")))
+def decode(path): return subprocess.run([convert, path, "-depth", "8", "rgba:-"], check=True, capture_output=True).stdout
+
+naive = load("bvh_naive")
+bvh = load("bvh_bvh")
+for label, r, engine in [("naive", naive, "naive"), ("bvh", bvh, "bvh")]:
+    assert r["ok"] is True and r["changed"] is False and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
+    assert r["params"]["projection_engine"] == engine, label
+    p = r["report"]["projection"]
+    assert p["engine"] == engine and p["bvh"]["source_triangles"] == 34, (label, p["bvh"])
+    assert p["bvh"]["neighbor_triangles"] == 64 and p["bvh"]["leaf_size"] == 8, p["bvh"]
+    assert "nearest any-hit" in p["bvh"]["orientation_rule"] and p["bvh"]["world_distance_preserved"] is True
+    rp = p["ray_prediction"]
+    assert rp["passed"] is True and rp["counts"]["total_rays"] > 2000, rp["counts"]
+    assert rp["counts"]["total_rays"] == rp["counts"]["valid_source_hits"], rp["counts"]
+    assert rp["counts"]["empty_rays"] == 0 and rp["counts"]["source_backface_hits"] == 0 and rp["counts"]["invalid_predictions"] == 0
+    nr = p["unselected_neighbor_risk"]
+    assert nr["risk_only"] is True and nr["neighbors_selected"] is False
+    assert nr["counts"]["total_rays"] == rp["counts"]["total_rays"] and nr["counts"]["rays_with_risk"] == 0, nr["counts"]
+    nids = sorted(o["id"] for o in nr["neighbor_objects"])
+    assert nids == ["bvh/neighbor-behind", "bvh/neighbor-far"], nids
+    assert p["actual_hit_transmission"]["strict_interior_actual_hits"] == rp["counts"]["total_rays"]
+    assert p["actual_hit_transmission"]["mismatch_count"] == 0
+    nv = r["report"]["normal"]["actual_normal_check"]
+    assert nv["passed"] is True and nv["mismatch_count"] == 0 and nv["strict_interior_checked"] == rp["counts"]["total_rays"], nv
+    dg = rp["prediction_digest"]
+    assert dg["engine"] == engine and dg["rays"] == rp["counts"]["total_rays"], dg
+
+pnaive = naive["report"]["projection"]["ray_prediction"]
+pbvh = bvh["report"]["projection"]["ray_prediction"]
+assert pnaive["counts"] == pbvh["counts"] and pnaive["groups"] == pbvh["groups"]
+assert pnaive["prediction_digest"]["hash_a"] == pbvh["prediction_digest"]["hash_a"], (pnaive["prediction_digest"], pbvh["prediction_digest"])
+assert pnaive["prediction_digest"]["hash_b"] == pbvh["prediction_digest"]["hash_b"], (pnaive["prediction_digest"], pbvh["prediction_digest"])
+assert naive["report"]["projection"]["actual_hit_transmission"] == bvh["report"]["projection"]["actual_hit_transmission"]
+assert naive["report"]["normal"]["actual_normal_check"] == bvh["report"]["normal"]["actual_normal_check"]
+assert load("bvh_naive")["report"]["projection"]["ray_prediction"]["source_triangles"] == 34
+
+for fn in ["naive.png", "bvh.png"]:
+    assert os.path.exists(os.path.join(delivery, "out_bvh", fn)), fn
+raw_naive = decode(os.path.join(delivery, "out_bvh", "naive.png"))
+raw_bvh = decode(os.path.join(delivery, "out_bvh", "bvh.png"))
+assert raw_naive == raw_bvh, "BVH and naive produced different PNG bytes"
+R = 65
+def pixel(raw, x, y):
+    o = ((R - 1 - y) * R + x) * 4
+    return tuple(raw[o:o + 4])
+# Center pixel (u=v=0.5) is where both source planes differ by 5e-4:
+# A (normal x=-0.1) is nearer and must be selected. The next column right
+# must stay A, the next column left must switch to B (normal x=+0.1).
+xc, yc = 32, 32
+assert abs((pixel(raw_bvh, xc, yc)[0]) - 115) <= 1 and pixel(raw_bvh, xc, yc)[3] == 255, pixel(raw_bvh, xc, yc)
+assert abs(pixel(raw_bvh, xc + 1, yc)[0] - 115) <= 1, pixel(raw_bvh, xc + 1, yc)
+assert abs(pixel(raw_bvh, xc - 1, yc)[0] - 140) <= 1, pixel(raw_bvh, xc - 1, yc)
+assert pixel(raw_bvh, xc, yc)[1] == 128 and pixel(raw_bvh, xc, yc)[2] >= 253, pixel(raw_bvh, xc, yc)
+assert pixel(raw_naive, xc, yc) == pixel(raw_bvh, xc, yc)
+for fn in ["naive.png", "bvh.png"]:
+    os.replace(os.path.join(delivery, "out_bvh", fn), os.path.join(moved, "bvh_" + fn))
+print("ok: BVH and naive traverse the same parallel-ray near-tie/far-neighbor set identically")
+PY
+
+# ---------------------------------------------------------------------------
+# 6. Reopen delivery copy, residue and source/delivery hash checks
+# ---------------------------------------------------------------------------
+log "6. Reopen delivery copy, restore check and source/delivery hashes"
 open_existing "$S_REOPEN" "$DELIVERY/normal_delivery.blend"
 run_script "$S_REOPEN" "$WORK/probe.js" "{}" "$WORK/probe_reopen.json"
 close_session "$S_REOPEN"
@@ -900,5 +1077,6 @@ rm -f "$DELIVERY/out_fail/sentinel.png"
 sha256sum -c "$WORK/source.sha256" >/dev/null
 sha256sum -c "$WORK/delivery.sha256" >/dev/null
 [[ -z "$(ls -A "$DELIVERY/out")" ]] || fail "delivery out directory not empty after moving PNGs"
+[[ -z "$(ls -A "$DELIVERY/out_bvh")" ]] || fail "delivery out_bvh directory not empty after moving PNGs"
 [[ -z "$(find "$DELIVERY/out_fail" -type f)" ]] || fail "failure outputs wrote files"
 log "PASS: all normal/projection checks passed"
