@@ -2,7 +2,10 @@
 
 Requires the shared CLI wiring for `bk deliver` (see docs/delivery.md).
 Run with bk and Baku 0.7.5 on PATH, or set BK and BK_BA. Set SURFACES_KEEP to
-a new directory to retain evidence, packages and comparison images. The test uses
+a new directory on a short path to retain evidence, packages and comparison
+images; an existing path is refused without modification. Baku session socket
+paths under the retained bk-home must fit within the 100-byte Unix socket limit,
+so a 105-byte socket path fails. The test uses
 public bk commands, CPU Cycles, locally generated PNG textures and the Python
 standard library only; it needs no Node.js, GPU or downloaded assets.
 
@@ -1437,10 +1440,18 @@ def surfaces(root):
 if __name__ == '__main__':
     keep = os.getenv('SURFACES_KEEP')
     if keep:
-        root = Path(keep).resolve()
-        root.mkdir(parents=True, exist_ok=True)
+        candidate = Path(keep)
+        if candidate.exists() or candidate.is_symlink():
+            raise SystemExit(
+                f'SURFACES_KEEP must be a new directory; refusing existing path: {candidate}')
+        root = candidate.resolve()
+        try:
+            root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            raise SystemExit(
+                f'SURFACES_KEEP must be a new directory; refusing existing path: {root}')
         bk_home = root / 'bk-home'
-        bk_home.mkdir(parents=True, exist_ok=True)
+        bk_home.mkdir()
         os.environ.update(BK_HOME=str(bk_home), BAKU_GPU='0')
         try:
             surfaces(root)
@@ -1451,7 +1462,7 @@ if __name__ == '__main__':
         with TemporaryDirectory(prefix='bk-') as home:
             root = Path(home)
             bk_home = root / 'bk-home'
-            bk_home.mkdir(parents=True, exist_ok=True)
+            bk_home.mkdir()
             os.environ.update(BK_HOME=str(bk_home), BAKU_GPU='0')
             try:
                 surfaces(root)
