@@ -1376,6 +1376,19 @@ lineMe.update();
 const lineOb = D.objects.new("LineSource", lineMe);
 C.scene.collection.objects.link(lineOb);
 lineOb["bk_id"] = "fixture/line_mesh";
+
+const shearParent = D.objects.new("ShearParent", null);
+C.scene.collection.objects.link(shearParent);
+shearParent.location = [0.2, 0.1, 0];
+shearParent.scale = [2, 1, 1];
+shearParent["bk_id"] = "fixture/shear_parent";
+const shearChild = D.objects.new("ShearSrc", boxMesh("ShearSrcMesh", [-0.1, -0.05, -0.02], [0.1, 0.05, 0.02]));
+C.scene.collection.objects.link(shearChild);
+shearChild.parent = shearParent;
+shearChild.location = [0.1, 0, 0];
+shearChild.rotation_euler = [0.2, 0.3, 0.7];
+shearChild["bk_id"] = "fixture/shear_src";
+shearChild["bk_label"] = "Shear Source";
 C.view_layer.update();
 return { ok: true };
 JS
@@ -1389,6 +1402,10 @@ run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/empty_mesh","count":2
 run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/line_mesh","count":2}' "$WORK/val29.json" EMPTY_SURFACE "no non-degenerate triangles"
 run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/child_mesh","surface":"fixture/empty_parent","count":2}' "$WORK/val30.json" TARGET_NOT_MESH "surface bk_id"
 run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/child_mesh","surface":"fixture/dup","count":2}' "$WORK/val31.json" DUPLICATE_TARGET_ID "surface bk_id"
+run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/child_mesh","surface":"fixture/line_mesh","count":2}' "$WORK/val32.json" EMPTY_SURFACE "surface part 'fixture/line_mesh'"
+run_pattern_fail "$S_VAL2" '{"op":"radial","part":"fixture/shear_src","count":2}' "$WORK/val33.json" UNSUPPORTED_SOURCE_TRANSFORM "contains shear"
+run_pattern_fail "$S_VAL2" '{"op":"path","part":"fixture/shear_src","count":2,"path":[[0,0,0],[1,0,0]]}' "$WORK/val34.json" UNSUPPORTED_SOURCE_TRANSFORM "contains shear"
+run_pattern_fail "$S_VAL2" '{"op":"scatter","part":"fixture/shear_src","count":2}' "$WORK/val35.json" UNSUPPORTED_SOURCE_TRANSFORM "contains shear"
 run_probe "$S_VAL2" "$WORK/val2_after_probe.json"
 close_session "$S_VAL2"
 
@@ -1405,7 +1422,7 @@ assert_same_source(before, after, "PathSrc")
 before = load(os.path.join(w, "val2_before_probe.json"))
 after = load(os.path.join(w, "val2_after_probe.json"))
 assert before == after, "source validation failure mutated the scene"
-for n in range(1, 32):
+for n in range(1, 36):
     path = os.path.join(w, "val%02d.json.result" % n)
     assert os.path.exists(path), "missing validation result " + path
     r = load(path)
@@ -1413,6 +1430,35 @@ for n in range(1, 32):
     assert isinstance(r["error"].get("code"), str) and r["error"]["code"]
     assert isinstance(r["error"].get("message"), str) and r["error"]["message"]
     assert isinstance(r["error"].get("hint"), str) and r["error"]["hint"]
+
+surface_err = load(os.path.join(w, "val32.json.result"))
+assert surface_err["error"]["code"] == "EMPTY_SURFACE"
+msg = surface_err["error"]["message"]
+assert "fixture/line_mesh" in msg and "fixture/child_mesh" not in msg, msg
+assert surface_err["error"].get("details", {}).get("surface") == "fixture/line_mesh"
+
+shear = find_obj(before, "ShearSrc")
+sm = shear["matrix"]
+cols = [
+    [sm[0], sm[4], sm[8]],
+    [sm[1], sm[5], sm[9]],
+    [sm[2], sm[6], sm[10]],
+]
+lens = [vlen(c) for c in cols]
+dots = [
+    abs(vdot(cols[0], cols[1]) / (lens[0] * lens[1])),
+    abs(vdot(cols[0], cols[2]) / (lens[0] * lens[2])),
+    abs(vdot(cols[1], cols[2]) / (lens[1] * lens[2])),
+]
+assert max(dots) > 0.05, ("fixture is not sheared", dots)
+for n in (33, 34, 35):
+    r = load(os.path.join(w, "val%02d.json.result" % n))
+    assert r["error"]["code"] == "UNSUPPORTED_SOURCE_TRANSFORM", r
+    assert "fixture/shear_src" in r["error"]["message"], r["error"]
+    assert "shear" in r["error"]["message"].lower(), r["error"]
+    assert r["error"].get("details", {}).get("source") == "fixture/shear_src"
+    axis_dots = r["error"]["details"].get("axis_dots", [])
+    assert axis_dots and max(abs(x) for x in axis_dots) > 1e-4, axis_dots
 print("ok: validation and target errors return structured failures with zero writes")
 PY
 

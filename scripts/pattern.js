@@ -644,6 +644,31 @@ function bkReadWorldMatrixMetric(ob, scale) {
   return m;
 }
 
+function bkValidateSourceTransform(p, m) {
+  const c0 = [m[0], m[4], m[8]];
+  const c1 = [m[1], m[5], m[9]];
+  const c2 = [m[2], m[6], m[10]];
+  const l0 = bkVLen(c0), l1 = bkVLen(c1), l2 = bkVLen(c2);
+  if (l0 <= BK_EPSILON || l1 <= BK_EPSILON || l2 <= BK_EPSILON) {
+    throw bkFail("UNSUPPORTED_SOURCE_TRANSFORM",
+      "source part '" + p.part + "' world transform is singular or has zero scale",
+      "Restore nonzero scale on every source axis before patterning",
+      { source: p.part });
+  }
+  const d01 = (c0[0] * c1[0] + c0[1] * c1[1] + c0[2] * c1[2]) / (l0 * l1);
+  const d02 = (c0[0] * c2[0] + c0[1] * c2[1] + c0[2] * c2[2]) / (l0 * l2);
+  const d12 = (c1[0] * c2[0] + c1[1] * c2[1] + c1[2] * c2[2]) / (l1 * l2);
+  if (Math.abs(d01) > 1e-5 || Math.abs(d02) > 1e-5 || Math.abs(d12) > 1e-5) {
+    throw bkFail("UNSUPPORTED_SOURCE_TRANSFORM",
+      "source part '" + p.part + "' world transform contains shear and cannot be represented by editable object transforms",
+      "Use a source whose world axes stay orthogonal (avoid a rotated child under a nonuniformly scaled parent), or bake/remove the shear before patterning",
+      {
+        source: p.part,
+        axis_dots: [bkClean(d01), bkClean(d02), bkClean(d12)]
+      });
+  }
+}
+
 function bkReadVertexCoords(me) {
   const nv = me.vertices.length;
   const co = new Float32Array(nv * 3);
@@ -939,8 +964,9 @@ function bkBuildScatterRecords(p, sourceMatrix, surfaceMatrix, surfaceCoords, su
   }
   if (triangles.length === 0 || !(totalArea > 0)) {
     throw bkFail("EMPTY_SURFACE",
-      "source part '" + p.part + "' has no non-degenerate triangles to scatter on",
-      "Use a MESH with faces and nonzero world surface area; scatter samples triangles by area");
+      "surface part '" + p.surface + "' has no non-degenerate triangles to scatter on",
+      "Use a surface MESH with faces and nonzero world surface area; scatter samples surface triangles by area",
+      { surface: p.surface });
   }
   const cumulative = [];
   let sum = 0;
@@ -1020,6 +1046,7 @@ function bkPlanPattern(rawParams) {
     throw bkFail("EMPTY_SOURCE", "source part '" + p.part + "' has no vertices",
       "Choose a MESH part with geometry as the pattern source");
   }
+  bkValidateSourceTransform(p, sourceMatrix);
   const sourceBounds = bkBoundsFromCoords(coords, sourceMatrix, "source geometry");
   const sourceOrigin = [sourceMatrix[3], sourceMatrix[7], sourceMatrix[11]];
 
