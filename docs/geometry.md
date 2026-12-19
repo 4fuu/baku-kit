@@ -1,55 +1,123 @@
-# Geometry generators
+# Geometry operations
 
-`scripts/geometry.js` is the Phase 2 geometry prototype for Baku 0.7.5. It currently implements one general operation, `revolve`: a 2D `[r,z]` profile revolved around the local +Z axis into a closed mesh. The file also carries a pure geometry kernel that code generation can reuse. Rounded solids, profile sections, sweeps, lofts and curve-to-mesh follow after coordinator and advisor review of this sample.
+`scripts/geometry.js` provides generic mesh construction for Baku 0.7.5. The CLI command is `bk geometry <op> <part> <options-json>`; the Rust command combines `op`, `part` and the options fields into the single `params` object read by the script. The same script is the single entry point `bkRunGeometry(params)` and also exposes preflight helpers for generated multi-part sources.
 
-## Units and axes
+## Units and common parameters
 
-- Units are metres, like `scripts/chair.js` and `scripts/edit.js`.
-- +Z is up, +X is width, and the front faces -Y. Revolve spins around local +Z at local X=Y=0.
-- In a `METRIC` scene with `scale_length = 1` (metres), root scale is `1`. With another positive `scale_length`, the root empty is scaled by `1 / scale_length` while mesh coordinates stay in metres, so physical dimensions remain in metres through `scripts/inspect.js`, `scripts/edit.js` and GLB export.
-- `location` translates the part origin in metres relative to its root.
+Units are metres, +Z is up, +X is width, and the front faces -Y. Every operation accepts:
 
-## Parameters
-
-The script reads a JSON object from the Psychoscript global `params` and rejects unknown keys.
-
-| Name | Type and range | Default | Meaning |
+| Name | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `op` | string, `"revolve"` | required | Geometry operation. Only `revolve` is implemented in this prototype; other strings return `UNSUPPORTED_OPERATION`. |
-| `part` | string matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` | required | Stable part key used in object names and `bk_id` values. |
-| `label` | string, 1 to 120 characters | `part` | Display label stored as `bk_label`. Names and IDs do not depend on it. |
-| `profile` | array of `[r,z]` finite numbers in metres | required | Profile in the radial-axial half-plane. `r >= 0`. 2 to 512 points. |
-| `closed` | boolean | `false` | `false` joins an open profile with axis poles; `true` joins the last profile point back to the first without axis poles. |
-| `segments` | integer, 3 to 256 | `64` | Radial divisions around +Z. |
-| `location` | `[x,y,z]` finite numbers in metres | `[0,0,0]` | Part origin translation. |
+| `op` | string | required | One of `revolve`, `rounded_box`, `extrude`, `sweep`, `loft`, `curve_mesh`. |
+| `part` | string matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` | required | Stable key used in all names and `bk_id` values. |
+| `label` | string, 1 to 120 characters | `part` | Display label stored as `bk_label`; names and IDs do not depend on it. |
+| `location` | `[x,y,z]` metres | `[0,0,0]` | Part origin translation. |
 
-### Profile rules
+In a `METRIC` scene with positive `scale_length`, the root empty is scaled by `1 / scale_length` while mesh coordinates stay in metres, so physical dimensions stay in metres through `scripts/inspect.js`, `scripts/edit.js` and GLB export.
 
-An **open profile** (`closed: false`) must start and end on the axis (`r = 0`); interior points must have `r > 0`. Revolving it creates one merged pole vertex at each axis endpoint and a closed watertight solid. This covers solid profiles and hollow-walled profiles such as a cup with wall thickness.
+All geometry is checked against Baku's float32 mesh storage before any scene write. Points that collapse or produce a degenerate face at float32 precision are rejected with a structured error instead of writing degenerate faces.
 
-A **closed profile** (`closed: true`) must stay off the axis (`r > 0` for every point), have at least 3 points, and must not repeat its first point at the end. It creates a closed ring such as a torus or washer.
+## Operations
 
-In both modes:
-
-- Consecutive duplicate points, zero-length segments, 180-degree reversals, self-intersections and zero-area profiles are rejected.
-- Profile winding is normalized automatically. A clockwise profile is reversed so the resolved `params.profile` is always counter-clockwise in the `(r,z)` plane and generated faces point outward.
-- A single profile with radius on the axis only at its endpoints may vary radius and height freely, including concave or hollow wall sections.
-
-Example `revolve` call:
+### `revolve`
 
 ```json
 {
   "op": "revolve",
-  "part": "vase",
-  "label": "Sample Vessel",
+  "part": "vessel",
+  "label": "Vessel Body",
   "profile": [[0,0],[0.055,0],[0.06,0.012],[0.08,0.10],[0.07,0.19],[0.048,0.245],[0.052,0.27],[0,0.27]],
   "segments": 64
 }
 ```
 
-## Result convention
+| Field | Rules |
+| --- | --- |
+| `profile` | `[[r,z], ...]` in metres, 2 to 512 points. `closed:false` requires first and last `r=0`, interior `r>0` (solid or hollow vessel walls). `closed:true` requires every `r>0` (ring or torus) and 3 to 512 points. |
+| `closed` | Boolean, default `false`. |
+| `segments` | Integer 3 to 256, default `64`. |
 
-Success returns a JSON object directly from `script.run`:
+The profile is normalized counter-clockwise in `(r,z)`. Open profiles merge one pole vertex at each axis endpoint; closed profiles connect the last point back to the first. Faces are consistently wound outward.
+
+### `rounded_box`
+
+```json
+{"op":"rounded_box","part":"housing","size":[0.4,0.3,0.2],"radius":0.03,"segments":8}
+```
+
+| Field | Rules |
+| --- | --- |
+| `size` | `[x,y,z]` full extents in metres, each greater than zero. The box is centered on its local origin. |
+| `radius` | Non-negative corner/edge radius in metres, at most `min(size)/2`, default `0`. |
+| `segments` | Integer 2 to 32, default `8`; subdivisions per cube face used to build the rounded surface. |
+
+The mesh is the Minkowski sum of an inner box and a sphere of `radius`, with flat face regions and rounded edges/corners.
+
+### `extrude`
+
+```json
+{"op":"extrude","part":"bracket","profile":[[0,0],[0.1,0],[0.1,0.03],[0.03,0.03],[0.03,0.1],[0,0.1]],"height":0.05}
+```
+
+| Field | Rules |
+| --- | --- |
+| `profile` | Closed simple 2D polygon `[[x,y], ...]` in metres, 3 to 512 points, no holes. Winding is normalized counter-clockwise. |
+| `height` | Positive finite extrusion length in metres along +Z. |
+
+The solid spans local `z = 0` to `height`, with triangulated planar caps and quad side walls.
+
+### `sweep`
+
+```json
+{"op":"sweep","part":"rail","profile":[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01]],"path":[[0,0,0],[0,0,0.2]]}
+```
+
+| Field | Rules |
+| --- | --- |
+| `profile` | Closed simple 2D cross-section polygon `[[u,v], ...]` in metres, 3 to 512 points, no holes; normalized counter-clockwise. |
+| `path` | `[[x,y,z], ...]` in metres, 2 to 512 points; 3 or more points when `closed:true`. Consecutive points must differ. |
+| `closed` | Boolean, default `false`; `true` joins the last path point back to the first without end caps. |
+
+A rotation-minimizing parallel-transport frame carries the cross-section along the path. Open paths are capped at both ends. The profile is placed in the plane perpendicular to the path tangent.
+
+### `loft`
+
+```json
+{
+  "op": "loft",
+  "part": "neck",
+  "sections": [
+    [[-0.03,-0.02,0],[0.03,-0.02,0],[0.03,0.02,0],[-0.03,0.02,0]],
+    [[-0.05,-0.03,0.1],[0.05,-0.03,0.1],[0.05,0.03,0.1],[-0.05,0.03,0.1]],
+    [[-0.03,-0.02,0.2],[0.03,-0.02,0.2],[0.03,0.02,0.2],[-0.03,0.02,0.2]]
+  ]
+}
+```
+
+| Field | Rules |
+| --- | --- |
+| `sections` | 2 to 64 closed loops of `[x,y,z]` points, all with the same point count (3 to 512). Point order is preserved between adjacent sections. |
+
+Sections must advance along a consistent direction. Each loop is auto-oriented so its normal follows the loft direction; the first and last loops are capped with triangulated faces. Use the same point count and ordering in every section to control twist.
+
+### `curve_mesh`
+
+```json
+{"op":"curve_mesh","part":"cable","curves":[[[0,0,0],[0,0,0.2]],[[0.1,0,0],[0.1,0.1,0.1]]],"radius":0.005,"sides":8}
+```
+
+| Field | Rules |
+| --- | --- |
+| `curves` | Array of 1 to 64 3D polylines, each 2 to 512 points (3+ when `closed:true`). |
+| `radius` | Positive tube radius in metres. |
+| `sides` | Integer 3 to 64, default `12`; radial sides of each tube. |
+| `closed` | Boolean, default `false`; applies to all curves. Open curves get end caps; closed curves form rings. |
+
+All curves are merged into one mesh with separate closed tube components.
+
+## Results and failure convention
+
+Single-operation success:
 
 ```json
 {
@@ -58,63 +126,36 @@ Success returns a JSON object directly from `script.run`:
   "generator": "baku-kit/geometry",
   "schema": 1,
   "operation": "revolve",
-  "params": {
-    "op": "revolve",
-    "part": "vase",
-    "label": "Sample Vessel",
-    "profile": [[0,0],[0.055,0],[0.06,0.012],[0.08,0.10],[0.07,0.19],[0.048,0.245],[0.052,0.27],[0,0.27]],
-    "closed": false,
-    "segments": 64,
-    "location": [0,0,0]
-  },
+  "params": { "...": "resolved parameters with defaults and normalized profiles/sections" },
   "units": "meters",
   "axes": {"up": "Z", "width": "X", "front": "-Y"},
   "derived": {
-    "bounds": {"min": [-0.08,-0.08,0], "max": [0.08,0.08,0.27], "size": [0.16,0.16,0.27]},
-    "dimensions": [0.16,0.16,0.27],
-    "max_radius": 0.08,
-    "height": 0.27,
-    "profile_points": 8,
-    "profile_closed": false,
-    "segments": 64,
-    "vertices": 386,
-    "faces": 448,
-    "triangles": 768
+    "bounds": {"min": [0,0,0], "max": [0,0,0], "size": [0,0,0]},
+    "dimensions": [0,0,0],
+    "vertices": 0,
+    "faces": 0,
+    "triangles": 0
   },
-  "collection": "BK_Geometry_vase",
-  "roots": ["BK_Geometry_vase_Root"],
-  "objects": [
-    {"name": "BK_Geometry_vase_Root", "bk_id": "baku-kit/geometry/v1/root/vase", "label": "Sample Vessel", "role": "root", "type": "EMPTY", "parent": null, "materials": [], "vertices": 0, "faces": 0},
-    {"name": "BK_Geometry_vase", "bk_id": "baku-kit/geometry/v1/object/vase", "label": "Sample Vessel", "role": "geometry.revolve", "type": "MESH", "parent": "BK_Geometry_vase_Root", "materials": [], "vertices": 386, "faces": 448}
-  ],
+  "collection": "BK_Geometry_<part>",
+  "roots": ["BK_Geometry_<part>_Root"],
+  "objects": ["root row", "mesh row"],
   "counts": {"objects": 2, "meshes": 1, "materials": 0}
 }
 ```
 
-- `params` is fully resolved: defaults are filled in and `profile` is the counter-clockwise normalized point list that was actually meshed.
-- `derived.bounds` and `derived.dimensions` are in metres and include `location`; `derived.max_radius` and `derived.height` describe the profile.
-- `counts` follows `chair.js` and counts the objects described in `objects`, meshes and materials created by this call. Materials are not created by the prototype, so `materials` is `0`.
+`derived.bounds` and `derived.dimensions` are in metres and include `location`. Operation-specific `derived` fields are: `revolve` adds `max_radius`, `height`, `profile_points`, `profile_closed`, `segments`; `rounded_box` adds `size`, `radius`, `segments`; `extrude` adds `profile_points`, `height`; `sweep` adds `profile_points`, `path_points`, `closed`, `path_length`; `loft` adds `sections`, `section_points`; `curve_mesh` adds `curves`, `sides`, `radius`, `closed`.
 
-Failure returns the structured envelope used by `scripts/edit.js` without throwing:
+Failure before any scene write uses the `scripts/edit.js` envelope:
 
 ```json
-{
-  "ok": false,
-  "changed": false,
-  "error": {
-    "code": "INVALID_PROFILE",
-    "message": "profile point 1 has negative radius -0.1; radii are in metres and must be >= 0",
-    "hint": "Check whether the profile was written in millimetres or centimetres instead of metres; profiles are [r,z] in metres",
-    "details": {"index": 1, "radius": -0.1}
-  }
-}
+{"ok": false, "changed": false, "error": {"code": "INVALID_PROFILE", "message": "profile points 2 and 3 coincide at float32 mesh precision", "hint": "Baku stores mesh vertices as float32; increase point separation or use larger metre dimensions", "details": {"segment": 2}}}
 ```
 
-Error codes are `INVALID_PARAMS`, `INVALID_OPTION`, `UNSUPPORTED_OPERATION`, `INVALID_PROFILE` and `COLLISION`; `details` is optional. Validation, profile normalization, mesh building and collision scanning all finish before the first scene write. If an unexpected Baku error happens during commit, it is not caught, so `script.run` atomic rollback removes any partial datablocks. Failed validation and collision calls leave existing scene objects, meshes, collections, units and `bk_id` values unchanged.
+Error codes: `INVALID_PARAMS`, `INVALID_OPTION`, `UNSUPPORTED_OPERATION`, `INVALID_PROFILE`, `INVALID_PATH`, `INVALID_SECTIONS`, `INVALID_GEOMETRY`, `COLLISION`. Validation, mesh construction, float32 precision checks and collision checks run before the first scene write. A single operation returns this failure envelope before writing; an unexpected error during commit throws so `script.run` atomic rollback removes partial datablocks.
 
 ## Stable names, IDs and metadata
 
-Every name and `bk_id` is derived only from `part`, so IDs stay stable across profile sizes, segment counts, labels, locations and sessions.
+All names and IDs derive only from `part`, so they stay stable across option values, sizes, labels, locations and sessions.
 
 | Datablock | Name | `bk_id` |
 | --- | --- | --- |
@@ -123,53 +164,54 @@ Every name and `bk_id` is derived only from `part`, so IDs stay stable across pr
 | Mesh object | `BK_Geometry_<part>` | `baku-kit/geometry/v1/object/<part>` |
 | Mesh data | `BK_Geometry_<part>_Mesh` | `baku-kit/geometry/v1/mesh/<part>` |
 
-The root empty carries `bk_generator = "baku-kit/geometry"`, `bk_schema = 1`, `bk_kind = "geometry"`, `bk_operation = "revolve"`, `bk_part`, `bk_units = "meters"`, the three axis properties, `bk_params` (JSON matching the resolved success `params`) and scalar `bk_param_op`, `bk_param_part`, `bk_param_closed`, `bk_param_segments`. The mesh object carries `bk_id`, `bk_label`, `bk_role = "geometry.revolve"`, `bk_part` and `bk_operation`; mesh data carries `bk_id`, `bk_label` and `bk_object_id`; the collection carries `bk_id`, `bk_label` and `bk_part`.
+The root empty stores `bk_generator`, `bk_schema`, `bk_kind = "geometry"`, `bk_operation`, `bk_part`, `bk_units = "meters"`, axis properties, `bk_params` (JSON matching resolved `params`) and scalar `bk_param_*` values for primitive options. The mesh object stores `bk_id`, `bk_label`, `bk_role = "geometry.<op>"`, `bk_part` and `bk_operation`; mesh data stores `bk_id`, `bk_label` and `bk_object_id`; the collection stores `bk_id`, `bk_label` and `bk_part`. No material datablocks or slots are created.
 
-Before creating anything, the script refuses if any planned object, mesh, collection name or any `bk_id` across objects, meshes, materials and collections already exists (`COLLISION`, with `error.details.problems`). Because each part has its own root and collection, different `part` keys can coexist in one scene.
+Before creating anything, the script refuses collisions with existing object, mesh, material or collection names and any existing `bk_id` across those datablocks. Different `part` keys can coexist in one scene.
 
-## Reuse by code generation
+## Multi-plan preflight and batch commit
 
-The section between `BEGIN pure geometry kernel` and `END pure geometry kernel` in `scripts/geometry.js` has no Baku globals and can be copied into a generated Psychoscript or used as an ES module helper. Its public functions are:
+Generated Psychoscript sources that build several parts in one run should preflight all plans before writing. The script provides these functions for reuse in the same source:
 
-- `bkRevolveGeometry(rawProfile, options)` where `options` is `{closed?: boolean, segments?: number}`. Validates and normalizes the profile, builds the mesh and returns `{vertices, faces, faceMaterials}`. `vertices` are `[x,y,z]` metres; `faces` are index arrays (triangles at axis poles, quads elsewhere); `faceMaterials` has one `0` per face. Faces are consistently wound outward and every edge has two opposite face uses.
-- `bkValidateProfile(rawProfile, closed)` returns `{points, area2, closed}` with `points` snapped to the axis and oriented counter-clockwise. It throws an `Error` with `bkCode`, `bkMessage`, `bkHint` and optional `bkDetails`.
-- `bkNewGeo()`, `bkGeometryBounds(geo)` and `bkGeometryTriangles(geo)` return a fresh `{vertices, faces, faceMaterials}` buffer, local bounds `{min, max, size}` and the triangle count.
+| Function | Behavior |
+| --- | --- |
+| `bkPlanGeometry(rawParams)` | Validates and builds one plan without touching the scene. Returns `{params, geo, names, ids, bounds, derived}` or throws a geometry error. |
+| `bkPreflightGeometry(plans)` | Validates and builds every plan and checks collisions against the current scene and between all planned names and IDs. Returns `{ok:true, changed:false, count, plans}` with no scene writes, or a failure envelope. For example, parts `vase` and `vase_Root` collide because `vase` claims root object `BK_Geometry_vase_Root`, which is also the mesh object name for `vase_Root`; details include `object 'BK_Geometry_vase_Root' is claimed by both 'vase' and 'vase_Root'`. |
+| `bkCommitGeometryPlan(plan)` | Commits one preflighted plan. Re-checks the current scene before writing and throws a geometry error on any collision or commit failure; never returns `ok:false` after starting a write. |
+| `bkRunGeometry(rawParams)` | Single-operation entry used by `script.run`/CLI. Returns the failure envelope if preflight fails before writing; commit failures throw. |
+| `bkRunGeometryBatch(plans)` | Preflights all plans first; if preflight fails it returns the failure envelope with no writes. Otherwise commits in order. Any commit failure after writes have begun throws so the outer generator/runtime handles rollback. Success returns `{ok:true, changed:true, generator, schema, operation:"batch", results, objects, roots, collections, counts}`. |
 
-Mesh counts are deterministic:
-
-- Open axis-to-axis profile with `n` points and `S` segments: `vertices = 2 + (n - 2) * S`, `faces = (n - 1) * S`, triangles `= 2 * (n - 2) * S`.
-- Closed profile with `n` points and `S` segments: `vertices = n * S`, `faces = n * S` quads, triangles `= 2 * n * S`.
-
-Minimal attach sample for a generated script:
+Same-source pattern for a generated script:
 
 ```js
-const geo = bkRevolveGeometry(
-  [[0, 0], [0.05, 0], [0.05, 0.2], [0, 0.2]],
-  { closed: false, segments: 48 }
-);
+const checked = bkPreflightGeometry(plans);
+if (!checked.ok) return checked;
+for (let i = 0; i < checked.plans.length; i++) bkCommitGeometryPlan(checked.plans[i]);
+```
+
+Or simply `return bkRunGeometryBatch(plans);`. `bkRunGeometryBatch` returns `ok:false` only when preflight fails before any write; failures during commit throw and are left to the outer generator or `script.run` rollback.
+
+## Reusable geometry kernel for code generation
+
+The section between `BEGIN pure geometry kernel` and `END pure geometry kernel` in `scripts/geometry.js` has no Baku globals and can be copied into generated Psychoscript or imported as a module helper. It exports these pure builders, each validating inputs, enforcing float32 mesh precision and returning `{vertices, faces, faceMaterials}` in metres with outward consistent winding:
+
+- `bkRevolveGeometry(rawProfile, {closed?, segments?})`
+- `bkRoundedBoxGeometry(rawSize, {radius?, segments?})`
+- `bkExtrudeGeometry(rawProfile, {height})`
+- `bkSweepGeometry(rawProfile, rawPath, {closed?})`
+- `bkLoftGeometry(rawSections)`
+- `bkCurveMeshGeometry(rawCurves, {radius, sides?, closed?})`
+- Helpers: `bkValidateProfile`, `bkValidatePolygon2D`, `bkValidatePath3D`, `bkPrepareLoft`, `bkPrepareCurveMesh`, `bkGeometryBounds`, `bkGeometryTriangles`, `bkValidateMeshPrecision`.
+
+Minimal attach sample:
+
+```js
+const geo = bkRoundedBoxGeometry([0.4, 0.3, 0.2], { radius: 0.03, segments: 8 });
 const mesh = D.meshes.new("Part_Mesh");
 mesh.from_pydata(geo.vertices, [], geo.faces);
 mesh.shade_smooth();
 mesh.update();
 ```
 
-## Verification
+## Tests
 
-Run `bash tests/geometry.sh` on Baku 0.7.5. The script uses `BK_BA` when set, otherwise `ba` on `PATH`, and needs `python3` and `jq` like the other script tests.
-
-The test checks against Baku 0.7.5:
-
-- Axis-to-axis vessel profile: bounds `0.16 x 0.16 x 0.27 m`, 386 vertices, 448 faces (768 triangles), closed manifold with opposite-wound shared edges, positive signed volume `0.00388 m3`, `scripts/inspect.js` reports zero suspect normals, degenerate faces and non-manifold edges, and unrelated sentinel data is unchanged. `scripts/edit.js` preview matches 386 vertices / 832 edges / 448 faces, and transform shifts world bounds while keeping the stable ID.
-- Closed ring from clockwise input: normalized to counter-clockwise, bounds `0.18 x 0.18 x 0.02 m`, 128 vertices / 128 faces, signed volume matches the polygonal annulus formula. A hollow wall profile gives `0.18 x 0.18 x 0.28 m`, 242 vertices / 288 faces, zero issues and positive volume.
-- Open cylinder profiles in opposite windings resolve to identical `params.profile`, identical `inspect.js` geometry fingerprints, zero issues, and signed volumes matching the polygonal prism formula within `1e-6` relative error.
-- 25 invalid parameter cases return `ok: false, changed: false` with expected codes, messages and hints; sentinel scene state is identical before and after. Same-part rebuilds and foreign name/`bk_id` collisions return `COLLISION` and also leave scene state identical.
-- In a `METRIC` scene with `scale_length = 0.01`, root scale is 100, `inspect.js` reports the same physical dimensions in metres and zero issues. Two sizes of the same `part` keep the same IDs and names; a saved `.blend` reopened in a fresh session matches geometry fingerprints, bounds, IDs and metadata.
-
-## Current scope and gaps
-
-This is the reviewable first sample only:
-
-- Only `op: "revolve"` is implemented, and only a full 360-degree revolution around local +Z. Partial revolutions with end caps, alternate axes and rotated placements are not implemented.
-- No material datablocks or slots are created; objects render with Baku's default material.
-- Rounded solids, profile extrusion/sections, sweeps, lofts, curve-to-mesh and the shared composition helpers for mechanical enclosures and vases are intentionally deferred until this parameter/result/kernel contract is reviewed.
-- Rust CLI commands, history recording, code generation, array/scatter and the parts library are owned by other threads and are not modified here.
+Run `bash tests/geometry.sh` on Baku 0.7.5 (`BK_BA` or `ba` on `PATH`; needs `python3` and `jq`). It verifies all six operations, dimensions, volumes, outward normals, manifold edges, float32 precision rejection, validation and collision failures without scene residue, metric scaling, stable IDs, save/reopen, edit.js integration and multi-plan preflight/batch commit semantics.

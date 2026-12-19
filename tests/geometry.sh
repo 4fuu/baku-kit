@@ -2,10 +2,11 @@
 # Geometry generator regression tests against Baku 0.7.5.
 #
 # Uses BK_BA when set, otherwise `ba` on PATH. See docs/runtime.md for the
-# pinned runtime install. Tests cover the revolve prototype: geometry and
-# winding, dimensions in metres, normals/manifold checks, validation and
-# collision failures with no scene residue, metric scaling, stable IDs across
-# sizes and sessions, edit.js integration, and save/reopen.
+# pinned runtime install. Tests cover all geometry operations: geometry and
+# winding, dimensions in metres, normals/manifold checks, float32 precision,
+# validation and collision failures with no scene residue, metric scaling,
+# stable IDs across sizes and sessions, edit.js integration, save/reopen and
+# multi-plan preflight/batch commit semantics.
 #
 # Environment:
 #   BK_BA          path to the ba 0.7.5 executable
@@ -34,8 +35,8 @@ VERSION=$("$BA" --version 2>&1 || true)
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/baku-geometry-test.XXXXXX")
-RT="$WORK/runtime"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/g.XXXXXX")
+RT="$WORK/r"
 mkdir -p "$RT"
 S_MAIN="bkgeom-main-$$"
 S_REOPEN="bkgeom-reopen-$$"
@@ -549,7 +550,7 @@ done <<'CASES'
 INVALID_PARAMS|op is required|{}
 INVALID_OPTION|op must be a string|{"op":7,"part":"x","profile":[[0,0],[0.05,0],[0,0.1]]}
 INVALID_PARAMS|unknown parameter 'extra'|{"op":"revolve","part":"x","profile":[[0,0],[0.05,0],[0,0.1]],"extra":1}
-UNSUPPORTED_OPERATION|unsupported op 'sweep'|{"op":"sweep","part":"x","profile":[[0,0],[0.05,0],[0,0.1]]}
+UNSUPPORTED_OPERATION|unsupported op 'warp'|{"op":"warp","part":"x","profile":[[0,0],[0.05,0],[0,0.1]]}
 INVALID_PARAMS|part is required|{"op":"revolve","profile":[[0,0],[0.05,0],[0,0.1]]}
 INVALID_OPTION|part must match|{"op":"revolve","part":"bad part","profile":[[0,0],[0.05,0],[0,0.1]]}
 INVALID_OPTION|label must be 1 to 120|{"op":"revolve","part":"x","label":"","profile":[[0,0],[0.05,0],[0,0.1]]}
@@ -571,13 +572,14 @@ INVALID_PROFILE|closed profile repeats its first point at the end|{"op":"revolve
 INVALID_PROFILE|profile points 1 and 2 are duplicates|{"op":"revolve","part":"x","profile":[[0,0],[0.05,0],[0.05,0],[0.05,0.1],[0,0.1]]}
 INVALID_PROFILE|profile segments 1 and 3 intersect|{"op":"revolve","part":"x","closed":true,"profile":[[0.05,0],[0.1,0],[0.05,0.1],[0.1,0.1]]}
 INVALID_PROFILE|profile encloses zero area|{"op":"revolve","part":"x","profile":[[0,0],[0,0.1]]}
+INVALID_PROFILE|coincide at float32 mesh precision|{"op":"revolve","part":"x","profile":[[0,0],[0.05,0],[0.05,0.1],[0.05,0.100000001],[0.05,0.2],[0,0.2]],"segments":8}
 CASES
 probe "$S_MAIN" "$WORK/t3_after.json"
 python3 - "$WORK" "$CASE" <<'PY'
 import json, os, sys
 w = sys.argv[1]
 count = int(sys.argv[2])
-assert count == 25, count
+assert count == 26, count
 def res(n):
     with open(os.path.join(w, n)) as f:
         d = json.load(f)
@@ -587,7 +589,7 @@ before, after = res("t3_before.json"), res("t3_after.json")
 assert before == after, "validation failures left scene residue"
 assert before["counts"] == {"objects": 1, "meshes": 1, "materials": 0, "collections": 0}
 assert before["objects"][0]["props"] == {"owner": "keep"}
-print("ok: 25 invalid parameter cases rejected with structured errors and no residue")
+print("ok: 26 invalid parameter cases rejected with structured errors and no residue")
 PY
 
 # 4. Metric scene, location, stable IDs across sizes, save/reopen.
@@ -722,4 +724,325 @@ assert json.loads(obj(sr, "BK_Geometry_beaker_Root")["props"]["bk_params"]) == a
 print("ok: metric scene, location, two sizes with stable IDs, save/reopen")
 PY
 
-log "all geometry prototype checks passed"
+# 5. Rounded box, extrude, sweep, loft and curve mesh operations.
+log "5. Rounded box, extrude, sweep, loft and curve mesh"
+reset "$S_MAIN"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"housing","label":"Housing","size":[0.4,0.3,0.2],"radius":0.03,"segments":8,"location":[0,0,0.1]}' "$WORK/t5_box.json"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"plate","size":[0.2,0.1,0.01],"radius":0,"segments":2}' "$WORK/t5_plate.json"
+run_geometry "$S_MAIN" '{"op":"extrude","part":"bracket","profile":[[0,0],[0.1,0],[0.1,0.03],[0.03,0.03],[0.03,0.1],[0,0.1]],"height":0.05}' "$WORK/t5_extrude.json"
+run_geometry "$S_MAIN" '{"op":"sweep","part":"rail","profile":[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01]],"path":[[0,0,0],[0,0,0.2]]}' "$WORK/t5_sweep.json"
+run_geometry "$S_MAIN" '{"op":"sweep","part":"loop","profile":[[-0.005,-0.005],[0.005,-0.005],[0.005,0.005],[-0.005,0.005]],"path":[[0.1,0,0],[0.0707,0,0.0707],[0,0,0.1],[-0.0707,0,0.0707],[-0.1,0,0],[-0.0707,0,-0.0707],[0,0,-0.1],[0.0707,0,-0.0707]],"closed":true}' "$WORK/t5_sweep_loop.json"
+run_geometry "$S_MAIN" '{"op":"sweep","part":"bend","profile":[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01]],"path":[[0,0,0],[0,0,0.05],[0.02,0,0.1],[0.05,0,0.15],[0.05,0,0.2]]}' "$WORK/t5_sweep_bend.json"
+LOFT_SECTIONS='[[[-0.03,-0.02,0],[0.03,-0.02,0],[0.03,0.02,0],[-0.03,0.02,0]],[[-0.05,-0.03,0.1],[0.05,-0.03,0.1],[0.05,0.03,0.1],[-0.05,0.03,0.1]],[[-0.03,-0.02,0.2],[-0.03,0.02,0.2],[0.03,0.02,0.2],[0.03,-0.02,0.2]]]'
+T5_LOFT=$(printf '{"op":"loft","part":"neck","sections":%s}' "$LOFT_SECTIONS")
+run_geometry "$S_MAIN" "$T5_LOFT" "$WORK/t5_loft.json"
+run_geometry "$S_MAIN" '{"op":"curve_mesh","part":"cable","curves":[[[0,0,0],[0,0,0.2]],[[0.1,0,0],[0.1,0.1,0.1]]],"radius":0.005,"sides":8}' "$WORK/t5_curves.json"
+run_geometry "$S_MAIN" '{"op":"curve_mesh","part":"ring","curves":[[[0.1,0,0],[0.0707,0.0707,0],[0,0.1,0],[-0.0707,0.0707,0],[-0.1,0,0],[-0.0707,-0.0707,0],[0,-0.1,0],[0.0707,-0.0707,0]]],"radius":0.005,"sides":8,"closed":true}' "$WORK/t5_ring_curves.json"
+probe "$S_MAIN" "$WORK/t5_scene.json"
+run_script "$S_MAIN" "$INSPECT" '{}' "$WORK/t5_inspect.json"
+
+python3 - "$WORK" <<'PY'
+import json, math, os, sys
+w = sys.argv[1]
+def load(n):
+    with open(os.path.join(w, n)) as f: return json.load(f)
+def res(n):
+    d = load(n); assert "result" in d, (n, d); return d["result"]
+def near(a, b, tol=1e-5):
+    return abs(float(a) - float(b)) <= tol
+def vnear(a, b, tol=1e-5):
+    return len(a) == len(b) and all(near(x, y, tol) for x, y in zip(a, b))
+def boundsNear(a, b, tol=5e-4):
+    ok = vnear(a["min"], b["min"], tol) and vnear(a["max"], b["max"], tol)
+    if "size" in a and "size" in b: ok = ok and vnear(a["size"], b["size"], tol)
+    return ok
+def mesh(d, name):
+    return next(m for m in d["meshes"] if m["object"] == name)
+def issuesZero(part):
+    for key in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+        assert part["issues"][key]["count"] == 0, (part["name"], key, part["issues"][key])
+
+box = res("t5_box.json")
+assert box["ok"] is True and box["operation"] == "rounded_box"
+assert box["params"]["size"] == [0.4,0.3,0.2] and near(box["params"]["radius"], 0.03) and box["params"]["segments"] == 8
+assert box["params"]["location"] == [0,0,0.1]
+bd = box["derived"]
+assert boundsNear(bd["bounds"], {"min": [-0.2,-0.15,0], "max": [0.2,0.15,0.2], "size": [0.4,0.3,0.2]}, 5e-4), bd["bounds"]
+assert bd["vertices"] == 386 and bd["faces"] == 384 and bd["triangles"] == 768
+assert bd["size"] == [0.4,0.3,0.2] and near(bd["radius"], 0.03) and bd["segments"] == 8
+assert box["objects"][1]["role"] == "geometry.rounded_box"
+plate = res("t5_plate.json")
+assert plate["ok"] is True and plate["derived"]["vertices"] == 26 and plate["derived"]["faces"] == 24 and plate["derived"]["triangles"] == 48
+
+ext = res("t5_extrude.json")
+assert ext["ok"] is True and ext["operation"] == "extrude"
+ed = ext["derived"]
+assert boundsNear(ed["bounds"], {"min": [0,0,0], "max": [0.1,0.1,0.05], "size": [0.1,0.1,0.05]}, 5e-4)
+assert ed["vertices"] == 12 and ed["faces"] == 14 and ed["triangles"] == 20
+assert ed["profile_points"] == 6 and near(ed["height"], 0.05)
+assert ext["objects"][1]["role"] == "geometry.extrude"
+
+rail = res("t5_sweep.json")
+assert rail["ok"] is True and rail["operation"] == "sweep"
+rd = rail["derived"]
+assert boundsNear(rd["bounds"], {"min": [-0.01,-0.01,0], "max": [0.01,0.01,0.2], "size": [0.02,0.02,0.2]}, 5e-4)
+assert rd["vertices"] == 8 and rd["faces"] == 8 and rd["triangles"] == 12 and rd["path_points"] == 2
+assert rd["closed"] is False and near(rd["path_length"], 0.2)
+assert rail["objects"][1]["role"] == "geometry.sweep"
+sweep_loop = res("t5_sweep_loop.json")
+assert sweep_loop["ok"] is True and sweep_loop["derived"]["closed"] is True
+sld = sweep_loop["derived"]
+assert sld["vertices"] == 32 and sld["faces"] == 32 and sld["triangles"] == 64 and sld["path_points"] == 8
+assert near(sld["path_length"], 0.612247, 1e-4)
+sweep_bend = res("t5_sweep_bend.json")
+assert sweep_bend["ok"] is True and sweep_bend["derived"]["vertices"] == 20 and sweep_bend["derived"]["faces"] == 20
+assert sweep_bend["derived"]["triangles"] == 36 and sweep_bend["derived"]["path_points"] == 5
+assert sweep_bend["derived"]["path_length"] > 0.2
+
+loft = res("t5_loft.json")
+assert loft["ok"] is True and loft["operation"] == "loft"
+ld = loft["derived"]
+assert boundsNear(ld["bounds"], {"min": [-0.05,-0.03,0], "max": [0.05,0.03,0.2], "size": [0.1,0.06,0.2]}, 5e-4)
+assert ld["vertices"] == 12 and ld["faces"] == 12 and ld["triangles"] == 20 and ld["sections"] == 3 and ld["section_points"] == 4
+expected_section = [[-0.03,-0.02,0.2],[0.03,-0.02,0.2],[0.03,0.02,0.2],[-0.03,0.02,0.2]]
+assert loft["params"]["sections"][2] == expected_section, loft["params"]["sections"][2]
+assert loft["objects"][1]["role"] == "geometry.loft"
+
+curves = res("t5_curves.json")
+assert curves["ok"] is True and curves["operation"] == "curve_mesh"
+cd = curves["derived"]
+assert boundsNear(cd["bounds"], {"min": [-0.005,-0.005,-0.0035355], "max": [0.105,0.1035355,0.2], "size": [0.11,0.1085355,0.2035355]}, 5e-4), cd["bounds"]
+assert cd["vertices"] == 32 and cd["faces"] == 40 and cd["triangles"] == 56
+assert cd["curves"] == 2 and cd["sides"] == 8 and near(cd["radius"], 0.005) and cd["closed"] is False
+ring_curves = res("t5_ring_curves.json")
+assert ring_curves["ok"] is True and ring_curves["derived"]["closed"] is True
+rcd = ring_curves["derived"]
+assert rcd["vertices"] == 64 and rcd["faces"] == 64 and rcd["triangles"] == 128
+assert ring_curves["objects"][1]["role"] == "geometry.curve_mesh"
+
+scene = res("t5_scene.json")
+assert scene["counts"] == {"objects": 18, "meshes": 9, "materials": 0, "collections": 9}, scene["counts"]
+assert len(scene["ids"]) == 36 and len(set(scene["ids"])) == 36
+expected_volume = {
+    "BK_Geometry_housing": (0.022, 0.0235),
+    "BK_Geometry_plate": (0.00019, 0.00021),
+    "BK_Geometry_bracket": (0.000254, 0.000256),
+    "BK_Geometry_rail": (0.000079, 0.000081),
+    "BK_Geometry_loop": (0.00005, 0.00006),
+    "BK_Geometry_bend": (0.00007, 0.00012),
+    "BK_Geometry_neck": (0.0001, 0.01),
+    "BK_Geometry_cable": (0.0000235, 0.0000248),
+    "BK_Geometry_ring": (0.00003, 0.00006)
+}
+for name, (lo, hi) in expected_volume.items():
+    m = mesh(scene, name)
+    assert m["badEdges"] == 0 and m["finite"] is True, name
+    assert lo < m["signedVolume"] < hi, (name, m["signedVolume"])
+insp = res("t5_inspect.json")
+assert insp["complete"] is True and insp["duplicate_ids"] == []
+parts = {p["name"]: p for p in insp["parts"]}
+for name in expected_volume:
+    assert name in parts, name
+    issuesZero(parts[name])
+print("ok: rounded_box, extrude, sweep, loft and curve_mesh geometry, dimensions, normals and volumes")
+PY
+
+# 6. Multi-plan preflight, batch commit and post-write failure semantics.
+log "6. Multi-plan preflight, batch commit and post-write failure semantics"
+python3 - "$GEOMETRY" "$WORK" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+marker = "return bkRunGeometry(params);"
+base = src[:src.rfind(marker)]
+w = sys.argv[2]
+preflight = base + '''
+const pre = bkPreflightGeometry(params.plans);
+if (!pre.ok) return pre;
+const parts = [];
+for (let i = 0; i < pre.plans.length; i++) parts.push(pre.plans[i].params.part);
+return { ok: true, changed: pre.changed, count: pre.count, parts: parts };
+'''
+batch = base + "\nreturn bkRunGeometryBatch(params.plans);\n"
+commit_throw = base + '''
+const pre = bkPreflightGeometry(params.plans);
+if (!pre.ok) return pre;
+const first = bkCommitGeometryPlan(pre.plans[0]);
+const conflictName = pre.plans[1].names.object;
+const me = D.meshes.new("SneakyMesh");
+me.from_pydata(
+  [[-0.1,-0.1,-0.1],[0.1,-0.1,-0.1],[0.1,0.1,-0.1],[-0.1,0.1,-0.1],[-0.1,-0.1,0.1],[0.1,-0.1,0.1],[0.1,0.1,0.1],[-0.1,0.1,0.1]],
+  [],
+  [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]
+);
+me.update();
+const ob = D.objects.new(conflictName, me);
+C.scene.collection.objects.link(ob);
+let thrown = null;
+try { bkCommitGeometryPlan(pre.plans[1]); } catch (e) { thrown = { code: e.bkCode, message: e.bkMessage }; }
+return { ok: true, first: first.params.part, thrown: thrown };
+'''
+commit_uncaught = base + '''
+const pre = bkPreflightGeometry(params.plans);
+if (!pre.ok) return pre;
+bkCommitGeometryPlan(pre.plans[0]);
+const conflictName = pre.plans[1].names.object;
+const me = D.meshes.new("SneakyMesh");
+me.from_pydata(
+  [[-0.1,-0.1,-0.1],[0.1,-0.1,-0.1],[0.1,0.1,-0.1],[-0.1,0.1,-0.1],[-0.1,-0.1,0.1],[0.1,-0.1,0.1],[0.1,0.1,0.1],[-0.1,0.1,0.1]],
+  [],
+  [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]
+);
+me.update();
+const ob = D.objects.new(conflictName, me);
+C.scene.collection.objects.link(ob);
+bkCommitGeometryPlan(pre.plans[1]);
+return { unexpected: true };
+'''
+open(w + "/t6_preflight.js", "w").write(preflight)
+open(w + "/t6_batch.js", "w").write(batch)
+open(w + "/t6_commit_throw.js", "w").write(commit_throw)
+open(w + "/t6_commit_uncaught.js", "w").write(commit_uncaught)
+PY
+
+T6_BODY='{"op":"rounded_box","part":"enclosure.body","label":"Enclosure Body","size":[0.5,0.35,0.2],"radius":0.025,"segments":8,"location":[0,0,0.1]}'
+T6_PANEL='{"op":"extrude","part":"enclosure.panel","label":"Enclosure Panel","profile":[[-0.22,-0.15],[0.22,-0.15],[0.22,0.15],[-0.22,0.15]],"height":0.02,"location":[0,0,0.2]}'
+T6_KNOB='{"op":"revolve","part":"enclosure.knob","label":"Knob","profile":[[0,0],[0.015,0],[0.02,0.01],[0.02,0.025],[0,0.03]],"segments":24,"location":[0.17,-0.1,0.22]}'
+T6_CABLE='{"op":"curve_mesh","part":"enclosure.cable","label":"Cable","curves":[[[0.2,0.1,0.22],[0.25,0.1,0.22],[0.25,0.15,0.22]]],"radius":0.005,"sides":8}'
+T6_ENCLOSURE=$(printf '{"plans":[%s,%s,%s,%s]}' "$T6_BODY" "$T6_PANEL" "$T6_KNOB" "$T6_CABLE")
+T6_TWO=$(printf '{"plans":[%s,%s]}' "$T6_BODY" "$T6_KNOB")
+T6_VASE='{"op":"revolve","part":"vase","profile":[[0,0],[0.05,0],[0.05,0.2],[0,0.2]],"segments":16}'
+T6_VASE_ROOT='{"op":"revolve","part":"vase_Root","profile":[[0,0],[0.04,0],[0.04,0.1],[0,0.1]],"segments":16}'
+T6_CONFLICT=$(printf '{"plans":[%s,%s]}' "$T6_VASE" "$T6_VASE_ROOT")
+T6_GOOD='{"op":"revolve","part":"first","profile":[[0,0],[0.03,0],[0.03,0.1],[0,0.1]],"segments":16}'
+T6_BAD='{"op":"revolve","part":"second","profile":[[0,0],[0.05,0],[0.05,0.1],[0.05,0.100000001],[0.05,0.2],[0,0.2]],"segments":8}'
+T6_BATCH_BAD=$(printf '{"plans":[%s,%s]}' "$T6_GOOD" "$T6_BAD")
+T6_THROW_A='{"op":"rounded_box","part":"throw_a","size":[0.1,0.1,0.1],"radius":0.01,"segments":4}'
+T6_THROW_B='{"op":"extrude","part":"throw_b","profile":[[0,0],[0.05,0],[0.05,0.05],[0,0.05]],"height":0.02}'
+T6_THROW=$(printf '{"plans":[%s,%s]}' "$T6_THROW_A" "$T6_THROW_B")
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Batch_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t6_cube.json"
+probe "$S_MAIN" "$WORK/t6_before.json"
+run_script "$S_MAIN" "$WORK/t6_preflight.js" "$T6_TWO" "$WORK/t6_preflight_ok.json"
+probe "$S_MAIN" "$WORK/t6_after_preflight.json"
+run_script "$S_MAIN" "$WORK/t6_preflight.js" "$T6_CONFLICT" "$WORK/t6_preflight_conflict.json"
+run_script "$S_MAIN" "$WORK/t6_batch.js" "$T6_CONFLICT" "$WORK/t6_batch_conflict.json"
+probe "$S_MAIN" "$WORK/t6_after_conflict.json"
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Batch_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t6_cube2.json"
+probe "$S_MAIN" "$WORK/t6_before_bad.json"
+run_script "$S_MAIN" "$WORK/t6_batch.js" "$T6_BATCH_BAD" "$WORK/t6_batch_bad.json"
+probe "$S_MAIN" "$WORK/t6_after_bad.json"
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Batch_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t6_cube3.json"
+probe "$S_MAIN" "$WORK/t6_before_batch.json"
+run_script "$S_MAIN" "$WORK/t6_batch.js" "$T6_ENCLOSURE" "$WORK/t6_batch_ok.json"
+probe "$S_MAIN" "$WORK/t6_after_batch.json"
+run_script "$S_MAIN" "$INSPECT" '{}' "$WORK/t6_batch_inspect.json"
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Batch_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t6_cube4.json"
+probe "$S_MAIN" "$WORK/t6_before_throw.json"
+run_script "$S_MAIN" "$WORK/t6_commit_throw.js" "$T6_THROW" "$WORK/t6_commit_throw.json"
+probe "$S_MAIN" "$WORK/t6_after_throw_caught.json"
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Batch_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t6_cube5.json"
+probe "$S_MAIN" "$WORK/t6_before_uncaught.json"
+if "$BA" --runtime-dir "$RT" --session "$S_MAIN" script.run --path "$WORK/t6_commit_uncaught.js" --params "$T6_THROW" > "$WORK/t6_commit_uncaught.json" 2>&1; then
+  fail "uncaught commit collision should fail the script"
+fi
+probe "$S_MAIN" "$WORK/t6_after_uncaught.json"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+def load(n):
+    with open(os.path.join(w, n)) as f: return json.load(f)
+def res(n):
+    d = load(n); assert "result" in d, (n, d); return d["result"]
+def obj(d, name):
+    return next(o for o in d["objects"] if o["name"] == name)
+def mesh(d, name):
+    return next(m for m in d["meshes"] if m["object"] == name)
+def issuesZero(part):
+    for key in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+        assert part["issues"][key]["count"] == 0, (part["name"], key, part["issues"][key])
+
+pre = res("t6_preflight_ok.json")
+assert pre["ok"] is True and pre["changed"] is False and pre["count"] == 2
+assert pre["parts"] == ["enclosure.body", "enclosure.knob"]
+assert res("t6_after_preflight.json") == res("t6_before.json"), "preflight mutated the scene"
+
+for name in ("t6_preflight_conflict.json", "t6_batch_conflict.json"):
+    conflict = res(name)
+    assert conflict["ok"] is False and conflict["changed"] is False and conflict["error"]["code"] == "COLLISION", (name, conflict)
+    msg = conflict["error"]["message"]
+    assert "object 'BK_Geometry_vase_Root' is claimed by both 'vase' and 'vase_Root'" in msg, msg
+    assert any("BK_Geometry_vase_Root" in p and "'vase'" in p and "'vase_Root'" in p for p in conflict["error"]["details"]["problems"])
+assert res("t6_after_conflict.json") == res("t6_before.json"), "collision failure wrote scene data"
+
+bad = res("t6_batch_bad.json")
+assert bad["ok"] is False and bad["changed"] is False and bad["error"]["code"] == "INVALID_PROFILE"
+assert bad["error"]["details"]["plan_index"] == 1
+assert "float32 mesh precision" in bad["error"]["message"]
+assert res("t6_after_bad.json") == res("t6_before_bad.json"), "invalid batch wrote the first plan"
+
+batch = res("t6_batch_ok.json")
+assert batch["ok"] is True and batch["changed"] is True and batch["operation"] == "batch"
+assert len(batch["results"]) == 4 and [r["params"]["part"] for r in batch["results"]] == [
+    "enclosure.body", "enclosure.panel", "enclosure.knob", "enclosure.cable"
+]
+assert batch["counts"] == {"operations": 4, "objects": 8, "meshes": 4, "materials": 0}
+assert len(batch["objects"]) == 8 and len(batch["roots"]) == 4 and len(batch["collections"]) == 4
+for result in batch["results"]:
+    assert result["ok"] is True and result["changed"] is True
+scene = res("t6_after_batch.json")
+assert scene["counts"] == {"objects": 9, "meshes": 5, "materials": 0, "collections": 4}
+assert obj(scene, "Batch_Sentinel") == obj(res("t6_before_batch.json"), "Batch_Sentinel")
+assert len(scene["ids"]) == 16 and len(set(scene["ids"])) == 16
+expected_ids = {
+    "BK_Geometry_enclosure.body", "BK_Geometry_enclosure.panel",
+    "BK_Geometry_enclosure.knob", "BK_Geometry_enclosure.cable"
+}
+for name in expected_ids:
+    assert mesh(scene, name)["badEdges"] == 0 and mesh(scene, name)["finite"] is True
+    assert mesh(scene, name)["signedVolume"] > 0
+assert mesh(scene, "BK_Geometry_enclosure.body")["vertices"] == 386
+assert mesh(scene, "BK_Geometry_enclosure.body")["polygons"] == 384
+assert mesh(scene, "BK_Geometry_enclosure.panel")["vertices"] == 8
+assert mesh(scene, "BK_Geometry_enclosure.panel")["polygons"] == 8
+insp = res("t6_batch_inspect.json")
+assert insp["complete"] is True and insp["duplicate_ids"] == []
+parts = {p["name"]: p for p in insp["parts"]}
+assert set(expected_ids) <= set(parts)
+for name in expected_ids:
+    issuesZero(parts[name])
+for part_name, expected_dims in [
+    ("BK_Geometry_enclosure.body", [0.5,0.35,0.2]),
+    ("BK_Geometry_enclosure.panel", [0.44,0.3,0.02]),
+]:
+    b = parts[part_name]["bounds"]
+    for i in range(3):
+        assert abs((b["max"][i] - b["min"][i]) - expected_dims[i]) < 5e-4, (part_name, b)
+
+thrown = res("t6_commit_throw.json")
+assert thrown["ok"] is True and thrown["first"] == "throw_a"
+assert thrown["thrown"] is not None and thrown["thrown"]["code"] == "COLLISION"
+assert "BK_Geometry_throw_b" in thrown["thrown"]["message"]
+after_throw = res("t6_after_throw_caught.json")
+names = {o["name"] for o in after_throw["objects"]}
+assert {"Batch_Sentinel", "BK_Geometry_throw_a", "BK_Geometry_throw_a_Root", "BK_Geometry_throw_b"} <= names
+assert "BK_Geometry_throw_b_Root" not in names and "BK_Geometry_throw_b_Mesh" not in names
+assert obj(after_throw, "BK_Geometry_throw_a")["props"]["bk_operation"] == "rounded_box"
+
+uncaught = load("t6_commit_uncaught.json")
+assert uncaught.get("ok") is False and uncaught["error"]["code"] == "SCRIPT_ERROR"
+assert uncaught["error"]["details"]["rolled_back"] is True
+assert res("t6_after_uncaught.json") == res("t6_before_uncaught.json"), "uncaught batch failure was not rolled back"
+print("ok: preflight detects cross-plan name collisions, batch commits atomically, post-write commit throws and rolls back")
+PY
+
+log "all geometry checks passed"
