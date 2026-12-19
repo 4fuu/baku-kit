@@ -37,9 +37,12 @@
           <code id="revision-shown" title="Revision currently on screen">—</code>
         </span>
       </div>
-      <div class="status-pill" id="status-pill" data-tone="neutral" role="status" title="Read-only polling of relative manifest.json with caching disabled">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span id="status-label">Connecting</span>
+      <div class="status-cluster">
+        <div class="status-pill" id="status-pill" data-tone="neutral" role="status" aria-describedby="status-detail" title="Read-only polling of relative manifest.json with caching disabled">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-label">Connecting</span>
+        </div>
+        <span class="status-detail" id="status-detail" title="This view reflects Baku Kit publications; direct edits in Blender require publishing or a refresh.">Refresh after edit</span>
       </div>
     </header>
 

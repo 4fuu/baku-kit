@@ -29,7 +29,12 @@ describe('Blender dimension conventions', () => {
 });
 
 describe('labels and numeric guards', () => {
-  it('shortens long revisions without altering short ones', () => {
+  it('keeps full rev-NNNNNN[-N] identifiers while shortening long hashes', () => {
+    expect(shortRevision('rev-000002')).toBe('rev-000002');
+    expect(shortRevision('rev-000003')).toBe('rev-000003');
+    expect(shortRevision('rev-000002-1')).toBe('rev-000002-1');
+    expect(shortRevision('rev-000003-12')).toBe('rev-000003-12');
+    expect(shortRevision('rev-000002')).not.toBe(shortRevision('rev-000003'));
     expect(shortRevision('7fb834465bfa6de580ded4222af5b169ec0d2b32')).toBe('7fb83446');
     expect(shortRevision('rev-12')).toBe('rev-12');
     expect(shortRevision(null)).toBe('—');

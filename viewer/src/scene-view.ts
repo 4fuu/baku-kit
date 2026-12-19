@@ -5,6 +5,7 @@ import { formatMeters, type Dimensions } from './format';
 import {
   buildModelIndex,
   disposeObject3D,
+  type GltfAssociations,
   type ModelInfo,
   type PartInfo,
 } from './model-index';
@@ -47,9 +48,10 @@ const ORTHO_HEIGHT = 2;
 const ISO_DIRECTION = new THREE.Vector3(1.0, 0.72, 1.24).normalize();
 const PRESET_DIRECTIONS: Record<ViewPreset, THREE.Vector3> = {
   iso: ISO_DIRECTION.clone(),
-  front: new THREE.Vector3(0, 0.13, 1).normalize(),
-  side: new THREE.Vector3(1, 0.13, 0).normalize(),
-  top: new THREE.Vector3(0, 1, 0.03).normalize(),
+  // glTF is Y-up: Blender front is +Z, right side is +X, top is +Y.
+  front: new THREE.Vector3(0, 0, 1),
+  side: new THREE.Vector3(1, 0, 0),
+  top: new THREE.Vector3(0, 1, 0),
 };
 const AXIS_COLORS = {
   x: 0xff956c,
@@ -271,8 +273,8 @@ export class SceneView {
     controls.panSpeed = 0.82;
     controls.zoomSpeed = 0.9;
     controls.screenSpacePanning = true;
-    controls.minPolarAngle = 0.02;
-    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    controls.minPolarAngle = 0;
+    controls.maxPolarAngle = Math.PI / 2;
     controls.minDistance = 0.05;
     controls.maxDistance = 40;
     controls.minZoom = 0.02;
@@ -436,7 +438,7 @@ export class SceneView {
     this.keyLight.shadow.normalBias = Math.max(radius * 0.022, 0.004);
   }
 
-  setModel(root: THREE.Object3D, revision: string | null): ModelInfo {
+  setModel(root: THREE.Object3D, revision: string | null, associations: GltfAssociations | null = null): ModelInfo {
     if (this.modelRoot) {
       this.scene.remove(this.modelRoot);
       disposeObject3D(this.modelRoot);
@@ -446,7 +448,7 @@ export class SceneView {
     this.scene.add(root);
     root.updateMatrixWorld(true);
 
-    this.modelInfo = buildModelIndex(root, revision);
+    this.modelInfo = buildModelIndex(root, revision, associations);
     this.partByObject = new Map(this.modelInfo.parts.map((part) => [part.object, part]));
     this.applyWireframeToModel();
 

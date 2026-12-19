@@ -37,24 +37,15 @@ export interface ModelInfo {
   meshCount: number;
 }
 
-function hasOwnBkId(object: Object3D): boolean {
-  return readBkId(object) !== null;
+export interface GltfAssociation {
+  meshes?: number;
+  primitives?: number;
+  nodes?: number;
 }
 
-/** Three sanitizes whitespace in glTF node names to underscores; show readable labels. */
-function displayPartName(object: Object3D, bkId: string | null): string {
-  const raw = object.name.trim();
-  if (raw.length === 0) {
-    return bkId ?? (object.type === 'Mesh' ? 'Mesh' : 'Group');
-  }
-  if (!raw.includes(' ') && raw.includes('_')) {
-    return raw.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-  return raw;
-}
+export type GltfAssociations = ReadonlyMap<object, GltfAssociation>;
 
-export function readBkId(object: Object3D): string | null {
-  const raw = object.userData?.bk_id;
+function readExtraString(raw: unknown): string | null {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     return trimmed.length > 0 ? trimmed : null;
@@ -65,27 +56,104 @@ export function readBkId(object: Object3D): string | null {
   return null;
 }
 
-function isPrimitiveHelperGroup(object: Object3D): boolean {
-  if (!(object as { isGroup?: boolean }).isGroup || object.children.length === 0) {
+export function readBkId(object: Object3D): string | null {
+  const raw = object.userData?.bk_id;
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
+}
+
+export function readBkLabel(object: Object3D): string | null {
+  return readExtraString(object.userData?.bk_label);
+}
+
+/** Prefer the authored bk_label extra, then a readable Blender/GLTF node name, then bk_id. */
+function displayPartName(object: Object3D, bkId: string | null): string {
+  const label = readBkLabel(object);
+  if (label !== null) {
+    return label;
+  }
+  const raw = object.name.trim();
+  if (raw.length === 0) {
+    return bkId ?? (object.type === 'Mesh' ? 'Mesh' : 'Group');
+  }
+  if (!raw.includes(' ') && raw.includes('_')) {
+    return raw.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return raw;
+}
+
+/**
+ * GLTFLoader primitives created for a multi-primitive mesh have a parser
+ * association with mesh + primitive indices but no node index. Their owning
+ * glTF node (a Group or single Mesh) has the node association.
+ */
+export function isGltfPrimitiveHelper(object: Object3D, associations: GltfAssociations): boolean {
+  const association = associations.get(object);
+  return (
+    association !== undefined &&
+    association.meshes !== undefined &&
+    association.primitives !== undefined &&
+    association.nodes === undefined
+  );
+}
+
+/**
+ * Fallback when parsing objects without GLTFParser associations. GLTFLoader
+ * names the first primitive `<meshName>` and later ones `<meshName>_1`, ...,
+ * so accept an unsuffixed first primitive as index 0 when the indices are
+ * contiguous and every child is an unlabelled leaf mesh.
+ */
+function isPrimitiveHelperGroupFallback(object: Object3D): boolean {
+  if (!(object as { isGroup?: boolean }).isGroup || object.children.length < 2) {
     return false;
   }
   let prefix: string | null = null;
+  const indices: number[] = [];
   for (const child of object.children) {
-    if (!(child as Mesh).isMesh || child.children.length > 0 || hasOwnBkId(child)) {
+    if (
+      !(child as Mesh).isMesh ||
+      child.children.length > 0 ||
+      readBkId(child) !== null ||
+      readBkLabel(child) !== null
+    ) {
       return false;
     }
-    const match = /^(.*)_(\d+)$/.exec(child.name);
+    const match = /^(.*?)(?:_(\d+))?$/.exec(child.name);
     if (!match) {
       return false;
     }
     const childPrefix = match[1] ?? '';
+    if (childPrefix.length === 0) {
+      return false;
+    }
     if (prefix === null) {
       prefix = childPrefix;
     } else if (prefix !== childPrefix) {
       return false;
     }
+    indices.push(match[2] === undefined ? 0 : Number(match[2]));
   }
-  return true;
+  const sorted = indices.sort((left, right) => left - right);
+  return sorted.every((value, index) => value === index);
+}
+
+function collectPrimitiveHelpers(root: Object3D, associations: GltfAssociations | null): Set<Object3D> {
+  const helpers = new Set<Object3D>();
+  if (associations) {
+    root.traverse((object) => {
+      if (isGltfPrimitiveHelper(object, associations)) {
+        helpers.add(object);
+      }
+    });
+    return helpers;
+  }
+  root.traverse((object) => {
+    if (isPrimitiveHelperGroupFallback(object)) {
+      for (const child of object.children) {
+        helpers.add(child);
+      }
+    }
+  });
+  return helpers;
 }
 
 /** Collect meshes owned by this node, excluding nested logical children. */
@@ -144,27 +212,24 @@ function materialNamesForMeshes(meshes: Mesh[]): string[] {
 
 /**
  * Builds the logical scene hierarchy from GLTFLoader output. Node extras
- * (userData.bk_id) are the part identity; GLTFLoader's synthetic primitive
- * children for multi-material meshes are folded into their owning node.
+ * (userData.bk_id for identity, userData.bk_label for display) describe each
+ * glTF node. Synthetic primitive meshes are folded into their owning node via
+ * GLTFParser associations, or a structural fallback for plain Object3D trees.
  */
-export function buildModelIndex(root: Object3D, revision: string | null = null): ModelInfo {
+export function buildModelIndex(
+  root: Object3D,
+  revision: string | null = null,
+  associations: GltfAssociations | null = null,
+): ModelInfo {
   root.updateMatrixWorld(true);
 
-  const helpers = new Set<Object3D>();
-  root.traverse((object) => {
-    if (isPrimitiveHelperGroup(object)) {
-      for (const child of object.children) {
-        helpers.add(child);
-      }
-    }
-  });
+  const helpers = collectPrimitiveHelpers(root, associations);
 
   const logicalRoots: Object3D[] =
     root.children.length > 0 ? root.children.filter((child) => !helpers.has(child)) : (root as Mesh).isMesh ? [root] : [];
 
   const parts: PartInfo[] = [];
   const rootIds: string[] = [];
-  const partByObject = new Map<Object3D, PartInfo>();
   let nextId = 0;
 
   const visit = (object: Object3D, parentId: string | null, depth: number): PartInfo => {
@@ -176,10 +241,7 @@ export function buildModelIndex(root: Object3D, revision: string | null = null):
     const ownedMeshes = collectOwnedMeshes(object, helpers);
     const directTriangles = ownedMeshes.reduce((sum, mesh) => sum + triangleCountForGeometry(mesh.geometry), 0);
 
-    const box = new Box3().setFromObject(object, false);
-    if (box.isEmpty()) {
-      box.makeEmpty();
-    }
+    const box = new Box3().setFromObject(object, true);
     const { dimensions, empty } = dimensionsFromBox(box);
 
     const part: PartInfo = {
@@ -199,7 +261,6 @@ export function buildModelIndex(root: Object3D, revision: string | null = null):
       empty,
     };
     parts.push(part);
-    partByObject.set(object, part);
 
     const childObjects = object.children.filter((child) => !helpers.has(child));
     for (const child of childObjects) {
@@ -240,7 +301,7 @@ export function buildModelIndex(root: Object3D, revision: string | null = null):
     totalFor(part);
   }
 
-  const box = new Box3().setFromObject(root, false);
+  const box = new Box3().setFromObject(root, true);
   const { dimensions } = dimensionsFromBox(box);
   const triangleCount = root.children.length > 0
     ? parts.filter((part) => part.parentId === null).reduce((sum, part) => sum + part.totalTriangles, 0)

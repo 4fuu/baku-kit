@@ -54,7 +54,7 @@ export function derivePrimaryStatus(input: StatusInput): PrimaryStatus {
 export function presentStatus(status: PrimaryStatus, hasModel: boolean): StatusPresentation {
   switch (status) {
     case 'live':
-      return { status, label: 'Live', tone: 'live' };
+      return { status, label: 'Up to date', tone: 'live' };
     case 'stale':
       return { status, label: 'Stale preview', tone: 'amber' };
     case 'loading':
