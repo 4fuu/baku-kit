@@ -852,6 +852,27 @@ def probe(root):
     assert unsupported['reason_code'] == 'unsupported_selector'
     assert blocked['reason_code'] == 'dependency_blocked'
     assert blocked['blocked_by'] == [unsupported['revision']]
+    bk(session, 'uv', 'seams', plate, '{"selection":{"by":"edge_angle","min_degrees":30}}')
+    bk(session, 'uv', 'unwrap', plate)
+    bk(session, 'uv', 'pack', plate, '{"resolution":256,"margin_px":8}')
+    packed = bk(session, 'history')['data']
+    assert [r['operation']['params']['op'] for r in packed['ancestry'][-3:]] == ['seams', 'unwrap', 'pack']
+    uv = bk(session, 'uv', 'report', plate, '{"resolution":256}')['data']
+    assert uv['read_only'] and uv['sequence'] == packed['sequence']
+    approx(uv['report']['world_area_m2'], 0.052)
+    approx(uv['report']['margin']['border_px'], 8, 0.01)
+    bk(session, 'uv', 'report', plate, '{"op":"pack"}', error='INVALID_ARGUMENT')
+    assert bk(session, 'history')['data'] == packed
+    bk(session, 'material', 'create', plate, '{"slot":0,"faces":"all","name":"Paint","preset":"plastic"}')
+    painted = bk(session, 'history')['data']
+    assert painted['sequence'] == packed['sequence'] + 1
+    material = bk(session, 'material', 'inspect', plate)['data']
+    assert material['read_only'] and material['slots'][0]['material'] == 'Paint'
+    wall = bk(session, 'validate', 'wall_thickness', json.dumps({'part': plate, 'threshold_m': 0.03}))['data']
+    assert wall['read_only'] and not wall['passed']
+    assert wall['checks'][0]['unit'] == 'm'
+    approx(wall['checks'][0]['measured'], 0.02)
+    assert bk(session, 'history')['data'] == painted
     bk(session, 'session', 'close')
     return {
         'picking_dir': str(out_dir), 'picking': front, 'picked': picked, 'box': box,
