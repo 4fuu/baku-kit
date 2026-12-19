@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests scripts/preview.js with real baku CPU renders.
-# Requires BK_BA=/path/to/ba (or ba on PATH), python3, and ImageMagick (magick).
+# Requires BK_BA=/path/to/ba (or ba on PATH), python3, and ImageMagick 6 or 7.
 # Reuses one baku session; creates disposable .blend copies in a temp directory.
 set -euo pipefail
 
@@ -11,8 +11,7 @@ if [ ! -x "$BA" ] && ! command -v "$BA" >/dev/null 2>&1; then
   printf 'BK_BA must name a baku 0.7.5 ba binary (or put ba on PATH): %s\n' "$BA" >&2
   exit 2
 fi
-MAGICK="${MAGICK:-magick}"
-command -v "$MAGICK" >/dev/null 2>&1 || { echo "ImageMagick magick is required" >&2; exit 2; }
+MAGICK="${MAGICK:-$(command -v magick || command -v convert)}"
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 2; }
 [ -f "$PREVIEW" ] || { echo "missing $PREVIEW" >&2; exit 2; }
 
@@ -64,7 +63,7 @@ def load_result(path):
 
 
 def load_rgb(path):
-    size = subprocess.run([M, "identify", "-format", "%w %h", path], check=True, capture_output=True).stdout.decode().split()
+    size = subprocess.run([M, path, "-format", "%w %h", "info:"], check=True, capture_output=True).stdout.decode().split()
     w, h = int(size[0]), int(size[1])
     raw = subprocess.run([M, path, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
     need(w == h and len(raw) == w * h * 3, "bad image " + path)

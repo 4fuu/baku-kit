@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests scripts/picking.js with the pinned Baku 0.7.5 runtime.
-# Requires BK_BA=/path/to/ba (or ba on PATH), python3, and ImageMagick magick.
+# Requires BK_BA=/path/to/ba (or ba on PATH), python3, and ImageMagick 6 or 7.
 # One runtime root, one working session plus a disposable reference session.
 set -euo pipefail
 
@@ -19,8 +19,7 @@ case "$VERSION" in
   "ba 0.7.5 "*) ;;
   *) printf 'tests/picking.sh requires Baku 0.7.5, got: %s\n' "$VERSION" >&2; exit 2 ;;
 esac
-MAGICK="${MAGICK:-magick}"
-command -v "$MAGICK" >/dev/null 2>&1 || { echo "ImageMagick magick is required" >&2; exit 2; }
+MAGICK="${MAGICK:-$(command -v magick || command -v convert)}"
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 2; }
 for required in "$PICKING" "$EDIT" "$INSPECT" "$PREVIEW"; do
   [ -f "$required" ] || { printf 'missing required file: %s\n' "$required" >&2; exit 2; }
@@ -95,7 +94,7 @@ def error_result(path, action, code, changed_contains=None):
 
 
 def identify(path):
-    out = subprocess.run([MAGICK, "identify", "-format", "%w %h %[channels]", path], check=True, capture_output=True).stdout.decode().split()
+    out = subprocess.run([MAGICK, path, "-format", "%w %h %[channels]", "info:"], check=True, capture_output=True).stdout.decode().split()
     return int(out[0]), int(out[1]), out[2]
 
 
@@ -715,7 +714,7 @@ bap script "$PREVIEW" --root "$WORK" --params '{"view":"front","target":[0.04,0,
 bap script.run --json '{"code":"const r=await ba.camera.project({objects:[\"BackPanel\",\"FrontBlock\"],exact:true,occlusion:true,occlusion_resolution:256}); return r;"}' > "$WORK/out/camera_project.json"
 bap render.frame --path "$WORK/out/cycles-reference.png" --camera BK_Preview_Camera --preset scene --engine CYCLES --device CPU --samples 4 --width 256 --height 256 --attach none > "$WORK/out/ref_render.json"
 test -s "$WORK/out/cycles-reference.png"
-magick "$WORK/out/cycles-reference.png" -format '%w %h %[fx:mean]\n' info: > "$WORK/out/ref_render_dimensions.txt"
+"$MAGICK" "$WORK/out/cycles-reference.png" -format '%w %h %[fx:mean]\n' info: > "$WORK/out/ref_render_dimensions.txt"
 python3 - "$WORK/out" <<'PY'
 import sys
 out = sys.argv[1]
