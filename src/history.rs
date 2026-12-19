@@ -13,6 +13,7 @@ pub const SCHEMA_HEAD: &str = "bk.history.head/1";
 pub const SCHEMA_REVISION: &str = "bk.history.revision/1";
 pub const SCHEMA_INTENT: &str = "bk.history.intent/1";
 pub const SCHEMA_SCENE_CLAIM: &str = "bk.history.scene_claim/1";
+pub const SCHEMA_PICKING_STATE: &str = "bk.history.picking_state/1";
 pub const DEFAULT_BRANCH: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +310,13 @@ struct SceneClaimFile {
     session: String,
     #[serde(flatten)]
     claim: SceneClaim,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PickingStateFile {
+    schema: String,
+    session: String,
+    state: Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -649,6 +657,45 @@ impl HistoryStore {
 
     fn scene_claim_path(&self) -> PathBuf {
         self.root.join("scene_claim.json")
+    }
+
+    pub fn read_picking_state(&self) -> Result<Option<Value>, BkError> {
+        let path = self.picking_state_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_context("read picking state", &path, err)),
+        };
+        let file: PickingStateFile = parse_json(&bytes, &path)?;
+        if file.schema != SCHEMA_PICKING_STATE
+            || file.session != self.session
+            || !file.state.is_object()
+        {
+            return Err(corrupt(format!(
+                "picking state {} has an invalid schema, session or state object",
+                path.display()
+            )));
+        }
+        Ok(Some(file.state))
+    }
+
+    pub fn write_picking_state(&self, _lock: &WriterLock, state: &Value) -> Result<(), BkError> {
+        if !state.is_object() {
+            return Err(BkError::usage(
+                "INVALID_STATE",
+                "Picking state must be a JSON object.",
+            ));
+        }
+        let file = PickingStateFile {
+            schema: SCHEMA_PICKING_STATE.to_string(),
+            session: self.session.clone(),
+            state: state.clone(),
+        };
+        write_atomic(&self.root, &self.picking_state_path(), &pretty_json(&file)?)
+    }
+
+    fn picking_state_path(&self) -> PathBuf {
+        self.root.join("picking_state.json")
     }
 
     fn write_scene_claim(&self, claim: &SceneClaim) -> Result<(), BkError> {

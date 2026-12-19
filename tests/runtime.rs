@@ -2230,3 +2230,1456 @@ esac
         }
     }
 }
+
+#[test]
+fn cli_help_lists_phase_two_selection_and_edit_actions() {
+    let temp = TempDir::new("help");
+    let home = temp.path();
+    let select_help = run_bk(home, &["select", "--help"], None, &[]);
+    assert_eq!(select_help.code, 0, "stderr={}", select_help.stderr);
+    for kind in [
+        "material",
+        "boundary",
+        "curvature",
+        "length",
+        "area",
+        "edge_ring",
+        "combine",
+        "invert",
+        "saved",
+    ] {
+        assert!(
+            select_help.stdout.contains(kind),
+            "select help missing {kind}: {}",
+            select_help.stdout
+        );
+    }
+    let edit_help = run_bk(home, &["edit", "--help"], None, &[]);
+    assert_eq!(edit_help.code, 0, "stderr={}", edit_help.stderr);
+    for action in [
+        "inset",
+        "save_selection",
+        "bridge",
+        "bend",
+        "twist",
+        "taper",
+        "lattice",
+        "conform",
+        "loop_cut",
+        "subdivide",
+        "smooth",
+        "weld",
+        "remesh",
+        "sculpt",
+    ] {
+        assert!(
+            edit_help.stdout.contains(action),
+            "edit help missing {action}: {}",
+            edit_help.stdout
+        );
+    }
+    let geometry_help = run_bk(home, &["geometry", "--help"], None, &[]);
+    assert_eq!(geometry_help.code, 0, "stderr={}", geometry_help.stderr);
+    for op in [
+        "revolve",
+        "rounded_box",
+        "extrude",
+        "sweep",
+        "loft",
+        "curve_mesh",
+    ] {
+        assert!(
+            geometry_help.stdout.contains(op),
+            "geometry help missing {op}: {}",
+            geometry_help.stdout
+        );
+    }
+    assert!(
+        geometry_help.stdout.contains("<OP>"),
+        "{}",
+        geometry_help.stdout
+    );
+    assert!(
+        geometry_help.stdout.contains("<PART>"),
+        "{}",
+        geometry_help.stdout
+    );
+    let pattern_help = run_bk(home, &["pattern", "--help"], None, &[]);
+    assert_eq!(pattern_help.code, 0, "stderr={}", pattern_help.stderr);
+    for op in ["radial", "path", "scatter"] {
+        assert!(
+            pattern_help.stdout.contains(op),
+            "pattern help missing {op}: {}",
+            pattern_help.stdout
+        );
+    }
+    let picking_help = run_bk(home, &["picking", "--help"], None, &[]);
+    assert_eq!(picking_help.code, 0, "stderr={}", picking_help.stderr);
+    for value in ["preview", "pick", "box", "selection"] {
+        assert!(
+            picking_help.stdout.contains(value),
+            "picking help missing {value}: {}",
+            picking_help.stdout
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_whitelist_and_select_preview_preserve_history_on_rejection() {
+    let temp = TempDir::new("commands-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("params.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_EDIT_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_EDIT_LOG"; fi
+        case "${FAKE_MODE:-preview}" in
+          reject)
+            printf '%s\n' '{"result":{"ok":false,"action":"inset","changed":false,"error":{"code":"INVALID_OPTION","message":"inset rejects a closed zero-depth region","hint":"Use a nonzero depth for a closed region"}}}'
+            ;;
+          edit)
+            printf '%s\n' '{"result":{"ok":true,"changed":true,"read_only":false}}'
+            ;;
+          *)
+            printf '%s\n' '{"result":{"ok":true,"action":"preview","changed":false,"read_only":true}}'
+            ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let snap_str = snaps.to_str().unwrap();
+    let log_str = log.to_str().unwrap();
+    let base_envs = [("FAKE_SNAP", snap_str)];
+    fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "session", "reset"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "branch", "alt"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    let before = fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "history"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    assert_eq!(before["data"]["sequence"], 2);
+    let head_path = home.join("scenes/cmds/head.json");
+    let head_before = fs::read(&head_path).unwrap();
+    let records_before = fs::read_dir(home.join("scenes/cmds/records"))
+        .unwrap()
+        .count();
+    let target = "baku-kit/chair/v1/object/seat.cushion";
+
+    let preview_envs = [
+        ("FAKE_SNAP", snap_str),
+        ("FAKE_MODE", "preview"),
+        ("FAKE_EDIT_LOG", log_str),
+    ];
+    let preview = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cmds",
+            "select",
+            target,
+            "--selection",
+            r#"{"by":"material","material":"Copper"}"#,
+        ],
+        None,
+        &fake,
+        &preview_envs,
+    );
+    assert_eq!(preview["data"]["sequence"], 2);
+    assert_eq!(fs::read(&head_path).unwrap(), head_before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/cmds/records"))
+            .unwrap()
+            .count(),
+        records_before
+    );
+    let after_preview = fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "history"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    assert_eq!(after_preview, before);
+    let preview_log = fs::read_to_string(&log).unwrap();
+    assert!(
+        preview_log.contains(r#""material":"Copper""#),
+        "selection not passed through: {preview_log}"
+    );
+
+    let reject_envs = [
+        ("FAKE_SNAP", snap_str),
+        ("FAKE_MODE", "reject"),
+        ("FAKE_EDIT_LOG", log_str),
+    ];
+    let rejected = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cmds",
+            "edit",
+            "inset",
+            target,
+            r#"{"selection":{"by":"material","material":"Copper"},"thickness":0.02,"depth":0}"#,
+        ],
+        None,
+        &fake,
+        &reject_envs,
+        2,
+        "INVALID_OPTION",
+    );
+    assert_eq!(rejected["commit"]["state"], "none");
+    assert!(rejected["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("zero-depth"));
+    assert_eq!(
+        rejected["error"]["fix_hint"],
+        "Use a nonzero depth for a closed region"
+    );
+    assert_eq!(fs::read(&head_path).unwrap(), head_before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/cmds/records"))
+            .unwrap()
+            .count(),
+        records_before
+    );
+    let after_reject = fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "history"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    assert_eq!(after_reject, before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/cmds/intents"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+    let reject_log = fs::read_to_string(&log).unwrap();
+    assert!(reject_log.contains(r#""action":"inset""#));
+    assert!(reject_log.contains(r#""thickness":0.02"#));
+    assert!(reject_log.contains(r#""depth":0"#));
+
+    let edit_envs = [
+        ("FAKE_SNAP", snap_str),
+        ("FAKE_MODE", "edit"),
+        ("FAKE_EDIT_LOG", log_str),
+    ];
+    let saved = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cmds",
+            "edit",
+            "save_selection",
+            target,
+            r#"{"name":"non-steel","selection":{"by":"invert","selection":{"by":"material","material":"Steel"}}}"#,
+        ],
+        None,
+        &fake,
+        &edit_envs,
+    );
+    assert_eq!(saved["data"]["sequence"], 3);
+    assert_eq!(saved["data"]["result"]["ok"], true);
+    let after_saved = fake_ok(
+        &home,
+        &["--json", "--session", "cmds", "history"],
+        None,
+        &fake,
+        &base_envs,
+    );
+    assert_eq!(after_saved["data"]["sequence"], 3);
+    assert_eq!(after_saved["data"]["ancestry"].as_array().unwrap().len(), 2);
+    let operation = &after_saved["data"]["ancestry"][1]["operation"];
+    assert_eq!(operation["kind"], "edit");
+    assert_eq!(operation["params"]["action"], "save_selection");
+    assert_eq!(operation["params"]["name"], "non-steel");
+    assert_eq!(operation["params"]["selection"]["by"], "invert");
+    let edit_log = fs::read_to_string(&log).unwrap();
+    assert!(edit_log.contains(r#""name":"non-steel""#));
+    assert!(edit_log.contains(r#""material":"Steel""#));
+
+    for action in [
+        "bridge",
+        "bend",
+        "twist",
+        "taper",
+        "lattice",
+        "conform",
+        "loop_cut",
+        "subdivide",
+        "smooth",
+        "weld",
+        "remesh",
+        "sculpt",
+    ] {
+        let accepted = fake_ok(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "cmds",
+                "edit",
+                action,
+                target,
+                r#"{"selection":{"by":"part"}}"#,
+            ],
+            None,
+            &fake,
+            &edit_envs,
+        );
+        assert_eq!(accepted["data"]["result"]["ok"], true, "action {action}");
+    }
+    let edited_log = fs::read_to_string(&log).unwrap();
+    for action in [
+        "bridge",
+        "bend",
+        "twist",
+        "taper",
+        "lattice",
+        "conform",
+        "loop_cut",
+        "subdivide",
+        "smooth",
+        "weld",
+        "remesh",
+        "sculpt",
+    ] {
+        assert!(
+            edited_log.contains(&format!(r#""action":"{action}""#)),
+            "action {action} not forwarded: {edited_log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn geometry_command_assembles_params_rejects_overrides_and_records_kind() {
+    let temp = TempDir::new("geometry-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("geometry-params.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_GEOMETRY_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_GEOMETRY_LOG"; fi
+        printf '%s\n' '{"result":{"ok":true,"changed":true,"generator":"baku-kit/geometry","schema":1,"operation":"revolve"}}'
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let snap_str = snaps.to_str().unwrap();
+    let log_str = log.to_str().unwrap();
+    let envs = [("FAKE_SNAP", snap_str), ("FAKE_GEOMETRY_LOG", log_str)];
+    fake_ok(
+        &home,
+        &["--json", "--session", "geom", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let created = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "geom",
+            "geometry",
+            "revolve",
+            "probe-vase",
+            r#"{"label":"Unique Geometry Label 123","profile":[[0,0],[0.05,0],[0.05,0.2],[0,0.2]],"segments":24}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(created["data"]["sequence"], 2);
+    assert_eq!(created["data"]["result"]["generator"], "baku-kit/geometry");
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "geom", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history["data"]["ancestry"].as_array().unwrap().len(), 2);
+    let geometry_operation = &history["data"]["ancestry"][1]["operation"];
+    assert_eq!(geometry_operation["kind"], "geometry");
+    assert_eq!(geometry_operation["params"]["op"], "revolve");
+    assert_eq!(geometry_operation["params"]["part"], "probe-vase");
+    assert_eq!(
+        geometry_operation["params"]["label"],
+        "Unique Geometry Label 123"
+    );
+    assert_eq!(
+        geometry_operation["params"]["profile"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(geometry_operation["params"]["segments"], 24);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(r#""op":"revolve""#));
+    assert!(logged.contains(r#""part":"probe-vase""#));
+    assert!(logged.contains(r#""label":"Unique Geometry Label 123""#));
+
+    let options_file = write_file(
+        temp.path(),
+        "cup.json",
+        r#"{"label":"Unique Geometry Label 456","profile":[[0,0],[0.04,0],[0.04,0.1],[0,0.1]]}"#,
+    );
+    let options_arg = format!("@{options_file}");
+    let cup = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "geom",
+            "geometry",
+            "revolve",
+            "probe-cup",
+            &options_arg,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(cup["data"]["sequence"], 3);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "geom", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let cup_operation = &history["data"]["ancestry"][2]["operation"];
+    assert_eq!(cup_operation["kind"], "geometry");
+    assert_eq!(cup_operation["params"]["op"], "revolve");
+    assert_eq!(cup_operation["params"]["part"], "probe-cup");
+    assert_eq!(
+        cup_operation["params"]["label"],
+        "Unique Geometry Label 456"
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(r#""part":"probe-cup""#));
+
+    fake_ok(
+        &home,
+        &["--json", "--session", "guard", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let before = fake_ok(
+        &home,
+        &["--json", "--session", "guard", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(before["data"]["sequence"], 0);
+    let log_before = fs::read_to_string(&log).unwrap();
+    let part_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "guard",
+            "geometry",
+            "revolve",
+            "probe-vase",
+            r#"{"part":"other","profile":[[0,0],[0.05,0],[0,0.1]]}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert!(part_override["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Pass op and part as positional arguments only"));
+    let op_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "guard",
+            "geometry",
+            "revolve",
+            "probe-vase",
+            r#"{"op":"sweep","profile":[[0,0],[0.05,0],[0,0.1]]}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert_eq!(op_override["error"]["code"], "INVALID_ARGUMENT");
+    let after = fake_ok(
+        &home,
+        &["--json", "--session", "guard", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after, before);
+    assert_eq!(after["data"]["sequence"], 0);
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+
+    for (op, part) in [
+        ("revolve", "op-revolve"),
+        ("rounded_box", "op-rounded-box"),
+        ("extrude", "op-extrude"),
+        ("sweep", "op-sweep"),
+        ("loft", "op-loft"),
+        ("curve_mesh", "op-curve-mesh"),
+    ] {
+        let options = format!(r#"{{"label":"{op} geometry"}}"#);
+        let result = fake_ok(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "guard",
+                "geometry",
+                op,
+                part,
+                &options,
+            ],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(result["data"]["result"]["ok"], true, "op {op}");
+        let history = fake_ok(
+            &home,
+            &["--json", "--session", "guard", "history"],
+            None,
+            &fake,
+            &envs,
+        );
+        let record = history["data"]["ancestry"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(record["operation"]["kind"], "geometry", "op {op}");
+        assert_eq!(record["operation"]["params"]["op"], op);
+        assert_eq!(record["operation"]["params"]["part"], part);
+        assert_eq!(
+            record["operation"]["params"]["label"],
+            format!("{op} geometry")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pattern_command_assembles_flat_params_rejects_overrides_and_records_kind() {
+    let temp = TempDir::new("pattern-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("pattern-params.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_PATTERN_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_PATTERN_LOG"; fi
+        printf '%s\n' '{"result":{"ok":true,"changed":true,"generator":"baku-kit/pattern","schema":1,"operation":"radial"}}'
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_PATTERN_LOG", log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "pat", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let radial = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"label":"Radial Array","count":4,"angle_deg":360}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(radial["data"]["sequence"], 2);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let record = &history["data"]["ancestry"][1]["operation"];
+    assert_eq!(record["kind"], "pattern");
+    assert_eq!(record["version"], 1);
+    assert_eq!(record["params"]["op"], "radial");
+    assert_eq!(record["params"]["part"], "fixture/radial_src");
+    assert_eq!(record["params"]["label"], "Radial Array");
+    assert_eq!(record["params"]["count"], 4);
+
+    let options_file = write_file(
+        temp.path(),
+        "path.json",
+        r#"{"count":3,"path":[[0,0,0],[0.2,0,0]],"align":true}"#,
+    );
+    let options_arg = format!("@{options_file}");
+    let path_result = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "path",
+            "fixture/path_src",
+            &options_arg,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(path_result["data"]["sequence"], 3);
+    let scatter = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "scatter",
+            "fixture/scatter_src",
+            r#"{"surface":"fixture/panel_surface","count":12,"seed":7,"align":true,"offset":0.01}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(scatter["data"]["sequence"], 4);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let ancestry = history["data"]["ancestry"].as_array().unwrap();
+    assert_eq!(ancestry.len(), 4);
+    assert_eq!(ancestry[2]["operation"]["kind"], "pattern");
+    assert_eq!(ancestry[2]["operation"]["version"], 1);
+    assert_eq!(ancestry[2]["operation"]["params"]["op"], "path");
+    assert_eq!(
+        ancestry[2]["operation"]["params"]["part"],
+        "fixture/path_src"
+    );
+    assert_eq!(ancestry[3]["operation"]["params"]["op"], "scatter");
+    assert_eq!(
+        ancestry[3]["operation"]["params"]["part"],
+        "fixture/scatter_src"
+    );
+    assert_eq!(
+        ancestry[3]["operation"]["params"]["surface"],
+        "fixture/panel_surface"
+    );
+    assert_eq!(ancestry[3]["operation"]["params"]["seed"], 7);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(r#""op":"radial""#));
+    assert!(logged.contains(r#""op":"path""#));
+    assert!(logged.contains(r#""op":"scatter""#));
+
+    let log_before = logged;
+    let part_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"part":"other","count":2}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert!(part_override["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Pass op and part as positional arguments only"));
+    let op_override = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pat",
+            "pattern",
+            "radial",
+            "fixture/radial_src",
+            r#"{"op":"path","count":2}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_ARGUMENT",
+    );
+    assert_eq!(op_override["error"]["code"], "INVALID_ARGUMENT");
+    let after = fake_ok(
+        &home,
+        &["--json", "--session", "pat", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after["data"]["sequence"], 4);
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+}
+
+#[test]
+fn picking_preview_accepts_decimal_and_negative_targets_for_pick() {
+    let temp = TempDir::new("picking-decimal");
+    let home = temp.path();
+    let session = "picking-decimal";
+    let _cleanup = Cleanup::new(home, &[session]);
+    real_session(home, session, &["session", "reset"]);
+    real_session(
+        home,
+        session,
+        &[
+            "geometry",
+            "rounded_box",
+            "box",
+            r#"{"size":[0.2,0.2,0.2]}"#,
+        ],
+    );
+    let before = real_session(home, session, &["history"]);
+    for target in [
+        "0.0000001",
+        "-0.0000001",
+        "0.00001",
+        "4.999999999999999e-10",
+        "-4.999999999999999e-10",
+    ] {
+        let preview_options = format!(
+            r#"{{"view":"front","target":[{target},0,0],"ortho_scale":1,"passes":[],"resolution":128}}"#
+        );
+        let preview = real_session(home, session, &["picking", "preview", &preview_options]);
+        let state = &preview["data"]["state"];
+        assert_eq!(
+            state["schema"], "bk-picking-state/2",
+            "target {target}: {preview}"
+        );
+        assert_eq!(state["preview_kind"], "geometry", "target {target}");
+        assert_eq!(state["pickable"], true, "target {target}");
+        let pick_options = serde_json::to_string(&serde_json::json!({
+            "state": state,
+            "point": [64.5, 64.5]
+        }))
+        .unwrap();
+        let picked = real_session(home, session, &["picking", "pick", &pick_options]);
+        assert_eq!(picked["data"]["ok"], true, "target {target}: {picked}");
+        assert_eq!(picked["data"]["hit"], true, "target {target}: {picked}");
+        assert_eq!(
+            picked["data"]["part"]["id"], "baku-kit/geometry/v1/object/box",
+            "target {target}: {picked}"
+        );
+        assert_eq!(
+            picked["data"]["state_token"], state["token"],
+            "target {target}"
+        );
+    }
+    let after = real_session(home, session, &["history"]);
+    assert_eq!(after["data"]["sequence"], before["data"]["sequence"]);
+    assert_eq!(after["data"]["head"], before["data"]["head"]);
+}
+
+fn test_picking_hash(text: &str) -> String {
+    let mut h1: u32 = 0x9e37_79b9;
+    let mut h2: u32 = 0x85eb_ca6b;
+    for code in text.encode_utf16() {
+        h1 = (h1 ^ u32::from(code)).wrapping_mul(0x0100_0193);
+        h2 = (h2 ^ u32::from(code)).wrapping_mul(0x27d4_eb2d);
+        h2 = h2.rotate_left(13);
+    }
+    h1 = (h1 ^ (h1 >> 16)).wrapping_mul(0x85eb_ca6b);
+    h2 = (h2 ^ (h2 >> 13)).wrapping_mul(0xc2b2_ae35);
+    format!("{h1:08x}{h2:08x}")
+}
+
+fn test_picking_state_with_section(
+    view: &str,
+    projection: &str,
+    geometry: &str,
+    preview_kind: &str,
+    pickable: bool,
+    section: Value,
+) -> Value {
+    let frame = 1;
+    let subframe = 0;
+    let resolution = 256;
+    let camera = serde_json::json!({
+        "view": view,
+        "target": [0, 0, 0],
+        "mode": "orthographic",
+        "camera_type": "ORTHO",
+        "location": [0, -10, 0],
+        "rotation_euler": [1.5707963705062866, 0, 0],
+        "ortho_scale": 1.0,
+        "lens_mm": null,
+        "distance": 10.0,
+        "sensor_width_mm": 36.0,
+        "shift_x": 0.0,
+        "shift_y": 0.0,
+        "clip_start": 0.01,
+        "clip_end": 2000.0,
+        "resolution": resolution,
+        "resolution_x": resolution,
+        "resolution_y": resolution,
+        "frame_m": 1.0,
+        "pixels_per_meter": 256.0,
+        "focus": null
+    });
+    let camera_canon = serde_json::to_string(&serde_json::json!([
+        view,
+        "orthographic",
+        "ORTHO",
+        "[0,0,0]",
+        "[0,-10,0]",
+        "[1.570796371,0,0]",
+        "1",
+        null,
+        "10",
+        "36",
+        "0",
+        "0",
+        "0.01",
+        "2000",
+        256,
+        256,
+        256,
+        "1",
+        "256",
+        "null"
+    ]))
+    .unwrap();
+    let section_payload = if preview_kind == "geometry" {
+        "geometry".to_string()
+    } else {
+        serde_json::to_string(&serde_json::json!([
+            "section", "[0,0,1]", "[0,0,1]", "negative"
+        ]))
+        .unwrap()
+    };
+    let section_token = test_picking_hash(&section_payload);
+    let camera_token = test_picking_hash(
+        &serde_json::to_string(&serde_json::json!([
+            "1",
+            "0",
+            "256",
+            projection,
+            section_token,
+            test_picking_hash(&camera_canon)
+        ]))
+        .unwrap(),
+    );
+    let geometry_canon =
+        serde_json::to_string(&serde_json::json!(["1", "null", 1, 12, ["Seat"]])).unwrap();
+    let token = test_picking_hash(
+        &serde_json::to_string(&serde_json::json!([
+            "bk-picking-state/2",
+            camera_token,
+            geometry,
+            test_picking_hash(&geometry_canon)
+        ]))
+        .unwrap(),
+    );
+    serde_json::json!({
+        "schema": "bk-picking-state/2",
+        "preview_kind": preview_kind,
+        "pickable": pickable,
+        "section": section,
+        "section_token": section_token,
+        "token": token,
+        "frame": frame,
+        "subframe": subframe,
+        "resolution": resolution,
+        "projection_token": projection,
+        "geometry_token": geometry,
+        "camera_token": camera_token,
+        "camera": camera,
+        "geometry": {
+            "unit_scale_length": 1,
+            "focus": null,
+            "parts": 1,
+            "triangles": 12,
+            "visible_objects": ["Seat"]
+        }
+    })
+}
+
+fn test_picking_state(view: &str, projection: &str, geometry: &str) -> Value {
+    test_picking_state_with_section(view, projection, geometry, "geometry", true, Value::Null)
+}
+
+fn test_picking_section_state(view: &str, projection: &str, geometry: &str) -> Value {
+    test_picking_state_with_section(
+        view,
+        projection,
+        geometry,
+        "section",
+        false,
+        serde_json::json!({
+            "plane": {"origin": [0, 0, 1], "normal": [0, 0, 1]},
+            "keep": "negative"
+        }),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn picking_cli_tracks_latest_preview_state_and_guards_outputs() {
+    let temp = TempDir::new("picking-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state_a = test_picking_state("front", "1111111111111111", "2222222222222222");
+    let state_b = test_picking_state("right", "3333333333333333", "2222222222222222");
+    let state_a_path = temp.path().join("state-a.json");
+    let state_b_path = temp.path().join("state-b.json");
+    fs::write(&state_a_path, serde_json::to_vec(&state_a).unwrap()).unwrap();
+    fs::write(&state_b_path, serde_json::to_vec(&state_b).unwrap()).unwrap();
+    let preview_log = temp.path().join("preview.log");
+    let pick_log = temp.path().join("pick.log");
+    let preview_fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+if [ -n "${FAKE_PREVIEW_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_PREVIEW_LOG"; fi
+state=$(cat "$FAKE_STATE_FILE")
+printf '{"result":{"ok":true,"action":"preview","read_only":true,"changed":false,"state":%s}}\n' "$state"
+"#,
+    );
+    let pick_fake = fake_ba(
+        temp.path(),
+        r#"
+cat >/dev/null
+if [ -n "${FAKE_PICK_LOG:-}" ]; then printf 'call\n' >> "$FAKE_PICK_LOG"; fi
+if [ -n "${FAKE_PICK_ERROR:-}" ]; then
+  printf '{"result":{"ok":false,"action":"pick","read_only":true,"changed":false,"error":{"code":"%s","message":"injected pick error","hint":"Fix selection","details":{"reason":"test-detail"}}}}\n' "$FAKE_PICK_ERROR"
+  exit 0
+fi
+printf '%s\n' '{"result":{"ok":true,"action":"pick","read_only":true,"changed":false,"hit":true,"part":{"id":"seat"},"state_token":"aaaaaaaaaaaaaaaa"}}'
+"#,
+    );
+    let state_a_file = state_a_path.to_str().unwrap();
+    let state_b_file = state_b_path.to_str().unwrap();
+    let preview_log_str = preview_log.to_str().unwrap();
+    let pick_log_str = pick_log.to_str().unwrap();
+    let preview_envs = [
+        ("FAKE_STATE_FILE", state_a_file),
+        ("FAKE_PREVIEW_LOG", preview_log_str),
+    ];
+    let first = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            r#"{"view":"front","target":[0,0,0],"ortho_scale":1,"resolution":256,"passes":[]}"#,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs,
+    );
+    assert_eq!(first["data"]["state"]["token"], state_a["token"]);
+    assert_eq!(first["data"]["sequence"], 0);
+    let state_file = home.join("scenes/pick/picking_state.json");
+    let stored: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(stored["schema"], "bk.history.picking_state/1");
+    assert_eq!(stored["session"], "pick");
+    assert_eq!(stored["state"], state_a);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "pick", "history"],
+        None,
+        &preview_fake,
+        &preview_envs,
+    );
+    assert_eq!(history["data"]["sequence"], 0);
+    assert_eq!(history["data"]["head"], Value::Null);
+
+    let pick_a = serde_json::to_string(&serde_json::json!({
+        "state": state_a,
+        "point": [10.0, 10.0]
+    }))
+    .unwrap();
+    let pick_a_envs = [("FAKE_PICK_LOG", pick_log_str)];
+    let picked = fake_ok(
+        &home,
+        &["--json", "--session", "pick", "picking", "pick", &pick_a],
+        None,
+        &pick_fake,
+        &pick_a_envs,
+    );
+    assert_eq!(picked["data"]["ok"], true);
+    assert_eq!(picked["data"]["hit"], true);
+    assert_eq!(fs::read_to_string(&pick_log).unwrap().lines().count(), 1);
+
+    let preview_envs_b = [
+        ("FAKE_STATE_FILE", state_b_file),
+        ("FAKE_PREVIEW_LOG", preview_log_str),
+    ];
+    fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            r#"{"view":"right","target":[0,0,0],"ortho_scale":1,"resolution":256,"passes":[]}"#,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(stored["state"], state_b);
+    let stale = fake_err(
+        &home,
+        &["--json", "--session", "pick", "picking", "pick", &pick_a],
+        None,
+        &pick_fake,
+        &pick_a_envs,
+        5,
+        "STALE_PICK",
+    );
+    assert_eq!(
+        stale["error"]["details"]["changed"],
+        serde_json::json!(["projection"])
+    );
+    assert_eq!(
+        fs::read_to_string(&pick_log).unwrap().lines().count(),
+        1,
+        "stale state must be rejected before calling the script"
+    );
+    let pick_b = serde_json::to_string(&serde_json::json!({
+        "state": state_b,
+        "point": [10.0, 10.0]
+    }))
+    .unwrap();
+    fake_ok(
+        &home,
+        &["--json", "--session", "pick", "picking", "pick", &pick_b],
+        None,
+        &pick_fake,
+        &pick_a_envs,
+    );
+    assert_eq!(fs::read_to_string(&pick_log).unwrap().lines().count(), 2);
+
+    let inexact_options = serde_json::to_string(&serde_json::json!({
+        "state": state_b,
+        "point": [10.0, 10.0]
+    }))
+    .unwrap();
+    let pick_error_envs = [
+        ("FAKE_PICK_LOG", pick_log_str),
+        ("FAKE_PICK_ERROR", "INEXACT_REGION_SELECTION"),
+    ];
+    let inexact = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "selection",
+            &inexact_options,
+        ],
+        None,
+        &pick_fake,
+        &pick_error_envs,
+        2,
+        "INEXACT_REGION_SELECTION",
+    );
+    assert_eq!(inexact["error"]["details"]["reason"], "test-detail");
+    assert_eq!(fs::read_to_string(&pick_log).unwrap().lines().count(), 3);
+
+    let other_session = fake_err(
+        &home,
+        &["--json", "--session", "pick2", "picking", "pick", &pick_b],
+        None,
+        &pick_fake,
+        &pick_a_envs,
+        5,
+        "STALE_PICK",
+    );
+    assert_eq!(
+        other_session["error"]["details"]["changed"],
+        serde_json::json!(["preview"])
+    );
+    assert_eq!(
+        fs::read_to_string(&pick_log).unwrap().lines().count(),
+        3,
+        "another session must not reuse a preview state"
+    );
+
+    let state_section = test_picking_section_state("front", "4444444444444444", "2222222222222222");
+    let state_section_path = temp.path().join("state-section.json");
+    fs::write(
+        &state_section_path,
+        serde_json::to_vec(&state_section).unwrap(),
+    )
+    .unwrap();
+    let section_envs = [
+        ("FAKE_STATE_FILE", state_section_path.to_str().unwrap()),
+        ("FAKE_PREVIEW_LOG", preview_log_str),
+    ];
+    fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            r#"{"view":"front","target":[0,0,0],"ortho_scale":1,"resolution":256,"passes":["section"],"section":{"axis":"z","value":1}}"#,
+        ],
+        None,
+        &preview_fake,
+        &section_envs,
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(stored["state"], state_section);
+    let pick_section_options = serde_json::to_string(&serde_json::json!({
+        "state": state_section,
+        "point": [10.0, 10.0]
+    }))
+    .unwrap();
+    let section_pick_envs = [
+        ("FAKE_PICK_LOG", pick_log_str),
+        ("FAKE_PICK_ERROR", "SECTION_PICK_UNSUPPORTED"),
+    ];
+    let section_pick = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "pick",
+            &pick_section_options,
+        ],
+        None,
+        &pick_fake,
+        &section_pick_envs,
+        2,
+        "SECTION_PICK_UNSUPPORTED",
+    );
+    assert_eq!(section_pick["error"]["details"]["reason"], "test-detail");
+    assert_eq!(fs::read_to_string(&pick_log).unwrap().lines().count(), 4);
+
+    let mut malformed = state_b.clone();
+    malformed["token"] = Value::String("0".repeat(16));
+    let malformed_options =
+        serde_json::to_string(&serde_json::json!({"state": malformed, "point": [10.0, 10.0]}))
+            .unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "pick",
+            &malformed_options,
+        ],
+        None,
+        &pick_fake,
+        &pick_a_envs,
+        2,
+        "INVALID_STATE",
+    );
+    assert_eq!(fs::read_to_string(&pick_log).unwrap().lines().count(), 4);
+
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            r#"{"action":"pick","view":"front","target":[0,0,0],"ortho_scale":1,"passes":[]}"#,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+        2,
+        "INVALID_ARGUMENT",
+    );
+
+    let reserved = home.join("scenes/pick/out");
+    let reserved_options = serde_json::json!({
+        "view": "front",
+        "target": [0, 0, 0],
+        "ortho_scale": 1,
+        "resolution": 64,
+        "passes": ["id"],
+        "out_dir": reserved,
+    })
+    .to_string();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            &reserved_options,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+        2,
+        "RESERVED_PATH",
+    );
+
+    let source_blend = temp.path().join("source.blend");
+    fs::write(&source_blend, b"source-blend").unwrap();
+    let source_options = serde_json::json!({
+        "view": "front",
+        "target": [0, 0, 0],
+        "ortho_scale": 1,
+        "resolution": 64,
+        "passes": ["id"],
+        "out_dir": source_blend,
+    })
+    .to_string();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            &source_options,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_blend).unwrap(), b"source-blend");
+
+    let out_dir = temp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let source_png = temp.path().join("source.png");
+    fs::write(&source_png, b"source-png").unwrap();
+    let symlink_path = out_dir.join("shot-id.png");
+    std::os::unix::fs::symlink(&source_png, &symlink_path).unwrap();
+    let symlink_options = serde_json::json!({
+        "view": "front",
+        "target": [0, 0, 0],
+        "ortho_scale": 1,
+        "resolution": 64,
+        "passes": ["id"],
+        "out_dir": out_dir,
+        "prefix": "shot",
+    })
+    .to_string();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            &symlink_options,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_png).unwrap(), b"source-png");
+
+    fs::remove_file(&symlink_path).unwrap();
+    fs::write(&symlink_path, symlink_options.as_bytes()).unwrap();
+    let options_arg = format!("@{}", symlink_path.to_str().unwrap());
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            &options_arg,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read_to_string(&symlink_path).unwrap(), symlink_options);
+
+    let good_dir = temp.path().join("good-out");
+    let good_options = serde_json::json!({
+        "view": "front",
+        "target": [0, 0, 0],
+        "ortho_scale": 1,
+        "resolution": 64,
+        "passes": ["id"],
+        "out_dir": good_dir,
+        "prefix": "shot",
+    })
+    .to_string();
+    fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "pick",
+            "picking",
+            "preview",
+            &good_options,
+        ],
+        None,
+        &preview_fake,
+        &preview_envs_b,
+    );
+    let canonical_good = fs::canonicalize(&good_dir).unwrap();
+    let body = fs::read_to_string(&preview_log).unwrap();
+    assert!(body.contains(&format!(r#""out_dir":"{}""#, canonical_good.display())));
+}
