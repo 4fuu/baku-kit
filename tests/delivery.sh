@@ -12,9 +12,12 @@
 # closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
 # explicit mobile/web/game/print/film/product profiles with separated outputs,
 # budget checks and required skipped evidence for missing capabilities;
+# external cache detection blocking MESH_CACHE, point-cache and unreadable
+# cache inventory; product isometric policy and actual film modifier counts;
 # independent raw parsing and fresh-session readback; preservation/loss
 # reporting; planned internal required-check gating blocking forged,
 # duplicated, missing, wrong-stage/role/LOD/scope/part/unit/threshold,
+# binding LOD/format/path/parent mismatches, unintegrated derived roles,
 # skipped/failed and unbound records; plan-driven bound measurement artifact
 # verification; film editable-structure reopen check; new-directory-only
 # publication that preserves existing packages, protected
@@ -61,7 +64,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -927,12 +930,21 @@ PRODUCT_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-product.json")
 jq -e --arg sha "$(jq -r '.binding.outputs.glb.sha256' "$PRODUCT_DIAG/manifest.json")" '
   .profile.name == "product" and .profile.outputs == ["glb"] and
   .profile.config.material_required == true and .profile.config.fixed_closeup_required == true and
+  .profile.config.closeup_view == "isometric" and
+  .profile.config.closeup_direction_source == [1,-1,1] and
+  .profile.config.closeup_resolution == [1024,1024] and
+  (.profile.config.closeup_direction[0] > 0.57735 and .profile.config.closeup_direction[0] < 0.57736) and
+  (.profile.config.closeup_direction[1] > -0.57736 and .profile.config.closeup_direction[1] < -0.57735) and
+  (.profile.config.closeup_direction[2] > 0.57735 and .profile.config.closeup_direction[2] < 0.57736) and
   (.outputs | has("glb") and (has("stl") | not)) and
   any(.checks.records[]; .rule == "product.material" and .status == "pass" and .measured >= 1) and
   any(.checks.records[]; .rule == "product.fixed_closeup" and .status == "skipped" and
     .evidence.reopened_input_glb_sha256 == $sha and
     .evidence.required_render.input == "reopened final GLB" and
-    .evidence.required_render.role == "render")
+    .evidence.required_render.role == "render" and
+    .evidence.required_render.view == "isometric" and
+    .evidence.required_render.direction_source == [1,-1,1] and
+    .evidence.required_render.resolution == [1024,1024])
 ' "$PRODUCT_DIAG/manifest.json" >/dev/null || fail "product profile diagnostics wrong"
 [[ ! -e "$PRODUCT_DIAG/print" ]] || fail "product profile exported STL"
 assert_manifest_files "$PRODUCT_DIAG"
@@ -954,7 +966,7 @@ jq -e '
   (.checks.records | length) == 6 and
   all(.checks.records[]; .status == "pass") and
   any(.checks.records[]; .rule == "film.editable_source" and
-    (.evidence.modifiers | length) >= 0 and
+    .evidence.modifiers == 0 and
     .evidence.structure_matches_freeze_inventory == true and
     .evidence.reopened_structure.objects[1].topology.vertices == 8 and
     .evidence.reopened_structure.objects[1].topology.polygons == 6 and
@@ -993,10 +1005,110 @@ FILM_MOD="$WORK/out/film-modifier"
   || fail "film profile with modifier failed"
 jq -e '
   any(.checks.records[]; .rule == "film.editable_source" and
+    .evidence.modifiers == 1 and
     .evidence.structure_matches_freeze_inventory == true and
     any(.evidence.reopened_structure.objects[]; .name == "ArrayShell" and
       any(.modifiers[]; .name == "ArrayX" and .type == "ARRAY" and .settings.count == 2)))
 ' "$FILM_MOD/manifest.json" >/dev/null || fail "film did not preserve modifier stack/settings"
 assert_manifest_files "$FILM_MOD"
+
+log "12. External cache dependencies and missing caches block shared freeze"
+bk_session cache session reset --width 64 --height 64 >/dev/null
+bk_session cache geometry rounded_box box '{"size":[0.15,0.10,0.12],"radius":0}' >/dev/null
+bk_session cache script - >/dev/null <<'JS'
+const ob = D.objects.get("BK_Geometry_box");
+const mod = ob.modifiers.new("Missing Cache", "MESH_CACHE");
+mod.filepath = "//never-here.pc2";
+mod.cache_format = "PC2";
+return { type: mod.type, path: mod.filepath };
+JS
+CACHE_TARGET="$WORK/out/cache-film"
+set +e
+"$BK" --session cache --json deliver "$CACHE_TARGET" --profile film > "$WORK/deliver-cache.json"
+CACHE_CODE=$?
+set -e
+[[ $CACHE_CODE -eq 5 ]] || fail "mesh cache freeze exit code $CACHE_CODE"
+[[ ! -e "$CACHE_TARGET" ]] || fail "mesh cache unexpectedly published"
+jq -e '
+  .ok == false and .data.published == false and
+  .error.code == "DEPENDENCY_UNSUPPORTED" and
+  .error.details.kind == "mesh_cache_modifier" and
+  .error.details.raw == "//never-here.pc2"
+' "$WORK/deliver-cache.json" >/dev/null || fail "mesh cache failure not explicit"
+
+# A saved live blend makes the relative cache dependency resolvable and missing.
+bk_session cachemiss session reset --width 64 --height 64 >/dev/null
+bk_session cachemiss geometry rounded_box box '{"size":[0.15,0.10,0.12],"radius":0}' >/dev/null
+bk_session cachemiss session save "$WORK/src/cache-miss.blend" >/dev/null
+bk_session cachemiss session open "$WORK/src/cache-miss.blend" >/dev/null
+bk_session cachemiss script - >/dev/null <<'JS'
+const ob = D.objects.get("BK_Geometry_box");
+const mod = ob.modifiers.new("Missing Cache", "MESH_CACHE");
+mod.filepath = "//never-here.pc2";
+mod.cache_format = "PC2";
+return true;
+JS
+CACHE_MISS_TARGET="$WORK/out/cache-miss-film"
+set +e
+"$BK" --session cachemiss --json deliver "$CACHE_MISS_TARGET" --profile film > "$WORK/deliver-cache-miss.json"
+CACHE_MISS_CODE=$?
+set -e
+[[ $CACHE_MISS_CODE -eq 5 ]] || fail "missing cache dependency exit code $CACHE_MISS_CODE"
+[[ ! -e "$CACHE_MISS_TARGET" ]] || fail "missing cache dependency published"
+jq -e '
+  .error.code == "DEPENDENCY_MISSING" and
+  .error.details.kind == "mesh_cache_modifier" and
+  .error.details.missing == true
+' "$WORK/deliver-cache-miss.json" >/dev/null || fail "missing cache dependency not explicit"
+
+# Existing external cache bytes are still unsupported and cannot be frozen.
+printf 'pc2-cache-sentinel' > "$WORK/src/present.pc2"
+bk_session cachepresent session reset --width 64 --height 64 >/dev/null
+bk_session cachepresent geometry rounded_box box '{"size":[0.15,0.10,0.12],"radius":0}' >/dev/null
+bk_session cachepresent session save "$WORK/src/cache-present.blend" >/dev/null
+bk_session cachepresent session open "$WORK/src/cache-present.blend" >/dev/null
+bk_session cachepresent script - --params "{\"path\":\"$WORK/src/present.pc2\"}" >/dev/null <<'JS'
+const ob = D.objects.get("BK_Geometry_box");
+const mod = ob.modifiers.new("Existing Cache", "MESH_CACHE");
+mod.filepath = params.path;
+mod.cache_format = "PC2";
+return true;
+JS
+CACHE_PRESENT_TARGET="$WORK/out/cache-present-film"
+set +e
+"$BK" --session cachepresent --json deliver "$CACHE_PRESENT_TARGET" --profile film > "$WORK/deliver-cache-present.json"
+CACHE_PRESENT_CODE=$?
+set -e
+[[ $CACHE_PRESENT_CODE -eq 5 ]] || fail "existing external cache exit code $CACHE_PRESENT_CODE"
+[[ ! -e "$CACHE_PRESENT_TARGET" ]] || fail "existing external cache published"
+jq -e '
+  .error.code == "DEPENDENCY_UNSUPPORTED" and
+  .error.details.kind == "mesh_cache_modifier" and
+  .error.details.path_exists == true
+' "$WORK/deliver-cache-present.json" >/dev/null || fail "existing external cache not rejected"
+
+# Related simulation point cache modifiers are recognized too.
+bk_session cachecloth session reset --width 64 --height 64 >/dev/null
+bk_session cachecloth geometry rounded_box box '{"size":[0.15,0.10,0.12],"radius":0}' >/dev/null
+bk_session cachecloth session save "$WORK/src/cache-cloth.blend" >/dev/null
+bk_session cachecloth session open "$WORK/src/cache-cloth.blend" >/dev/null
+bk_session cachecloth script - >/dev/null <<'JS'
+const ob = D.objects.get("BK_Geometry_box");
+const mod = ob.modifiers.new("Cloth Cache", "CLOTH");
+mod.point_cache.filepath = "//never-here-cache";
+mod.point_cache.use_disk_cache = true;
+return true;
+JS
+CACHE_CLOTH_TARGET="$WORK/out/cache-cloth-film"
+set +e
+"$BK" --session cachecloth --json deliver "$CACHE_CLOTH_TARGET" --profile film > "$WORK/deliver-cache-cloth.json"
+CACHE_CLOTH_CODE=$?
+set -e
+[[ $CACHE_CLOTH_CODE -eq 5 ]] || fail "cloth point cache exit code $CACHE_CLOTH_CODE"
+[[ ! -e "$CACHE_CLOTH_TARGET" ]] || fail "cloth point cache published"
+jq -e '
+  .error.code == "DEPENDENCY_MISSING" and
+  .error.details.kind == "point_cache_modifier"
+' "$WORK/deliver-cache-cloth.json" >/dev/null || fail "cloth point cache not rejected"
 
 log "delivery contract assertions passed"

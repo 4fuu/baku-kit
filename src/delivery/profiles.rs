@@ -73,7 +73,9 @@ impl DeliveryProfile {
                 "material_required": true,
                 "fixed_closeup_required": true,
                 "closeup_camera": "fixed",
-                "closeup_view": "front",
+                "closeup_view": "isometric",
+                "closeup_direction": [0.5773502691896258, -0.5773502691896258, 0.5773502691896258],
+                "closeup_direction_source": [1.0, -1.0, 1.0],
                 "closeup_resolution": [1024u32, 1024u32],
             }),
         }
@@ -256,6 +258,30 @@ mod tests {
             DeliveryProfile::Print.config_json()["min_samples_per_non_degenerate_triangle"],
             1
         );
+        assert_eq!(
+            DeliveryProfile::Product.config_json()["material_required"],
+            true
+        );
+        assert_eq!(
+            DeliveryProfile::Product.config_json()["fixed_closeup_required"],
+            true
+        );
+        assert_eq!(
+            DeliveryProfile::Product.config_json()["closeup_view"],
+            "isometric"
+        );
+        assert_eq!(
+            DeliveryProfile::Product.config_json()["closeup_direction_source"],
+            json!([1.0, -1.0, 1.0])
+        );
+        let direction = DeliveryProfile::Product.config_json()["closeup_direction"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_f64().unwrap())
+            .collect::<Vec<_>>();
+        let length = (direction.iter().map(|value| value * value).sum::<f64>()).sqrt();
+        assert!((length - 1.0).abs() < 1e-12);
         assert!(DeliveryProfile::Film.outputs().is_empty());
         assert_eq!(DeliveryProfile::Product.outputs(), vec!["glb"]);
     }

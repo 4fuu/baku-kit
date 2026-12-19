@@ -71,8 +71,7 @@ function readFields(object, fields) {
   return out;
 }
 
-function modifierInfo(mod) {
-  const type = String(mod.type);
+function modifierInfo(mod, type) {
   const keys = ["show_viewport", "show_render"];
   if (type === "ARRAY") {
     keys.push("count", "fit_type", "use_relative_offset", "relative_offset_displace",
@@ -90,12 +89,224 @@ function modifierInfo(mod) {
     keys.push("operation", "solver", "object");
   } else if (type === "DECIMATE") {
     keys.push("decimate_type", "ratio", "iterations", "angle_limit", "vertex_group");
+  } else if (type === "MESH_CACHE") {
+    keys.push("filepath", "cache_format", "interpolation", "time_mode", "play_mode",
+      "deform_mode", "factor", "vertex_group", "forward_axis", "up_axis", "frame_start",
+      "frame_scale");
+  } else if (type === "MESH_SEQUENCE_CACHE") {
+    keys.push("cache_file", "object_path", "read_data", "use_vertex_interpolation", "velocity_scale");
   }
   return {
     name: String(mod.name),
     type: type,
     settings: readFields(mod, keys),
   };
+}
+
+function requiredCollection(value, label) {
+  if (value === null || value === undefined) fail("inspect could not read " + label);
+  try {
+    return Array.from(value);
+  } catch (err) {
+    fail("inspect could not read " + label + ": " + String(err));
+  }
+}
+
+function propertyOf(object, key, label) {
+  try {
+    return object[key];
+  } catch (err) {
+    fail("inspect could not read " + label + "." + key + ": " + String(err));
+  }
+}
+
+function cacheString(object, key, label) {
+  const value = propertyOf(object, key, label);
+  if (typeof value !== "string") fail("inspect could not read " + label + "." + key + " as a string");
+  return value;
+}
+
+function optionalCacheBool(object, key, label) {
+  const value = propertyOf(object, key, label);
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "boolean") fail("inspect could not read " + label + "." + key + " as a boolean");
+  return value;
+}
+
+function cacheFileInfo(cf) {
+  const label = "cache file '" + String(cf.name) + "'";
+  const layers = [];
+  for (const layer of requiredCollection(propertyOf(cf, "layers", label), label + ".layers")) {
+    layers.push({ filepath: cacheString(layer, "filepath", label + ".layers[]") });
+  }
+  const objectPaths = requiredCollection(propertyOf(cf, "object_paths", label), label + ".object_paths")
+    .map((path) => cacheString(path, "path", label + ".object_paths[]"));
+  return {
+    name: String(cf.name),
+    filepath: cacheString(cf, "filepath", label),
+    is_sequence: optionalCacheBool(cf, "is_sequence", label),
+    forward_axis: cacheString(cf, "forward_axis", label),
+    up_axis: cacheString(cf, "up_axis", label),
+    object_paths: objectPaths,
+    layers: layers,
+    library: libraryName(cf),
+  };
+}
+
+function cacheFilePointer(owner, key, label) {
+  const cf = propertyOf(owner, key, label);
+  if (cf === null || cf === undefined) return null;
+  const cfLabel = label + "." + key;
+  return {
+    name: cacheString(cf, "name", cfLabel),
+    filepath: cacheString(cf, "filepath", cfLabel),
+    is_sequence: optionalCacheBool(cf, "is_sequence", cfLabel),
+  };
+}
+
+function appendPointCacheCaches(cache, label, base, externalCaches) {
+  if (cache === null || cache === undefined) fail("inspect could not read " + label + " pointer");
+  const filepath = cacheString(cache, "filepath", label);
+  const name = cacheString(cache, "name", label);
+  const disk = optionalCacheBool(cache, "use_disk_cache", label);
+  const external = optionalCacheBool(cache, "use_external", label);
+  const baked = optionalCacheBool(cache, "is_baked", label);
+  const baking = optionalCacheBool(cache, "is_baking", label);
+  const itemValues = requiredCollection(propertyOf(cache, "point_caches", label), label + ".point_caches");
+  const items = [];
+  for (const item of itemValues) {
+    const itemLabel = label + ".point_caches[]";
+    items.push({
+      name: cacheString(item, "name", itemLabel),
+      filepath: cacheString(item, "filepath", itemLabel),
+      use_disk_cache: optionalCacheBool(item, "use_disk_cache", itemLabel),
+      use_external: optionalCacheBool(item, "use_external", itemLabel),
+      is_baked: optionalCacheBool(item, "is_baked", itemLabel),
+      is_baking: optionalCacheBool(item, "is_baking", itemLabel),
+    });
+  }
+  const rootActive = filepath.trim() !== "" || disk === true || external === true;
+  if (rootActive) {
+    externalCaches.push(Object.assign({}, base, {
+      kind: base.kind,
+      filepath: filepath,
+      path_kind: "directory",
+      cache_name: name,
+      use_disk_cache: disk,
+      use_external: external,
+      is_baked: baked,
+      is_baking: baking,
+      is_sequence: /[#%*?<>]/.test(filepath),
+      items: items,
+    }));
+  }
+  for (const item of items) {
+    const itemActive = item.filepath.trim() !== "" || item.use_disk_cache === true || item.use_external === true;
+    if (!itemActive) continue;
+    if (rootActive && item.filepath === filepath) continue;
+    externalCaches.push(Object.assign({}, base, {
+      kind: base.kind + "_item",
+      filepath: item.filepath,
+      path_kind: "directory",
+      cache_name: item.name,
+      use_disk_cache: item.use_disk_cache,
+      use_external: item.use_external,
+      is_baked: item.is_baked,
+      is_baking: item.is_baking,
+      is_sequence: /[#%*?<>]/.test(item.filepath),
+    }));
+  }
+}
+
+function collectExternalCaches(ob, modifiers, constraints, externalCaches) {
+  for (let mi = 0; mi < modifiers.length; mi++) {
+    const mod = modifiers[mi];
+    const type = String(mod.type);
+    const name = String(mod.name);
+    const label = "modifier '" + name + "' on object '" + ob.name + "'";
+    const base = { object: String(ob.name), modifier: name, modifier_type: type };
+    if (type === "MESH_CACHE") {
+      const filepath = cacheString(mod, "filepath", label);
+      const format = cacheString(mod, "cache_format", label);
+      externalCaches.push(Object.assign({}, base, {
+        kind: "mesh_cache_modifier",
+        filepath: filepath,
+        path_kind: "file",
+        cache_format: format,
+        is_sequence: /[#%*?<>]/.test(filepath),
+      }));
+    } else if (type === "MESH_SEQUENCE_CACHE") {
+      const pointer = cacheFilePointer(mod, "cache_file", label);
+      const objectPath = cacheString(mod, "object_path", label);
+      externalCaches.push(Object.assign({}, base, {
+        kind: "mesh_sequence_cache_modifier",
+        filepath: pointer ? pointer.filepath : null,
+        path_kind: "file",
+        cache_file: pointer ? pointer.name : null,
+        object_path: objectPath,
+        is_sequence: pointer ? pointer.is_sequence : false,
+      }));
+    } else if (type === "CLOTH" || type === "SOFT_BODY") {
+      appendPointCacheCaches(
+        propertyOf(mod, "point_cache", label),
+        label + ".point_cache",
+        Object.assign({}, base, { kind: "point_cache_modifier" }),
+        externalCaches
+      );
+    } else if (type === "PARTICLE_SYSTEM") {
+      const system = propertyOf(mod, "particle_system", label);
+      if (system === null || system === undefined) {
+        fail("inspect could not read " + label + ".particle_system pointer");
+      }
+      const psLabel = label + ".particle_system";
+      appendPointCacheCaches(
+        propertyOf(system, "point_cache", psLabel),
+        psLabel + ".point_cache",
+        Object.assign({}, base, {
+          kind: "particle_point_cache_modifier",
+          particle_system: cacheString(system, "name", psLabel),
+        }),
+        externalCaches
+      );
+    } else if (type === "FLUID") {
+      const fluidType = cacheString(mod, "fluid_type", label);
+      if (fluidType === "DOMAIN") {
+        const domain = propertyOf(mod, "domain_settings", label);
+        if (domain === null || domain === undefined) {
+          fail("inspect could not read " + label + ".domain_settings pointer");
+        }
+        const domainLabel = label + ".domain_settings";
+        const directory = cacheString(domain, "cache_directory", domainLabel);
+        const cacheType = cacheString(domain, "cache_type", domainLabel);
+        externalCaches.push(Object.assign({}, base, {
+          kind: "fluid_domain_cache_modifier",
+          filepath: directory,
+          path_kind: "directory",
+          cache_format: cacheType,
+          is_sequence: /[#%*?<>]/.test(directory),
+        }));
+      }
+    }
+  }
+  for (let ci = 0; ci < constraints.length; ci++) {
+    const con = constraints[ci];
+    const type = String(con.type);
+    if (type !== "TRANSFORM_CACHE") continue;
+    const label = "constraint '" + String(con.name) + "' on object '" + ob.name + "'";
+    const pointer = cacheFilePointer(con, "cache_file", label);
+    const objectPath = cacheString(con, "object_path", label);
+    externalCaches.push({
+      kind: "transform_cache_constraint",
+      object: String(ob.name),
+      constraint: String(con.name),
+      constraint_type: type,
+      filepath: pointer ? pointer.filepath : null,
+      path_kind: "file",
+      cache_file: pointer ? pointer.name : null,
+      object_path: objectPath,
+      is_sequence: pointer ? pointer.is_sequence : false,
+    });
+  }
 }
 
 function meshTopology(me) {
@@ -297,28 +508,47 @@ function nodeTreeReport(treeName, tree, objectsByMaterial) {
 function gatherInspect() {
   const settings = C.scene.unit_settings;
   const worldScale = sceneWorldScale();
+  const cacheFiles = [];
+  const externalCaches = [];
+  for (const cf of requiredCollection(D.cache_files, "D.cache_files")) {
+    const info = cacheFileInfo(cf);
+    cacheFiles.push(info);
+    externalCaches.push({
+      kind: "cache_file",
+      datablock: info.name,
+      filepath: info.filepath,
+      path_kind: "file",
+      is_sequence: info.is_sequence,
+      layers: info.layers,
+      library: info.library,
+    });
+  }
+  cacheFiles.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const objects = [];
+  let modifierCount = 0;
   for (const ob of C.scene.objects) {
     const parent = ob.parent;
     const data = ob.data && typeof ob.data === "object" ? ob.data : null;
     const modifiers = [];
+    const modifierObjects = [];
     const constraints = [];
-    try {
-      for (const mod of ob.modifiers) modifiers.push(modifierInfo(mod));
-    } catch (err) {
-      // EMPTY objects have no modifiers list.
+    const constraintObjects = [];
+    for (const mod of requiredCollection(ob.modifiers, "modifiers of object '" + ob.name + "'")) {
+      const type = String(mod.type);
+      modifierObjects.push({ mod: mod, type: type });
+      modifiers.push(modifierInfo(mod, type));
+      modifierCount += 1;
     }
-    try {
-      for (const con of ob.constraints) {
-        constraints.push({
-          name: String(con.name),
-          type: con.type === undefined || con.type === null ? null : String(con.type),
-          settings: readFields(con, ["influence", "mute", "target", "subtarget"]),
-        });
-      }
-    } catch (err) {
-      // Objects without constraints have no constraint list.
+    for (const con of requiredCollection(ob.constraints, "constraints of object '" + ob.name + "'")) {
+      const conType = con.type === undefined || con.type === null ? null : String(con.type);
+      constraintObjects.push({ con: con, type: conType });
+      constraints.push({
+        name: String(con.name),
+        type: conType,
+        settings: readFields(con, ["influence", "mute", "target", "subtarget", "cache_file", "object_path"]),
+      });
     }
+    collectExternalCaches(ob, modifierObjects.map((item) => item.mod), constraintObjects.map((item) => item.con), externalCaches);
     const objectInfo = {
       name: ob.name,
       type: String(ob.type),
@@ -581,6 +811,8 @@ function gatherInspect() {
     materials: materials,
     worlds: worlds,
     images: images,
+    cache_files: cacheFiles,
+    external_caches: externalCaches,
     libraries: libraries,
     linked_items: linkedItems,
     actions: actions,
@@ -596,6 +828,9 @@ function gatherInspect() {
       worlds: worlds.length,
       actions: actions.length,
       armatures: armatures.length,
+      modifiers: modifierCount,
+      cache_files: cacheFiles.length,
+      external_caches: externalCaches.length,
     },
   };
 }

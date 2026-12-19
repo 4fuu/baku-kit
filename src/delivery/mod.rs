@@ -105,8 +105,8 @@ mod tests {
                 "input_sha256": "a".repeat(64),
             },
             "outputs": {
-                "glb": {"sha256": "c".repeat(64), "path": "web/asset.glb", "bytes": 1, "lod": 0},
-                "stl": {"sha256": "d".repeat(64), "path": "print/asset.stl", "bytes": 1, "lod": 0},
+                "glb": {"format": "glb", "sha256": "c".repeat(64), "path": "web/asset.glb", "bytes": 1, "lod": 0, "parent_role": "freeze", "parent_sha256": "b".repeat(64)},
+                "stl": {"format": "stl", "sha256": "d".repeat(64), "path": "print/asset.stl", "bytes": 1, "lod": 0, "parent_role": "freeze", "parent_sha256": "b".repeat(64)},
             },
         });
         let plan = CheckPlan {

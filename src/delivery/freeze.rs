@@ -639,6 +639,321 @@ fn copy_dependency(src: &Path, dependencies_dir: &Path) -> Result<FrozenFile, Bk
     })
 }
 
+fn invalid_cache_inventory(message: impl Into<String>, details: Value) -> BkError {
+    BkError::state("INVALID_SCENE_INVENTORY", message.into())
+        .fix_hint("Fix the scene or delivery inspection; unreadable cache structures are never treated as empty.")
+        .details(details)
+}
+
+fn require_inventory_array<'a>(value: &'a Value, field: &str) -> Result<&'a Vec<Value>, BkError> {
+    value.as_array().ok_or_else(|| {
+        invalid_cache_inventory(
+            format!(
+                "Scene inventory field '{field}' is missing or unreadable; refusing to treat external cache structures as empty."
+            ),
+            json!({ "field": field }),
+        )
+    })
+}
+
+struct CacheCheckContext<'a> {
+    inventory: &'a Value,
+    base_dir: Option<&'a Path>,
+    source_kind: &'a str,
+}
+
+fn cache_failure(
+    entry: &Value,
+    code: &'static str,
+    reason: &str,
+    raw: Option<&str>,
+    resolved: Option<String>,
+    context: &CacheCheckContext<'_>,
+    extra: Value,
+) -> Value {
+    let kind = entry["kind"].as_str().unwrap_or("cache");
+    let owner = entry["object"]
+        .as_str()
+        .or_else(|| entry["datablock"].as_str())
+        .unwrap_or("scene");
+    let mut details = json!({
+        "cache": entry,
+        "kind": kind,
+        "owner": owner,
+        "raw": raw,
+        "resolved": resolved,
+        "base": context.base_dir.map(|path| path.display().to_string()),
+        "source_kind": context.source_kind,
+        "reason": reason,
+    });
+    if let (Some(map), Some(extra_map)) = (details.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra_map {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    json!({
+        "code": code,
+        "entry": entry,
+        "raw": raw,
+        "resolved": details["resolved"],
+        "base_unavailable": extra["base_unavailable"].as_bool().unwrap_or(false),
+        "missing": code == "DEPENDENCY_MISSING",
+        "reason": reason,
+        "details": details,
+    })
+}
+
+fn classify_cache_reference(
+    entry: &Value,
+    context: &CacheCheckContext<'_>,
+) -> Result<Value, BkError> {
+    let inventory = context.inventory;
+    let base_dir = context.base_dir;
+    let kind = entry["kind"]
+        .as_str()
+        .filter(|kind| !kind.trim().is_empty())
+        .ok_or_else(|| {
+            invalid_cache_inventory(
+                "External cache entry has no readable kind.",
+                json!({ "entry": entry }),
+            )
+        })?;
+    let raw = match entry.get("filepath") {
+        Some(Value::String(path)) => Some(path.as_str()),
+        Some(Value::Null) | None => None,
+        Some(other) => {
+            return Err(invalid_cache_inventory(
+                "External cache entry filepath is not a string or null.",
+                json!({ "entry": entry, "filepath": other }),
+            ))
+        }
+    };
+    let path_kind = entry
+        .get("path_kind")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if kind.contains("point_cache") || kind.contains("fluid") {
+                "directory"
+            } else {
+                "file"
+            }
+        });
+    let extra = json!({
+        "cache_files": inventory["cache_files"],
+        "external_caches": inventory["external_caches"],
+    });
+    let raw_text = raw.map(str::trim).filter(|path| !path.is_empty());
+    let Some(raw_text) = raw_text else {
+        let failure = cache_failure(
+            entry,
+            "DEPENDENCY_UNSUPPORTED",
+            "external cache has no readable filepath",
+            raw,
+            None,
+            context,
+            extra.clone(),
+        );
+        return Ok(failure);
+    };
+    let sequence_pattern = entry
+        .get("is_sequence")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || raw_text.contains('#')
+        || raw_text.contains('%')
+        || raw_text.contains('*')
+        || raw_text.contains('?')
+        || raw_text.contains('<');
+    if sequence_pattern {
+        let failure = cache_failure(
+            entry,
+            "DEPENDENCY_UNSUPPORTED",
+            "cache sequences and pattern paths are not supported",
+            Some(raw_text),
+            None,
+            context,
+            extra.clone(),
+        );
+        return Ok(failure);
+    }
+    let relative = raw_text.strip_prefix("//");
+    let candidate = if let Some(relative) = relative {
+        match base_dir {
+            Some(base) => base.join(relative),
+            None => {
+                let failure = cache_failure(
+                    entry,
+                    "DEPENDENCY_UNSUPPORTED",
+                    "relative external cache path cannot resolve without a blend base and external caches are unsupported",
+                    Some(raw_text),
+                    None,
+                    context,
+                    json!({
+                        "cache_files": inventory["cache_files"],
+                        "external_caches": inventory["external_caches"],
+                        "base_unavailable": true,
+                        "path_kind": path_kind,
+                    }),
+                );
+                return Ok(failure);
+            }
+        }
+    } else {
+        let path = Path::new(raw_text);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(base) = base_dir {
+            base.join(raw_text)
+        } else {
+            let failure = cache_failure(
+                entry,
+                "DEPENDENCY_UNSUPPORTED",
+                "relative external cache path cannot resolve without a blend base and external caches are unsupported",
+                Some(raw_text),
+                None,
+                context,
+                json!({
+                    "cache_files": inventory["cache_files"],
+                    "external_caches": inventory["external_caches"],
+                    "base_unavailable": true,
+                    "path_kind": path_kind,
+                }),
+            );
+            return Ok(failure);
+        }
+    };
+    let resolved = candidate.display().to_string();
+    let exists = candidate.exists();
+    let (code, reason) = if exists {
+        (
+            "DEPENDENCY_UNSUPPORTED",
+            "external cache dependencies cannot be frozen or relocated",
+        )
+    } else {
+        ("DEPENDENCY_MISSING", "external cache dependency is missing")
+    };
+    Ok(cache_failure(
+        entry,
+        code,
+        reason,
+        Some(raw_text),
+        Some(resolved),
+        context,
+        json!({
+            "cache_files": inventory["cache_files"],
+            "external_caches": inventory["external_caches"],
+            "path_kind": path_kind,
+            "path_exists": exists,
+        }),
+    ))
+}
+
+fn reject_unsupported_caches(
+    inventory: &Value,
+    base_dir: Option<&Path>,
+    source_kind: &str,
+) -> Result<(), BkError> {
+    let objects = require_inventory_array(&inventory["objects"], "objects")?;
+    for object in objects {
+        let name = object["name"].as_str().unwrap_or("<unnamed>");
+        if !object.get("modifiers").is_some_and(Value::is_array) {
+            return Err(invalid_cache_inventory(
+                "Object modifiers could not be read from the scene inventory.",
+                json!({ "object": name, "field": "objects[].modifiers" }),
+            ));
+        }
+        if !object.get("constraints").is_some_and(Value::is_array) {
+            return Err(invalid_cache_inventory(
+                "Object constraints could not be read from the scene inventory.",
+                json!({ "object": name, "field": "objects[].constraints" }),
+            ));
+        }
+    }
+    let cache_files = require_inventory_array(&inventory["cache_files"], "cache_files")?;
+    let external_caches =
+        require_inventory_array(&inventory["external_caches"], "external_caches")?;
+    let mut entries: Vec<Value> = external_caches.clone();
+    for cache_file in cache_files {
+        let filepath = cache_file
+            .get("filepath")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                invalid_cache_inventory(
+                    "CacheFile datablock filepath is missing or unreadable.",
+                    json!({ "cache_file": cache_file }),
+                )
+            })?;
+        let name = cache_file
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                invalid_cache_inventory(
+                    "CacheFile datablock name is missing or unreadable.",
+                    json!({ "cache_file": cache_file }),
+                )
+            })?;
+        let represented = external_caches.iter().any(|entry| {
+            entry["kind"].as_str() == Some("cache_file")
+                && entry["datablock"].as_str() == Some(name)
+                && entry["filepath"].as_str() == Some(filepath)
+        });
+        if !represented {
+            entries.push(json!({
+                "kind": "cache_file",
+                "datablock": name,
+                "filepath": filepath,
+                "path_kind": "file",
+                "is_sequence": cache_file["is_sequence"],
+                "library": cache_file["library"],
+            }));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    let context = CacheCheckContext {
+        inventory,
+        base_dir,
+        source_kind,
+    };
+    for entry in &entries {
+        failures.push(classify_cache_reference(entry, &context)?);
+    }
+    let failure = failures
+        .iter()
+        .find(|failure| failure["code"] == "DEPENDENCY_MISSING")
+        .unwrap_or(&failures[0]);
+    let code = failure["code"]
+        .as_str()
+        .unwrap_or("DEPENDENCY_UNSUPPORTED")
+        .to_string();
+    let entry = &failure["entry"];
+    let kind = entry["kind"].as_str().unwrap_or("cache");
+    let raw = failure["raw"].as_str().unwrap_or("");
+    let message = if code == "DEPENDENCY_MISSING" {
+        format!(
+            "External {kind} cache dependency '{}' is missing or unreadable; external caches are not supported by delivery freeze.",
+            raw
+        )
+    } else {
+        format!(
+            "External {kind} cache '{}' is not supported by delivery freeze.",
+            raw
+        )
+    };
+    let mut details = failure["details"].as_object().cloned().unwrap_or_default();
+    details.insert("missing".into(), failure["missing"].clone());
+    details.insert(
+        "base_unavailable".into(),
+        failure["base_unavailable"].clone(),
+    );
+    details.insert("checked_caches".into(), Value::Array(failures));
+    Err(BkError::state(code, message)
+        .fix_hint("Remove or bake/apply external cache modifiers and CacheFile datablocks, and keep generated cache data out of the editable film source before freezing.")
+        .details(Value::Object(details)))
+}
+
 fn freeze_dependencies(
     dest: &Path,
     inventory: &Value,
@@ -661,6 +976,7 @@ fn freeze_dependencies(
             "linked_items": inventory["linked_items"],
         })));
     }
+    reject_unsupported_caches(inventory, base_dir, source_kind)?;
     let dependencies_dir = dest.join("dependencies");
     let mut image_entries = Vec::new();
     let mut moves = Vec::new();
@@ -802,6 +1118,8 @@ fn freeze_dependencies(
         "files": files,
         "libraries": [],
         "unsupported": [],
+        "cache_files": inventory["cache_files"],
+        "external_caches": inventory["external_caches"],
     });
     Ok((dependencies, moves))
 }
@@ -884,4 +1202,100 @@ fn live_consistency(
         },
         "note": "snapshot diff covers scene datablocks, not external dependency bytes; dependency digests are recorded separately",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory_with(external_caches: Value) -> Value {
+        json!({
+            "objects": [],
+            "cache_files": [],
+            "external_caches": external_caches,
+        })
+    }
+
+    #[test]
+    fn unreadable_cache_inventory_is_not_treated_as_empty() {
+        let err = reject_unsupported_caches(&json!({}), None, "live").unwrap_err();
+        assert_eq!(err.code, "INVALID_SCENE_INVENTORY");
+
+        let mut inventory = inventory_with(json!([]));
+        inventory["objects"] = json!([{"name": "Shell"}]);
+        let err = reject_unsupported_caches(&inventory, None, "live").unwrap_err();
+        assert_eq!(err.code, "INVALID_SCENE_INVENTORY");
+
+        let mut inventory = inventory_with(json!([]));
+        inventory.as_object_mut().unwrap().remove("external_caches");
+        let err = reject_unsupported_caches(&inventory, None, "live").unwrap_err();
+        assert_eq!(err.code, "INVALID_SCENE_INVENTORY");
+    }
+
+    #[test]
+    fn missing_and_existing_external_caches_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("present.pc2"), b"cache").unwrap();
+
+        let missing = inventory_with(json!([{
+            "kind": "mesh_cache_modifier",
+            "object": "Shell",
+            "modifier": "Missing Cache",
+            "modifier_type": "MESH_CACHE",
+            "filepath": "//never-here.pc2",
+            "path_kind": "file",
+            "cache_format": "PC2",
+        }]));
+        let err = reject_unsupported_caches(&missing, Some(base), "live").unwrap_err();
+        assert_eq!(err.code, "DEPENDENCY_MISSING");
+        assert_eq!(err.details.unwrap()["source_kind"], "live");
+
+        let existing = inventory_with(json!([{
+            "kind": "mesh_cache_modifier",
+            "object": "Shell",
+            "modifier": "Existing Cache",
+            "modifier_type": "MESH_CACHE",
+            "filepath": "//present.pc2",
+            "path_kind": "file",
+            "cache_format": "PC2",
+        }]));
+        let err = reject_unsupported_caches(&existing, Some(base), "live").unwrap_err();
+        assert_eq!(err.code, "DEPENDENCY_UNSUPPORTED");
+
+        let cache_files_only = json!({
+            "objects": [],
+            "cache_files": [{"name": "Archive", "filepath": "//missing.abc"}],
+            "external_caches": [],
+        });
+        let err = reject_unsupported_caches(&cache_files_only, Some(base), "live").unwrap_err();
+        assert_eq!(err.code, "DEPENDENCY_MISSING");
+
+        let point_cache = inventory_with(json!([{
+            "kind": "point_cache_modifier",
+            "object": "Shell",
+            "modifier": "Cloth",
+            "modifier_type": "CLOTH",
+            "filepath": "//cloth-cache",
+            "path_kind": "directory",
+            "use_disk_cache": true,
+            "use_external": true,
+        }]));
+        let err = reject_unsupported_caches(&point_cache, Some(base), "live").unwrap_err();
+        assert_eq!(err.code, "DEPENDENCY_MISSING");
+
+        let no_base = inventory_with(json!([{
+            "kind": "mesh_cache_modifier",
+            "filepath": "//never-here.pc2",
+            "path_kind": "file",
+        }]));
+        let err = reject_unsupported_caches(&no_base, None, "live").unwrap_err();
+        assert_eq!(err.code, "DEPENDENCY_UNSUPPORTED");
+    }
+
+    #[test]
+    fn empty_cache_inventory_is_allowed() {
+        let inventory = inventory_with(json!([]));
+        reject_unsupported_caches(&inventory, None, "live").unwrap();
+    }
 }

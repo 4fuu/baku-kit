@@ -618,6 +618,26 @@ fn verify_publish_bundle(
                 format!("Staged output '{key}' has no package path"),
             ));
         };
+        let Some(bound) = binding["outputs"].get(key.as_str()) else {
+            return Err(BkError::state(
+                "DELIVERY_BINDING_MISMATCH",
+                format!("Staged output '{key}' is missing from the check binding"),
+            ));
+        };
+        for field in ["format", "path", "sha256", "bytes"] {
+            if output[field] != bound[field] {
+                return Err(BkError::state(
+                    "DELIVERY_BINDING_MISMATCH",
+                    format!("Staged output '{key}' field '{field}' differs from the check binding"),
+                )
+                .details(json!({
+                    "output": key,
+                    "field": field,
+                    "manifest": output[field],
+                    "binding": bound[field],
+                })));
+            }
+        }
         if !staging.join(path).is_file() {
             return Err(BkError::state(
                 "DELIVERY_BINDING_MISMATCH",
@@ -2433,6 +2453,8 @@ fn canonical_editable_structure(inventory: &Value) -> Value {
         "materials": materials,
         "images": images,
         "worlds": worlds,
+        "cache_files": inventory["cache_files"],
+        "external_caches": inventory["external_caches"],
         "armatures": inventory["armatures"],
         "armature_details": inventory["armature_details"],
         "actions": inventory["actions"],
@@ -2993,6 +3015,8 @@ fn deliver_stage(
                 "sha256": glb.sha256,
                 "bytes": glb.bytes,
                 "units": "meters",
+                "parent_role": "freeze",
+                "parent_sha256": freeze_source_sha,
             }),
         );
     }
@@ -3006,6 +3030,8 @@ fn deliver_stage(
                 "sha256": stl.sha256,
                 "bytes": stl.bytes,
                 "units": "millimeters",
+                "parent_role": "freeze",
+                "parent_sha256": freeze_source_sha,
             }),
         );
     }
@@ -3053,12 +3079,20 @@ fn deliver_stage(
             "files": frozen_file_evidence,
             "libraries": dependencies["libraries"],
             "unsupported": dependencies["unsupported"],
+            "cache_files": dependencies["cache_files"],
+            "external_caches": dependencies["external_caches"],
         }),
         frozen_files_ok
             && dependencies["libraries"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
             && dependencies["unsupported"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && dependencies["cache_files"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && dependencies["external_caches"]
                 .as_array()
                 .is_some_and(Vec::is_empty),
         "external dependencies are frozen as package files and verified byte for byte",
@@ -3416,6 +3450,12 @@ fn deliver_stage(
         let fresh_counts = &film.inventory["counts"];
         let object_count = fresh_counts["objects"].as_u64().unwrap_or(0);
         let mesh_count = fresh_counts["meshes"].as_u64().unwrap_or(0);
+        let modifier_count: u64 = film.inventory["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|object| object["modifiers"].as_array().map(Vec::len).unwrap_or(0) as u64)
+            .sum();
         let editable_ok = structure_matches
             && object_count > 0
             && mesh_count > 0
@@ -3435,7 +3475,7 @@ fn deliver_stage(
                 "structure_matches_freeze_inventory": structure_matches,
                 "objects": object_count,
                 "meshes": mesh_count,
-                "modifiers": fresh_counts["objects"],
+                "modifiers": modifier_count,
                 "source_structure": freeze_structure,
                 "reopened_structure": fresh_structure,
                 "edited_structure_note": "objects, base mesh topology, modifier stack and settings, material nodes and images, worlds, armatures and actions are compared, not only evaluated bounds or triangle counts",
@@ -3455,8 +3495,16 @@ fn deliver_stage(
                 "frozen_files": frozen_file_evidence,
                 "libraries": dependencies["libraries"],
                 "unsupported": dependencies["unsupported"],
+                "cache_files": dependencies["cache_files"],
+                "external_caches": dependencies["external_caches"],
             }),
-            dependencies_verified,
+            dependencies_verified
+                && dependencies["cache_files"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                && dependencies["external_caches"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
             "all frozen dependencies reopen from the delivered package without external paths",
         )?;
         let fresh_ok = geometry_matches
@@ -3598,7 +3646,9 @@ fn deliver_stage(
                             "input": "reopened final GLB",
                             "role": "render",
                             "camera": "fixed",
-                            "view": "front",
+                            "view": "isometric",
+                            "direction": [0.5773502691896258, -0.5773502691896258, 0.5773502691896258],
+                            "direction_source": [1.0, -1.0, 1.0],
                             "resolution": [1024, 1024],
                             "lock": ["target", "camera", "scale", "lighting", "exposure", "color_management", "resolution", "seed"],
                             "must_decode_image": true,
@@ -4270,6 +4320,7 @@ mod tests {
                 "vertex_groups": [], "shape_keys": []
             }],
             "materials": [], "images": [], "worlds": [],
+            "cache_files": [], "external_caches": [],
             "armatures": [], "armature_details": [],
             "actions": [], "action_details": [],
             "libraries": [], "linked_items": [], "non_static_objects": [],

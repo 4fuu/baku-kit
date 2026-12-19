@@ -266,6 +266,18 @@ fn sha_ok(value: &Value) -> bool {
         .is_some_and(|text| text.len() == 64 && text.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
+fn output_spec(role: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    match role {
+        "glb" => Some(("glb", "web/asset.glb", "meters", "freeze")),
+        "stl" => Some(("stl", "print/asset.stl", "millimeters", "freeze")),
+        _ => None,
+    }
+}
+
+fn unintegrated_derived_role(role: &str) -> bool {
+    matches!(role, "lod" | "collision" | "render")
+}
+
 fn binding_valid(binding: &Value) -> bool {
     let Some(object) = binding.as_object() else {
         return false;
@@ -301,6 +313,16 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
     }
     if !sorted_unique(&plan.target_parts) {
         return Err("check plan target parts must be sorted and unique".into());
+    }
+    if !sorted_unique(&plan.outputs) {
+        return Err("check plan outputs must be sorted and unique".into());
+    }
+    for output in &plan.outputs {
+        if output_spec(output).is_none() {
+            return Err(format!(
+                "planned output role '{output}' is not integrated in delivery"
+            ));
+        }
     }
     let mut seen_rules = BTreeSet::new();
     for check in &plan.checks {
@@ -343,13 +365,44 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
             }
             _ => {}
         }
-        if check.role != "package"
-            && !plan.outputs.contains(&check.role)
-            && !matches!(
-                check.role.as_str(),
-                "freeze" | "film" | "lod" | "collision" | "render"
-            )
-        {
+        if let Some(spec) = output_spec(&check.role) {
+            if !plan.outputs.contains(&check.role) {
+                return Err(format!(
+                    "planned check '{}' targets output role '{}' that is not in plan outputs",
+                    check.rule, check.role
+                ));
+            }
+            if check.lod.is_none() {
+                return Err(format!(
+                    "planned check '{}' targets bound output '{}' without a LOD",
+                    check.rule, check.role
+                ));
+            }
+            if check.parent_role.as_deref() != Some(spec.3) {
+                return Err(format!(
+                    "planned check '{}' parent role {:?} does not match output parent '{}'",
+                    check.rule, check.parent_role, spec.3
+                ));
+            }
+        } else if matches!(check.role.as_str(), "freeze" | "film" | "package") {
+            if check.lod.is_some() || check.parent_role.is_some() {
+                return Err(format!(
+                    "planned check '{}' for role '{}' cannot declare a bound LOD or parent",
+                    check.rule, check.role
+                ));
+            }
+        } else if unintegrated_derived_role(&check.role) {
+            if !check
+                .parent_role
+                .as_deref()
+                .is_some_and(|parent| plan.outputs.contains(&parent.to_string()))
+            {
+                return Err(format!(
+                    "planned derived check '{}' must have a planned output parent role",
+                    check.rule
+                ));
+            }
+        } else {
             return Err(format!(
                 "planned check '{}' has unknown role '{}'",
                 check.rule, check.role
@@ -485,11 +538,18 @@ fn expected_output_reference<'a>(
     }
 }
 
-fn expected_parent_digest<'a>(binding: &'a Value, role: &str) -> Option<&'a str> {
-    match role {
-        "freeze" | "film" => binding["freeze"]["input_sha256"].as_str(),
-        "glb" | "stl" => binding["freeze"]["source_blend_sha256"].as_str(),
-        _ => binding["outputs"]["glb"]["sha256"].as_str(),
+fn expected_parent_digest<'a>(
+    binding: &'a Value,
+    check: &PlannedCheck,
+    role: &str,
+) -> Option<&'a str> {
+    match check.parent_role.as_deref() {
+        None => match role {
+            "freeze" | "film" => binding["freeze"]["input_sha256"].as_str(),
+            _ => None,
+        },
+        Some("freeze") => binding["freeze"]["source_blend_sha256"].as_str(),
+        Some(parent) => binding["outputs"][parent]["sha256"].as_str(),
     }
 }
 
@@ -646,7 +706,7 @@ fn validate_measurement_entry(
             ),
         ));
     }
-    let expected_parent = expected_parent_digest(binding, role);
+    let expected_parent = expected_parent_digest(binding, check, role);
     if let Some(expected_parent) = expected_parent {
         if entry.get("parent_sha256").and_then(Value::as_str) != Some(expected_parent) {
             return Err((
@@ -847,6 +907,11 @@ fn validate_measurement(
             let role_check = PlannedCheck {
                 role: role.to_string(),
                 lod: expected_lod,
+                parent_role: match role {
+                    "freeze" | "film" => None,
+                    "glb" | "stl" => Some("freeze".into()),
+                    _ => Some("glb".into()),
+                },
                 transform_kind: match role {
                     "freeze" | "film" => "freeze_relocation".into(),
                     "glb" => "glb_export".into(),
@@ -972,6 +1037,150 @@ pub fn evaluate_checks(
                 "binding profile differs from the check plan".into(),
             );
             plan_error = true;
+        }
+        for (role, output) in context.binding["outputs"].as_object().into_iter().flatten() {
+            let Some((expected_format, expected_path, expected_units, expected_parent)) =
+                output_spec(role)
+            else {
+                block(
+                    &mut blocking,
+                    "delivery.binding",
+                    "unsupported_output_role",
+                    format!(
+                        "binding output role '{}' is not integrated in delivery",
+                        role
+                    ),
+                );
+                plan_error = true;
+                continue;
+            };
+            if output.get("format").and_then(Value::as_str) != Some(expected_format) {
+                block(
+                    &mut blocking,
+                    "delivery.binding",
+                    "wrong_binding_format",
+                    format!(
+                        "binding output '{}' format {:?} does not match '{}'",
+                        role,
+                        output.get("format"),
+                        expected_format
+                    ),
+                );
+                plan_error = true;
+            }
+            if output.get("path").and_then(Value::as_str) != Some(expected_path) {
+                block(
+                    &mut blocking,
+                    "delivery.binding",
+                    "wrong_binding_path",
+                    format!(
+                        "binding output '{}' path {:?} does not match '{}'",
+                        role,
+                        output.get("path"),
+                        expected_path
+                    ),
+                );
+                plan_error = true;
+            }
+            if output
+                .get("lod")
+                .and_then(Value::as_u64)
+                .is_none_or(|lod| lod > u32::MAX as u64)
+            {
+                block(
+                    &mut blocking,
+                    "delivery.binding",
+                    "wrong_binding_lod",
+                    format!("binding output '{}' has no valid LOD", role),
+                );
+                plan_error = true;
+            }
+            if output
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .is_none_or(|bytes| bytes == 0)
+            {
+                block(
+                    &mut blocking,
+                    "delivery.binding",
+                    "invalid_binding",
+                    format!("binding output '{}' has no positive byte count", role),
+                );
+                plan_error = true;
+            }
+            if let Some(units) = output.get("units") {
+                if units.as_str() != Some(expected_units) {
+                    block(
+                        &mut blocking,
+                        "delivery.binding",
+                        "wrong_binding_units",
+                        format!(
+                            "binding output '{}' units {:?} do not match '{}'",
+                            role, units, expected_units
+                        ),
+                    );
+                    plan_error = true;
+                }
+            }
+            if let Some(parent_role) = output.get("parent_role") {
+                if parent_role.as_str() != Some(expected_parent) {
+                    block(
+                        &mut blocking,
+                        "delivery.binding",
+                        "wrong_binding_parent",
+                        format!(
+                            "binding output '{}' parent role {:?} does not match '{}'",
+                            role, parent_role, expected_parent
+                        ),
+                    );
+                    plan_error = true;
+                }
+            }
+            if let Some(parent_sha) = output.get("parent_sha256") {
+                let expected_sha = context.binding["freeze"]["source_blend_sha256"].as_str();
+                if parent_sha.as_str() != expected_sha {
+                    block(
+                        &mut blocking,
+                        "delivery.binding",
+                        "wrong_binding_parent",
+                        format!(
+                            "binding output '{}' parent digest does not match the frozen source",
+                            role
+                        ),
+                    );
+                    plan_error = true;
+                }
+            }
+        }
+        if let Some(part_ids) = context.binding.get("part_ids") {
+            if part_ids != &json!(context.allowed_parts) {
+                block(
+                    &mut blocking,
+                    "delivery.plan",
+                    "plan_parts_mismatch",
+                    "binding part_ids do not match allowed parts".into(),
+                );
+                plan_error = true;
+            }
+        }
+        for check in &plan.checks {
+            if let Some(output) = context.binding["outputs"].get(&check.role) {
+                let bound_lod = output
+                    .get("lod")
+                    .and_then(Value::as_u64)
+                    .and_then(|lod| u32::try_from(lod).ok());
+                if check.lod != bound_lod {
+                    block(
+                        &mut blocking,
+                        &check.rule,
+                        "binding_lod_mismatch",
+                        format!(
+                            "rule '{}' planned LOD {:?} does not match bound '{}' LOD {:?}",
+                            check.rule, check.lod, check.role, bound_lod
+                        ),
+                    );
+                }
+            }
         }
         let mut binding_outputs: Vec<String> = context.binding["outputs"]
             .as_object()
@@ -1173,6 +1382,20 @@ pub fn evaluate_checks(
                     )
                 }),
             });
+            continue;
+        }
+
+        if unintegrated_derived_role(&check.role) {
+            block(
+                &mut blocking,
+                &record.rule,
+                "unsupported_derived_role",
+                format!(
+                    "derived role '{}' is not integrated in delivery and cannot pass",
+                    check.role
+                ),
+            );
+            counts.fail += 1;
             continue;
         }
 
@@ -1660,6 +1883,147 @@ mod tests {
             .blocking
             .iter()
             .any(|b| b.status == "incomplete_part_mapping"));
+    }
+
+    #[test]
+    fn binding_lod_format_path_and_parent_must_match_plan() {
+        let (plan, binding, parts) = triangle_plan();
+        let planned = plan.planned("web.raw_triangles").unwrap();
+        let valid = build_valid_record(planned, json!(12), &binding, &parts);
+        assert!(evaluate_checks(&[valid], &plan, &context(&binding, &parts)).passed);
+
+        let mut wrong_lod = binding.clone();
+        wrong_lod["outputs"]["glb"]["lod"] = json!(7);
+        let record = build_valid_record(planned, json!(12), &wrong_lod, &parts);
+        let gate = evaluate_checks(&[record], &plan, &context(&wrong_lod, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "binding_lod_mismatch"));
+
+        let mut wrong_format = binding.clone();
+        wrong_format["outputs"]["glb"]["format"] = json!("png");
+        let record = build_valid_record(planned, json!(12), &wrong_format, &parts);
+        let gate = evaluate_checks(&[record], &plan, &context(&wrong_format, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_binding_format"));
+
+        let mut wrong_path = binding.clone();
+        wrong_path["outputs"]["glb"]["path"] = json!("web/other.glb");
+        let record = build_valid_record(planned, json!(12), &wrong_path, &parts);
+        let gate = evaluate_checks(&[record], &plan, &context(&wrong_path, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_binding_path"));
+
+        let mut wrong_parent = binding;
+        wrong_parent["outputs"]["glb"]["parent_role"] = json!("stl");
+        let record = build_valid_record(planned, json!(12), &wrong_parent, &parts);
+        let gate = evaluate_checks(&[record], &plan, &context(&wrong_parent, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_binding_parent"));
+    }
+
+    #[test]
+    fn unintegrated_render_role_cannot_pass_with_reused_glb_artifact() {
+        let binding = binding_with_outputs(json!({
+            "glb": {
+                "format": "glb", "lod": 0, "path": "web/asset.glb",
+                "sha256": "c".repeat(64), "bytes": 30,
+                "parent_role": "freeze", "parent_sha256": "b".repeat(64),
+            },
+        }));
+        let parts = vec!["A".to_string(), "B".to_string()];
+        let mut plan = CheckPlan {
+            schema: CHECK_PLAN_SCHEMA.into(),
+            policy_version: POLICY_VERSION.into(),
+            profile: "product".into(),
+            outputs: vec!["glb".into()],
+            target_parts: parts.clone(),
+            checks: vec![check!(
+                "product.fixed_closeup",
+                "product",
+                "render",
+                None,
+                CheckScope::Artifact,
+                "renders",
+                json!(1),
+                CheckComparison::GreaterOrEqual,
+                Some("glb"),
+                "render_from_reopened_glb",
+            )],
+        };
+        let glb = &binding["outputs"]["glb"];
+        let artifact = json!({
+            "role": "render",
+            "lod": Value::Null,
+            "path": glb["path"],
+            "sha256": glb["sha256"],
+            "bytes": glb["bytes"],
+            "parent_sha256": glb["sha256"],
+            "transform": {
+                "kind": "render_from_reopened_glb",
+                "runtime_version": "ba test",
+            },
+            "part_mapping": parts.iter().map(|part| json!({
+                "source_id": part,
+                "output_id": part,
+            })).collect::<Vec<_>>(),
+        });
+        let mut record = CheckRecord::required(
+            "product",
+            "product.fixed_closeup",
+            CheckMeasurement::new(json!(1), "renders", json!(1)),
+            json!({
+                "binding": binding,
+                "part_scope": {"parts": parts, "complete": true},
+                "measurement": {
+                    "role": "render",
+                    "lod": Value::Null,
+                    "artifact": artifact,
+                },
+            }),
+            true,
+            "forged render count reusing GLB artifact",
+        );
+        record.role = Some("render".into());
+        record.scope = Some("artifact".into());
+        let gate = evaluate_checks(&[record.clone()], &plan, &context(&binding, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "unsupported_derived_role"));
+
+        plan.outputs = vec!["glb".into(), "render".into()];
+        let mut fake_binding = binding;
+        fake_binding["outputs"]["render"] = json!({
+            "format": "glb",
+            "lod": 0,
+            "path": "web/asset.glb",
+            "sha256": "c".repeat(64),
+            "bytes": 30,
+        });
+        record.evidence["binding"] = fake_binding.clone();
+        let gate = evaluate_checks(&[record], &plan, &context(&fake_binding, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "invalid_plan"));
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "unsupported_output_role"));
     }
 
     #[test]
