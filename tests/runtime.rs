@@ -2969,7 +2969,7 @@ esac
             "pattern",
             "scatter",
             "fixture/scatter_src",
-            r#"{"count":12,"seed":7,"align":true,"offset":0.01}"#,
+            r#"{"surface":"fixture/panel_surface","count":12,"seed":7,"align":true,"offset":0.01}"#,
         ],
         None,
         &fake,
@@ -2996,6 +2996,10 @@ esac
     assert_eq!(
         ancestry[3]["operation"]["params"]["part"],
         "fixture/scatter_src"
+    );
+    assert_eq!(
+        ancestry[3]["operation"]["params"]["surface"],
+        "fixture/panel_surface"
     );
     assert_eq!(ancestry[3]["operation"]["params"]["seed"], 7);
     let logged = fs::read_to_string(&log).unwrap();

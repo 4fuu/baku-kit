@@ -57,7 +57,7 @@ pub enum Model {
     },
     /// Build radial, path or scatter pattern copies from a source mesh part
     #[command(
-        after_help = "Operations: radial, path, scatter.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object.\nExamples:\n  bk pattern radial fixture/radial_src '{\"count\":5,\"axis\":[0,0,1],\"angle_deg\":360}'\n  bk pattern path fixture/path_src '{\"count\":5,\"path\":[[0,0,0],[1,0,0]],\"align\":true}'\n  bk pattern scatter fixture/scatter_src '{\"count\":24,\"seed\":7,\"align\":true}'"
+        after_help = "Operations: radial, path, scatter.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object.\nExamples:\n  bk pattern radial fixture/radial_src '{\"count\":5,\"axis\":[0,0,1],\"angle_deg\":360}'\n  bk pattern path fixture/path_src '{\"count\":5,\"path\":[[0,0,0],[1,0,0]],\"align\":true}'\n  bk pattern scatter fixture/screw_src '{\"surface\":\"fixture/panel_surface\",\"count\":24,\"seed\":7,\"align\":true}'"
     )]
     Pattern {
         /// Pattern operation: radial, path or scatter
