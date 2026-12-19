@@ -1,5 +1,5 @@
-use crate::runtime::protocol::BkError;
 use crate::runtime::io_error;
+use crate::runtime::protocol::BkError;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,7 @@ impl Bounds {
         ]
     }
 
-    pub fn to_json(&self) -> Value {
+    pub fn to_json(self) -> Value {
         serde_json::json!({ "min": self.min, "max": self.max })
     }
 }
@@ -128,8 +128,126 @@ pub struct GlbReport {
     pub extensions_required: Vec<String>,
 }
 
+struct NodeWalker<'a> {
+    doc: &'a Value,
+    bin: &'a [u8],
+    raw_nodes: &'a [Value],
+    visited: HashSet<usize>,
+    nodes_out: Vec<GlbNode>,
+    node_ids: Vec<Value>,
+    id_counts: HashMap<String, usize>,
+    bounds_gltf: Option<Bounds>,
+    triangles: u64,
+}
+
+impl NodeWalker<'_> {
+    fn walk(
+        &mut self,
+        index: usize,
+        parent_world: &[[f64; 4]; 4],
+        parent_id: Option<&str>,
+    ) -> Result<(), BkError> {
+        let doc = self.doc;
+        let bin = self.bin;
+        let raw_nodes = self.raw_nodes;
+        if index >= raw_nodes.len() || !self.visited.insert(index) {
+            return Ok(());
+        }
+        let node = &raw_nodes[index];
+        let local = node_matrix(node)?;
+        let world = matrix_multiply(parent_world, &local);
+        let name = node
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("node-{index}"));
+        let extras = node.get("extras");
+        let id = extras.and_then(|e| e.get("bk_id")).cloned();
+        let label = extras
+            .and_then(|e| e.get("bk_label"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(value) = &id {
+            let key = match value {
+                Value::String(text) => format!("s:{text}"),
+                other => format!("j:{other}"),
+            };
+            *self.id_counts.entry(key).or_insert(0) += 1;
+            self.node_ids.push(value.clone());
+        }
+        let mesh_index = node.get("mesh").and_then(Value::as_u64).map(|v| v as usize);
+        self.nodes_out.push(GlbNode {
+            name: name.clone(),
+            id: id.clone(),
+            label,
+            parent: parent_id.map(str::to_string),
+            has_mesh: mesh_index.is_some(),
+            mesh: mesh_index,
+        });
+        let parent_name = Some(name.as_str());
+        if let Some(mesh_index) = mesh_index {
+            let mesh = doc
+                .get("meshes")
+                .and_then(|v| v.get(mesh_index))
+                .ok_or_else(|| parse_glb_fail(format!("mesh {mesh_index} is missing")))?;
+            let primitives = mesh
+                .get("primitives")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for (primitive_index, primitive) in primitives.iter().enumerate() {
+                let mode = primitive.get("mode").and_then(Value::as_u64).unwrap_or(4);
+                if mode != 4 {
+                    return Err(parse_glb_fail(format!(
+                        "mesh {mesh_index} primitive {primitive_index} uses mode {mode}; only TRIANGLES is supported"
+                    )));
+                }
+                let position_accessor = primitive
+                    .get("attributes")
+                    .and_then(|a| a.get("POSITION"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| parse_glb_fail("primitive has no POSITION accessor"))?
+                    as usize;
+                let points = read_positions(doc, bin, position_accessor)?;
+                for point in &points {
+                    let world_point = transform_point(&world, *point);
+                    match &mut self.bounds_gltf {
+                        Some(bounds) => bounds.extend(world_point),
+                        None => self.bounds_gltf = Some(Bounds::from_point(world_point)),
+                    }
+                }
+                let indices = if let Some(index) = primitive.get("indices").and_then(Value::as_u64)
+                {
+                    read_indices_count(doc, bin, index as usize, points.len())?
+                } else {
+                    points.len()
+                };
+                if indices % 3 != 0 {
+                    return Err(parse_glb_fail(format!(
+                        "primitive has {indices} vertices/indices not divisible by 3"
+                    )));
+                }
+                self.triangles += (indices / 3) as u64;
+            }
+        }
+        for child in node
+            .get("children")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+        {
+            self.walk(child as usize, &world, parent_name)?;
+        }
+        Ok(())
+    }
+}
+
 fn parse_glb_fail(message: impl Into<String>) -> BkError {
-    BkError::state("INVALID_GLB", format!("GLB parse failed: {}", message.into()))
+    BkError::state(
+        "INVALID_GLB",
+        format!("GLB parse failed: {}", message.into()),
+    )
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -167,18 +285,9 @@ fn identity() -> [[f64; 4]; 4] {
 
 fn transform_point(matrix: &[[f64; 4]; 4], point: [f64; 3]) -> [f64; 3] {
     [
-        matrix[0][0] * point[0]
-            + matrix[0][1] * point[1]
-            + matrix[0][2] * point[2]
-            + matrix[0][3],
-        matrix[1][0] * point[0]
-            + matrix[1][1] * point[1]
-            + matrix[1][2] * point[2]
-            + matrix[1][3],
-        matrix[2][0] * point[0]
-            + matrix[2][1] * point[1]
-            + matrix[2][2] * point[2]
-            + matrix[2][3],
+        matrix[0][0] * point[0] + matrix[0][1] * point[1] + matrix[0][2] * point[2] + matrix[0][3],
+        matrix[1][0] * point[0] + matrix[1][1] * point[1] + matrix[1][2] * point[2] + matrix[1][3],
+        matrix[2][0] * point[0] + matrix[2][1] * point[1] + matrix[2][2] * point[2] + matrix[2][3],
     ]
 }
 
@@ -242,7 +351,8 @@ fn node_matrix(node: &Value) -> Result<[[f64; 4]; 4], BkError> {
             for index in 0..4 {
                 out[index] = values[index].as_f64().unwrap_or(0.0);
             }
-            let length = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
+            let length =
+                (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]).sqrt();
             if length > 0.0 {
                 for value in &mut out {
                     *value /= length;
@@ -265,9 +375,24 @@ fn node_matrix(node: &Value) -> Result<[[f64; 4]; 4], BkError> {
     let r21 = 2.0 * (y * z + x * w);
     let r22 = 1.0 - 2.0 * (x * x + y * y);
     Ok([
-        [r00 * scale[0], r01 * scale[1], r02 * scale[2], translation[0]],
-        [r10 * scale[0], r11 * scale[1], r12 * scale[2], translation[1]],
-        [r20 * scale[0], r21 * scale[1], r22 * scale[2], translation[2]],
+        [
+            r00 * scale[0],
+            r01 * scale[1],
+            r02 * scale[2],
+            translation[0],
+        ],
+        [
+            r10 * scale[0],
+            r11 * scale[1],
+            r12 * scale[2],
+            translation[1],
+        ],
+        [
+            r20 * scale[0],
+            r21 * scale[1],
+            r22 * scale[2],
+            translation[2],
+        ],
         [0.0, 0.0, 0.0, 1.0],
     ])
 }
@@ -287,20 +412,33 @@ fn accessor_view<'a>(
     let buffer_view_index = accessor
         .get("bufferView")
         .and_then(Value::as_u64)
-        .ok_or_else(|| parse_glb_fail(format!("accessor {accessor_index} has no bufferView")))? as usize;
+        .ok_or_else(|| parse_glb_fail(format!("accessor {accessor_index} has no bufferView")))?
+        as usize;
     let buffer_view = doc
         .get("bufferViews")
         .and_then(|v| v.get(buffer_view_index))
         .ok_or_else(|| parse_glb_fail(format!("bufferView {buffer_view_index} does not exist")))?;
-    if buffer_view.get("buffer").and_then(Value::as_u64).unwrap_or(0) != 0 {
+    if buffer_view
+        .get("buffer")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        != 0
+    {
         return Err(parse_glb_fail("only GLB buffer 0 is supported"));
     }
-    let view_offset = buffer_view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let view_offset = buffer_view
+        .get("byteOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let view_length = buffer_view
         .get("byteLength")
         .and_then(Value::as_u64)
-        .ok_or_else(|| parse_glb_fail("bufferView has no byteLength"))? as usize;
-    let accessor_offset = accessor.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        .ok_or_else(|| parse_glb_fail("bufferView has no byteLength"))?
+        as usize;
+    let accessor_offset = accessor
+        .get("byteOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let count = accessor
         .get("count")
         .and_then(Value::as_u64)
@@ -347,7 +485,11 @@ fn read_positions(
     }
     if count > 0 {
         let last = start
-            .checked_add(stride.checked_mul(count - 1).ok_or_else(|| parse_glb_fail("POSITION stride overflow"))?)
+            .checked_add(
+                stride
+                    .checked_mul(count - 1)
+                    .ok_or_else(|| parse_glb_fail("POSITION stride overflow"))?,
+            )
             .and_then(|v| v.checked_add(12))
             .ok_or_else(|| parse_glb_fail("POSITION size overflow"))?;
         if last > end {
@@ -359,9 +501,12 @@ fn read_positions(
     let mut points = Vec::with_capacity(count);
     for index in 0..count {
         let offset = start + index * stride;
-        let x = read_f32_le(bytes, offset).ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
-        let y = read_f32_le(bytes, offset + 4).ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
-        let z = read_f32_le(bytes, offset + 8).ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
+        let x =
+            read_f32_le(bytes, offset).ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
+        let y = read_f32_le(bytes, offset + 4)
+            .ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
+        let z = read_f32_le(bytes, offset + 8)
+            .ok_or_else(|| parse_glb_fail("truncated POSITION"))? as f64;
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return Err(parse_glb_fail("POSITION contains a non-finite value"));
         }
@@ -397,7 +542,11 @@ fn read_indices_count(
     }
     if count > 0 {
         let last = start
-            .checked_add(stride.checked_mul(count - 1).ok_or_else(|| parse_glb_fail("index stride overflow"))?)
+            .checked_add(
+                stride
+                    .checked_mul(count - 1)
+                    .ok_or_else(|| parse_glb_fail("index stride overflow"))?,
+            )
             .and_then(|v| v.checked_add(size))
             .ok_or_else(|| parse_glb_fail("index size overflow"))?;
         if last > end {
@@ -409,7 +558,9 @@ fn read_indices_count(
         let value = match component {
             Some(5121) => bytes[offset] as u64,
             Some(5123) => u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as u64,
-            Some(5125) => read_u32_le(bytes, offset).ok_or_else(|| parse_glb_fail("truncated index"))? as u64,
+            Some(5125) => {
+                read_u32_le(bytes, offset).ok_or_else(|| parse_glb_fail("truncated index"))? as u64
+            }
             _ => unreachable!(),
         };
         if value >= vertex_count as u64 {
@@ -456,11 +607,26 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             return None;
         }
         let segment_start = offset + 2;
-        if matches!(marker, 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf)
-            && segment_start + 5 <= bytes.len()
+        if matches!(
+            marker,
+            0xc0 | 0xc1
+                | 0xc2
+                | 0xc3
+                | 0xc5
+                | 0xc6
+                | 0xc7
+                | 0xc9
+                | 0xca
+                | 0xcb
+                | 0xcd
+                | 0xce
+                | 0xcf
+        ) && segment_start + 5 <= bytes.len()
         {
-            let height = u16::from_be_bytes([bytes[segment_start + 1], bytes[segment_start + 2]]) as u32;
-            let width = u16::from_be_bytes([bytes[segment_start + 3], bytes[segment_start + 4]]) as u32;
+            let height =
+                u16::from_be_bytes([bytes[segment_start + 1], bytes[segment_start + 2]]) as u32;
+            let width =
+                u16::from_be_bytes([bytes[segment_start + 3], bytes[segment_start + 4]]) as u32;
             return Some((width, height));
         }
         offset += length;
@@ -483,27 +649,18 @@ fn image_dimensions(mime: Option<&str>, bytes: &[u8]) -> (Option<u32>, Option<u3
 fn texture_channels(material: &Value) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let mut add = |channel: &str, value: Option<&Value>| {
-        if let Some(index) = value
-            .and_then(|v| v.get("index"))
-            .and_then(Value::as_u64)
-        {
+        if let Some(index) = value.and_then(|v| v.get("index")).and_then(Value::as_u64) {
             out.push((channel.to_string(), index as usize));
         }
     };
-    add(
-        "normalTexture",
-        material.get("normalTexture"),
-    );
-    add(
-        "occlusionTexture",
-        material.get("occlusionTexture"),
-    );
-    add(
-        "emissiveTexture",
-        material.get("emissiveTexture"),
-    );
+    add("normalTexture", material.get("normalTexture"));
+    add("occlusionTexture", material.get("occlusionTexture"));
+    add("emissiveTexture", material.get("emissiveTexture"));
     let pbr = material.get("pbrMetallicRoughness");
-    add("baseColorTexture", pbr.and_then(|p| p.get("baseColorTexture")));
+    add(
+        "baseColorTexture",
+        pbr.and_then(|p| p.get("baseColorTexture")),
+    );
     add(
         "metallicRoughnessTexture",
         pbr.and_then(|p| p.get("metallicRoughnessTexture")),
@@ -607,7 +764,10 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
         .cloned()
         .unwrap_or_default();
     for (index, image) in raw_images.iter().enumerate() {
-        let name = image.get("name").and_then(Value::as_str).map(str::to_string);
+        let name = image
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let mime_type = image
             .get("mimeType")
             .and_then(Value::as_str)
@@ -703,7 +863,9 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
             let image_index = texture_image(texture_index);
             mapped.push(GlbMaterialTexture {
                 channel,
-                image: image_index.and_then(|i| images.get(i)).and_then(|img| img.name.clone()),
+                image: image_index
+                    .and_then(|i| images.get(i))
+                    .and_then(|img| img.name.clone()),
                 image_sha256: image_index
                     .and_then(|i| images.get(i))
                     .and_then(|img| img.sha256.clone()),
@@ -751,13 +913,25 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
             .get(scene_index as usize)
             .and_then(|scene| scene.get("nodes"))
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as usize)
+                    .collect()
+            })
             .unwrap_or_default()
     } else if let Some(scene) = scenes.first() {
         scene
             .get("nodes")
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as usize)
+                    .collect()
+            })
             .unwrap_or_default()
     } else {
         (0..raw_nodes.len())
@@ -765,157 +939,32 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbReport, BkError> {
             .collect()
     };
 
-    let mut nodes_out = Vec::new();
-    let mut node_ids = Vec::new();
-    let mut duplicate_ids = Vec::new();
-    let mut id_counts: HashMap<String, usize> = HashMap::new();
-    let mut bounds_gltf: Option<Bounds> = None;
-    let mut triangles = 0u64;
-    let mut visited = HashSet::new();
-
-    fn walk(
-        index: usize,
-        parent_world: &[[f64; 4]; 4],
-        parent_id: Option<&str>,
-        doc: &Value,
-        bin: &[u8],
-        raw_nodes: &[Value],
-        parent_map: &[Option<usize>],
-        visited: &mut HashSet<usize>,
-        nodes_out: &mut Vec<GlbNode>,
-        node_ids: &mut Vec<Value>,
-        id_counts: &mut HashMap<String, usize>,
-        bounds_gltf: &mut Option<Bounds>,
-        triangles: &mut u64,
-    ) -> Result<(), BkError> {
-        if index >= raw_nodes.len() || !visited.insert(index) {
-            return Ok(());
-        }
-        let node = &raw_nodes[index];
-        let local = node_matrix(node)?;
-        let world = matrix_multiply(parent_world, &local);
-        let name = node
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("node-{index}"));
-        let extras = node.get("extras");
-        let id = extras.and_then(|e| e.get("bk_id")).cloned();
-        let label = extras
-            .and_then(|e| e.get("bk_label"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if let Some(value) = &id {
-            let key = match value {
-                Value::String(text) => format!("s:{text}"),
-                other => format!("j:{other}"),
-            };
-            *id_counts.entry(key).or_insert(0) += 1;
-            node_ids.push(value.clone());
-        }
-        let mesh_index = node.get("mesh").and_then(Value::as_u64).map(|v| v as usize);
-        nodes_out.push(GlbNode {
-            name: name.clone(),
-            id: id.clone(),
-            label,
-            parent: parent_id.map(str::to_string),
-            has_mesh: mesh_index.is_some(),
-            mesh: mesh_index,
-        });
-        let parent_name = Some(name.as_str());
-        if let Some(mesh_index) = mesh_index {
-            let mesh = doc
-                .get("meshes")
-                .and_then(|v| v.get(mesh_index))
-                .ok_or_else(|| parse_glb_fail(format!("mesh {mesh_index} is missing")))?;
-            let primitives = mesh
-                .get("primitives")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for (primitive_index, primitive) in primitives.iter().enumerate() {
-                let mode = primitive.get("mode").and_then(Value::as_u64).unwrap_or(4);
-                if mode != 4 {
-                    return Err(parse_glb_fail(format!(
-                        "mesh {mesh_index} primitive {primitive_index} uses mode {mode}; only TRIANGLES is supported"
-                    )));
-                }
-                let position_accessor = primitive
-                    .get("attributes")
-                    .and_then(|a| a.get("POSITION"))
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| parse_glb_fail("primitive has no POSITION accessor"))?
-                    as usize;
-                let points = read_positions(doc, bin, position_accessor)?;
-                for point in &points {
-                    let world_point = transform_point(&world, *point);
-                    match bounds_gltf {
-                        Some(bounds) => bounds.extend(world_point),
-                        None => *bounds_gltf = Some(Bounds::from_point(world_point)),
-                    }
-                }
-                let indices = if let Some(index) = primitive.get("indices").and_then(Value::as_u64) {
-                    read_indices_count(doc, bin, index as usize, points.len())?
-                } else {
-                    points.len()
-                };
-                if indices % 3 != 0 {
-                    return Err(parse_glb_fail(format!(
-                        "primitive has {indices} vertices/indices not divisible by 3"
-                    )));
-                }
-                *triangles += (indices / 3) as u64;
-            }
-        }
-        for child in node
-            .get("children")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_u64)
-        {
-            walk(
-                child as usize,
-                &world,
-                parent_name,
-                doc,
-                bin,
-                raw_nodes,
-                parent_map,
-                visited,
-                nodes_out,
-                node_ids,
-                id_counts,
-                bounds_gltf,
-                triangles,
-            )?;
-        }
-        Ok(())
-    }
-
+    let mut walker = NodeWalker {
+        doc: &doc,
+        bin: bin_chunk,
+        raw_nodes: &raw_nodes,
+        visited: HashSet::new(),
+        nodes_out: Vec::new(),
+        node_ids: Vec::new(),
+        id_counts: HashMap::new(),
+        bounds_gltf: None,
+        triangles: 0,
+    };
     for root in roots {
-        walk(
-            root,
-            &identity(),
-            None,
-            &doc,
-            bin_chunk,
-            &raw_nodes,
-            &parent_map,
-            &mut visited,
-            &mut nodes_out,
-            &mut node_ids,
-            &mut id_counts,
-            &mut bounds_gltf,
-            &mut triangles,
-        )?;
+        walker.walk(root, &identity(), None)?;
     }
+    let nodes_out = walker.nodes_out;
+    let node_ids = walker.node_ids;
+    let id_counts = walker.id_counts;
+    let bounds_gltf = walker.bounds_gltf;
+    let triangles = walker.triangles;
+    let mut duplicate_ids = Vec::new();
     for (key, count) in &id_counts {
         if *count > 1 {
             duplicate_ids.push(Value::String(key.trim_start_matches("s:").to_string()));
         }
     }
-    duplicate_ids.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+    duplicate_ids.sort_by_key(|a| a.to_string());
 
     let bounds_zup = bounds_gltf.map(|bounds| Bounds {
         min: [bounds.min[0], -bounds.max[2], bounds.min[1]],
@@ -1007,7 +1056,10 @@ pub struct StlReport {
 }
 
 fn parse_stl_fail(message: impl Into<String>) -> BkError {
-    BkError::state("INVALID_STL", format!("STL parse failed: {}", message.into()))
+    BkError::state(
+        "INVALID_STL",
+        format!("STL parse failed: {}", message.into()),
+    )
 }
 
 struct UnionFind {
@@ -1057,7 +1109,9 @@ pub fn parse_stl_bytes(raw: &[u8]) -> Result<StlReport, BkError> {
     if expected != raw.len() {
         let text_head = &raw[..raw.len().min(64)];
         if text_head.windows(5).any(|w| w == b"solid")
-            || text_head.windows(5).any(|w| w.eq_ignore_ascii_case(b"facet"))
+            || text_head
+                .windows(5)
+                .any(|w| w.eq_ignore_ascii_case(b"facet"))
         {
             return Err(BkError::state(
                 "UNSUPPORTED_STL_ASCII",
@@ -1074,14 +1128,15 @@ pub fn parse_stl_bytes(raw: &[u8]) -> Result<StlReport, BkError> {
     for index in 0..triangles_count {
         let offset = 84 + index * 50;
         let mut tri = [[0.0; 3]; 3];
-        for vertex in 0..3 {
-            for axis in 0..3 {
+        for (vertex, row) in tri.iter_mut().enumerate() {
+            for (axis, cell) in row.iter_mut().enumerate() {
                 let value = read_f32_le(raw, offset + 12 + vertex * 12 + axis * 4)
-                    .ok_or_else(|| parse_stl_fail("truncated triangle"))? as f64;
+                    .ok_or_else(|| parse_stl_fail("truncated triangle"))?
+                    as f64;
                 if !value.is_finite() {
                     return Err(parse_stl_fail("STL contains a non-finite coordinate"));
                 }
-                tri[vertex][axis] = value;
+                *cell = value;
             }
         }
         for point in tri {
@@ -1284,12 +1339,18 @@ mod tests {
             [offset[0] - h, offset[1] + h, offset[2] + h],
         ];
         let faces: [[usize; 3]; 12] = [
-            [0, 2, 1], [0, 3, 2],
-            [4, 5, 6], [4, 6, 7],
-            [0, 1, 5], [0, 5, 4],
-            [1, 2, 6], [1, 6, 5],
-            [2, 3, 7], [2, 7, 6],
-            [3, 0, 4], [3, 4, 7],
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
         ];
         let mut bytes = vec![0u8; 84];
         bytes[80..84].copy_from_slice(&(faces.len() as u32).to_le_bytes());
@@ -1321,7 +1382,11 @@ mod tests {
         assert!(report.signed_volume_mm3 > 0.0);
         assert!((report.signed_volume_mm3 - 1000.0).abs() < 1e-6);
         let dims = report.dimensions_mm.unwrap();
-        assert!((dims[0] - 10.0).abs() < 1e-6 && (dims[1] - 10.0).abs() < 1e-6 && (dims[2] - 10.0).abs() < 1e-6);
+        assert!(
+            (dims[0] - 10.0).abs() < 1e-6
+                && (dims[1] - 10.0).abs() < 1e-6
+                && (dims[2] - 10.0).abs() < 1e-6
+        );
     }
 
     #[test]
@@ -1342,7 +1407,9 @@ mod tests {
     fn open_triangle_reports_open_edges_and_no_closed_shell() {
         let mut bytes = vec![0u8; 84];
         bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
-        for value in [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        for value in [
+            0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&0u16.to_le_bytes());
@@ -1361,7 +1428,10 @@ mod tests {
                 bin.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 3];
+        let png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 2, 0, 0, 0, 3,
+        ];
         let png_offset = bin.len();
         bin.extend_from_slice(&png);
         while bin.len() % 4 != 0 {
@@ -1384,7 +1454,7 @@ mod tests {
             "images": [{"name": "tex", "mimeType": "image/png", "bufferView": 1}]
         });
         let mut json = serde_json::to_vec(&doc).unwrap();
-        while json.len() % 4 != 0 {
+        while !json.len().is_multiple_of(4) {
             json.push(b' ');
         }
         let mut out = Vec::new();

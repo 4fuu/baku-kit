@@ -8,7 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::checks::{
-    evaluate_checks, gate_json, CheckContext, CheckRecord, POLICY_VERSION, REQUIRED_RULES,
+    evaluate_checks, gate_json, CheckContext, CheckMeasurement, CheckRecord, POLICY_VERSION,
+    REQUIRED_RULES,
 };
 use super::common::{
     delivery_action, now_unix_ms, open_blend, run_script, scene_inspection, start_fresh,
@@ -23,6 +24,92 @@ const GLB_TOLERANCE_M: f64 = 1e-5;
 const STL_TOLERANCE_MM: f64 = 1e-3;
 const STL_READBACK_TOLERANCE_M: f64 = 1e-5;
 const OUTPUT_LOCK_TIMEOUT_MS: u64 = 30_000;
+
+#[cfg(target_os = "linux")]
+mod platform_rename {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+
+    pub(super) fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
+        let old = CString::new(old.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let new = CString::new(new.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: both pointers reference valid NUL-terminated strings for this call.
+        let result = unsafe {
+            renameat2(
+                AT_FDCWD,
+                old.as_ptr(),
+                AT_FDCWD,
+                new.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform_rename {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    extern "C" {
+        fn renamex_np(old: *const c_char, new: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+
+    pub(super) fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
+        let old = CString::new(old.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let new = CString::new(new.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // SAFETY: both pointers reference valid NUL-terminated strings for this call.
+        let result = unsafe { renamex_np(old.as_ptr(), new.as_ptr(), RENAME_EXCL) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform_rename {
+    use std::io;
+    use std::path::Path;
+
+    pub(super) fn rename_noreplace(_old: &Path, _new: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace directory rename is not supported on this platform",
+        ))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DeliverRequest {
@@ -65,7 +152,12 @@ fn acquire_output_lock(config: &Config, out: &Path) -> Result<OutputLock, BkErro
         .create(true)
         .truncate(false)
         .open(&path)
-        .map_err(|err| io_error(format!("Could not open output lock {}: {err}", path.display())))?;
+        .map_err(|err| {
+            io_error(format!(
+                "Could not open output lock {}: {err}",
+                path.display()
+            ))
+        })?;
     let timeout_ms = std::env::var("BK_LOCK_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -261,8 +353,7 @@ fn collect_protected_paths(
     ];
     if matches!(source, FreezeSource::Live) {
         let adapter = config.adapter()?;
-        let inventory =
-            delivery_action(&adapter, session, json!({ "action": "inspect" }), false)?;
+        let inventory = delivery_action(&adapter, session, json!({ "action": "inspect" }), false)?;
         protected.extend(protected_from_inventory(&inventory));
     }
     Ok(protected)
@@ -285,9 +376,7 @@ fn check_output_path(out: &Path, protected: &[ProtectedPath]) -> Result<(), BkEr
     for protected_path in protected {
         let other = canonical_or_normalized(&protected_path.path);
         let conflict = if protected_path.both_directions {
-            normalized == other
-                || normalized.starts_with(&other)
-                || other.starts_with(&normalized)
+            normalized == other || normalized.starts_with(&other) || other.starts_with(&normalized)
         } else {
             normalized == other || other.starts_with(&normalized)
         };
@@ -313,6 +402,75 @@ fn check_output_path(out: &Path, protected: &[ProtectedPath]) -> Result<(), BkEr
         })));
     }
     Ok(())
+}
+
+fn reject_final_output_symlink(raw: &Path) -> Result<(), BkError> {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| io_error(format!("Could not read current directory: {err}")))?
+            .join(raw)
+    };
+    let Some(name) = abs.file_name() else {
+        return Ok(());
+    };
+    let Some(parent) = abs.parent() else {
+        return Ok(());
+    };
+    let candidate = parent.join(name);
+    match fs::symlink_metadata(&candidate) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(BkError::state(
+            "OUTPUT_EXISTS",
+            format!(
+                "Output path {} is a symbolic link; deliveries publish only to a new directory.",
+                candidate.display()
+            ),
+        )
+        .fix_hint("Choose a new output path; symbolic links and existing paths are never used as delivery targets.")
+        .details(json!({
+            "output": candidate.display().to_string(),
+            "symlink": true,
+        }))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(format!(
+            "Could not inspect output path {}: {err}",
+            candidate.display()
+        ))),
+    }
+}
+
+fn publish_new_directory(staging: &Path, out: &Path) -> Result<(), BkError> {
+    match platform_rename::rename_noreplace(staging, out) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(BkError::state(
+            "OUTPUT_EXISTS",
+            format!(
+                "Output path {} appeared before publication; deliveries publish only to a new directory.",
+                out.display()
+            ),
+        )
+        .fix_hint("Choose a new output path; existing directories are never overwritten, moved or deleted.")
+        .details(json!({ "output": out.display().to_string() }))),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::Unsupported
+                || matches!(err.raw_os_error(), Some(22 | 38 | 95)) =>
+        {
+            Err(BkError::state(
+                "PUBLISH_UNSUPPORTED",
+                format!(
+                    "Atomic no-replace publication is not supported for {}.",
+                    out.display()
+                ),
+            )
+            .fix_hint("Publish on Linux or macOS, where no-replace directory rename is available."))
+        }
+        Err(err) => Err(io_error(format!(
+            "Could not publish package to new directory {}: {err}",
+            out.display()
+        ))),
+    }
 }
 
 fn verify_bound_artifacts(staging: &Path, binding: &Value) -> Result<(), BkError> {
@@ -437,7 +595,8 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<(), BkError> {
     let entries = fs::read_dir(src)
         .map_err(|err| io_error(format!("Could not read {}: {err}", src.display())))?;
     for entry in entries {
-        let entry = entry.map_err(|err| io_error(format!("Could not read directory entry: {err}")))?;
+        let entry =
+            entry.map_err(|err| io_error(format!("Could not read directory entry: {err}")))?;
         let path = entry.path();
         let target = dest.join(entry.file_name());
         let metadata = entry
@@ -541,12 +700,7 @@ fn readback_glb(adapter_path: &Path, glb: &Path) -> Result<(Value, Value, Value)
             true,
         )?;
         let geometry = scene_inspection(isolated, "x")?;
-        let inventory = delivery_action(
-            isolated,
-            "x",
-            json!({ "action": "inspect" }),
-            false,
-        )?;
+        let inventory = delivery_action(isolated, "x", json!({ "action": "inspect" }), false)?;
         Ok((import, geometry, inventory))
     })
 }
@@ -700,7 +854,10 @@ fn analyze_web_ids(
         }
         if let Some(source) = source_parts.get(name) {
             let source_id = &source["id"];
-            if source_id.is_string() && !source_id.as_str().unwrap_or("").trim().is_empty() && source_id != id {
+            if source_id.is_string()
+                && !source_id.as_str().unwrap_or("").trim().is_empty()
+                && source_id != id
+            {
                 id_mismatches += 1;
                 issues.push(json!({
                     "kind": "source_id_changed",
@@ -830,13 +987,21 @@ fn analyze_materials(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|mat| mat["name"].as_str().map(|name| (name.to_string(), mat.clone())))
+        .filter_map(|mat| {
+            mat["name"]
+                .as_str()
+                .map(|name| (name.to_string(), mat.clone()))
+        })
         .collect();
     let source_images: BTreeMap<String, Value> = dependencies["images"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|img| img["name"].as_str().map(|name| (name.to_string(), img.clone())))
+        .filter_map(|img| {
+            img["name"]
+                .as_str()
+                .map(|name| (name.to_string(), img.clone()))
+        })
         .collect();
     let raw_materials: BTreeMap<String, &super::formats::GlbMaterial> = glb
         .materials
@@ -847,13 +1012,21 @@ fn analyze_materials(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|mat| mat["name"].as_str().map(|name| (name.to_string(), mat.clone())))
+        .filter_map(|mat| {
+            mat["name"]
+                .as_str()
+                .map(|name| (name.to_string(), mat.clone()))
+        })
         .collect();
     let readback_images: BTreeMap<String, Value> = readback_inventory["images"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|img| img["name"].as_str().map(|name| (name.to_string(), img.clone())))
+        .filter_map(|img| {
+            img["name"]
+                .as_str()
+                .map(|name| (name.to_string(), img.clone()))
+        })
         .collect();
     let mut issues = Vec::new();
     let mut complex_materials = Vec::new();
@@ -876,7 +1049,10 @@ fn analyze_materials(
         let nodes = source_mat["nodes"].as_array().cloned().unwrap_or_default();
         let complex = nodes.iter().any(|node| {
             let node_type = node["type"].as_str().unwrap_or("");
-            !matches!(node_type, "BSDF_PRINCIPLED" | "OUTPUT_MATERIAL" | "TEX_IMAGE")
+            !matches!(
+                node_type,
+                "BSDF_PRINCIPLED" | "OUTPUT_MATERIAL" | "TEX_IMAGE"
+            )
         });
         if complex {
             complex_materials.push(name.clone());
@@ -968,7 +1144,10 @@ fn analyze_materials(
                 }
                 if let Some(source_img) = source_images.get(image_name) {
                     let source_size = source_img["size"].as_array().cloned().unwrap_or_default();
-                    let read_size = readback_image["size"].as_array().cloned().unwrap_or_default();
+                    let read_size = readback_image["size"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
                     if !source_size.is_empty() && source_size != read_size {
                         issues.push(json!({
                             "kind": "readback_image_size_mismatch",
@@ -1019,10 +1198,7 @@ fn analyze_textures(
         }
         source_material_images += 1;
         if image["storage"].as_str() == Some("file") {
-            if let (Some(name), Some(sha)) = (
-                image["name"].as_str(),
-                image["sha256"].as_str(),
-            ) {
+            if let (Some(name), Some(sha)) = (image["name"].as_str(), image["sha256"].as_str()) {
                 expected_hashes.insert(name.to_string(), sha.to_string());
             }
         }
@@ -1064,16 +1240,20 @@ fn analyze_textures(
     }
 }
 
+struct WebPreservationFlags {
+    materials: bool,
+    ids: bool,
+    hierarchy: bool,
+    textures: bool,
+}
+
 fn analyze_preservation(
     inventory: &Value,
     dependencies: &Value,
     materials: &MaterialAnalysis,
     textures: &TextureAnalysis,
     ids: &WebIdsAnalysis,
-    web_materials_pass: bool,
-    web_ids_pass: bool,
-    web_hierarchy_pass: bool,
-    web_textures_pass: bool,
+    web: WebPreservationFlags,
 ) -> (Value, Vec<Value>) {
     let counts = &inventory["counts"];
     let armatures = counts["armatures"].as_u64().unwrap_or(0);
@@ -1089,13 +1269,16 @@ fn analyze_preservation(
         .into_iter()
         .flatten()
         .any(|object| !object["parent"].is_null() || object["type"] != "MESH");
-    let images = dependencies["images"].as_array().cloned().unwrap_or_default();
+    let images = dependencies["images"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let textures_present = !images.is_empty();
     let mut losses = Vec::new();
 
     let glb_materials = if !materials_present {
         "not_present"
-    } else if !materials.complex_materials.is_empty() || !web_materials_pass {
+    } else if !materials.complex_materials.is_empty() || !web.materials {
         if materials.expected_materials.iter().all(|name| {
             materials.raw_materials.contains(name) && materials.readback_materials.contains(name)
         }) {
@@ -1106,11 +1289,11 @@ fn analyze_preservation(
     } else {
         "preserved"
     };
-    let glb_hierarchy = if web_hierarchy_pass { "preserved" } else { "lost" };
-    let glb_ids = if web_ids_pass { "preserved" } else { "lost" };
+    let glb_hierarchy = if web.hierarchy { "preserved" } else { "lost" };
+    let glb_ids = if web.ids { "preserved" } else { "lost" };
     let glb_textures = if !textures_present {
         "not_present"
-    } else if web_textures_pass {
+    } else if web.textures {
         "preserved"
     } else if !textures.raw_embedded_hashes.is_empty() {
         "partial"
@@ -1143,7 +1326,11 @@ fn analyze_preservation(
             "items": inventory["actions"],
         }));
     }
-    let material_dep_hashes: BTreeSet<&str> = textures.expected_hashes.values().map(String::as_str).collect();
+    let material_dep_hashes: BTreeSet<&str> = textures
+        .expected_hashes
+        .values()
+        .map(String::as_str)
+        .collect();
     let mut glb_unembedded = Vec::new();
     for image in &images {
         if image["storage"] == "file" {
@@ -1167,10 +1354,22 @@ fn analyze_preservation(
         }));
     }
 
-    let stl_materials = if materials_present { "lost" } else { "not_present" };
-    let stl_hierarchy = if hierarchy_present { "lost" } else { "not_present" };
+    let stl_materials = if materials_present {
+        "lost"
+    } else {
+        "not_present"
+    };
+    let stl_hierarchy = if hierarchy_present {
+        "lost"
+    } else {
+        "not_present"
+    };
     let stl_ids = if ids_present { "lost" } else { "not_present" };
-    let stl_textures = if textures_present { "lost" } else { "not_present" };
+    let stl_textures = if textures_present {
+        "lost"
+    } else {
+        "not_present"
+    };
     let stl_skeleton = if armatures > 0 { "lost" } else { "not_present" };
     let stl_actions = if actions > 0 { "lost" } else { "not_present" };
     if materials_present {
@@ -1260,27 +1459,19 @@ fn add_check(
     records: &mut Vec<CheckRecord>,
     stage: &str,
     rule: &str,
-    measured: Value,
-    unit: &str,
-    threshold: Value,
+    measurement: CheckMeasurement,
     evidence: Value,
     passed: bool,
     message: &str,
 ) {
-    let mut record = CheckRecord::required(
-        stage, rule, measured, unit, threshold, evidence, passed, message,
-    );
+    let mut record = CheckRecord::required(stage, rule, measurement, evidence, passed, message);
     if !passed {
         record.message = Some(format!("FAILED: {message}"));
     }
     records.push(record);
 }
 
-fn staging_failure_manifest(
-    staging: &Path,
-    out: &Path,
-    error: &BkError,
-) -> Result<(), BkError> {
+fn staging_failure_manifest(staging: &Path, out: &Path, error: &BkError) -> Result<(), BkError> {
     let manifest_path = staging.join("manifest.json");
     let mut manifest = if manifest_path.is_file() {
         super::common::read_json(&manifest_path).unwrap_or_else(|_| json!({}))
@@ -1329,8 +1520,8 @@ fn deliver_stage(
     protected: &[ProtectedPath],
 ) -> Result<Value, BkError> {
     let adapter = config.adapter()?;
-    let freeze_request = FreezeRequest::new(request.source.clone())
-        .expect_sequence(request.expected_sequence);
+    let freeze_request =
+        FreezeRequest::new(request.source.clone()).expect_sequence(request.expected_sequence);
     let freeze_dir = staging.join("freeze");
     let freeze = freeze_scene(config, session, &freeze_request, &freeze_dir)?;
     let freeze_manifest = super::common::read_json(&freeze.manifest_path)?;
@@ -1340,9 +1531,8 @@ fn deliver_stage(
             "Freeze manifest on disk differs from the returned manifest",
         ));
     }
-    let (freeze_manifest_sha256, freeze_manifest_bytes) =
-        sha256::hash_file(&freeze.manifest_path)
-            .map_err(|err| io_error(format!("Could not hash freeze manifest: {err}")))?;
+    let (freeze_manifest_sha256, freeze_manifest_bytes) = sha256::hash_file(&freeze.manifest_path)
+        .map_err(|err| io_error(format!("Could not hash freeze manifest: {err}")))?;
     let mut all_protected = protected.to_vec();
     all_protected.extend(protected_from_freeze(&freeze_manifest));
     let freeze_dir = freeze.dir;
@@ -1389,7 +1579,6 @@ fn deliver_stage(
         rewrite_prefix(value, &staging_prefix, &output_prefix);
     }
 
-
     let (freeze_sha_after, _) = sha256::hash_file(&freeze.source_blend)
         .map_err(|err| io_error(format!("Could not hash frozen source: {err}")))?;
     let freeze_source_intact = freeze_sha_after == freeze_source_sha;
@@ -1400,9 +1589,7 @@ fn deliver_stage(
         let expected = file["sha256"].as_str().unwrap_or("");
         let path = freeze_dir.join(package_path);
         let actual = sha256::hash_file(&path).ok();
-        let matched = actual
-            .as_ref()
-            .is_some_and(|(sha, _)| sha == expected);
+        let matched = actual.as_ref().is_some_and(|(sha, _)| sha == expected);
         if !matched {
             frozen_files_ok = false;
         }
@@ -1418,9 +1605,11 @@ fn deliver_stage(
         &mut records,
         "freeze",
         "freeze.source_integrity",
-        json!(freeze_source_sha),
-        "sha256",
-        json!("frozen source hash unchanged after exports"),
+        CheckMeasurement::new(
+            json!(freeze_source_sha),
+            "sha256",
+            json!("frozen source hash unchanged after exports"),
+        ),
         json!({
             "source": freeze_manifest["source"],
             "source_blend": freeze_manifest["source_blend"],
@@ -1435,9 +1624,11 @@ fn deliver_stage(
         &mut records,
         "freeze",
         "freeze.dependencies_complete",
-        json!(dependencies["files"].as_array().map(Vec::len).unwrap_or(0)),
-        "files",
-        json!("all external images frozen with unchanged digests"),
+        CheckMeasurement::new(
+            json!(dependencies["files"].as_array().map(Vec::len).unwrap_or(0)),
+            "files",
+            json!("all external images frozen with unchanged digests"),
+        ),
         json!({
             "images": dependencies["images"],
             "files": frozen_file_evidence,
@@ -1445,8 +1636,12 @@ fn deliver_stage(
             "unsupported": dependencies["unsupported"],
         }),
         frozen_files_ok
-            && dependencies["libraries"].as_array().is_some_and(Vec::is_empty)
-            && dependencies["unsupported"].as_array().is_some_and(Vec::is_empty),
+            && dependencies["libraries"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && dependencies["unsupported"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
         "external dependencies are frozen as package files and verified byte for byte",
     );
 
@@ -1461,12 +1656,10 @@ fn deliver_stage(
         &mut records,
         "raw-glb",
         "web.raw_bounds_m",
-        json!(web_raw_bounds_diff),
-        "m",
-        json!(GLB_TOLERANCE_M),
+        CheckMeasurement::new(json!(web_raw_bounds_diff), "m", json!(GLB_TOLERANCE_M)),
         json!({
             "raw_bounds_gltf_meters": glb_raw.bounds_gltf_meters.map(|b| b.to_json()),
-            "raw_bounds_zup_meters": raw_web_bounds.as_ref().map(Bounds::to_json),
+            "raw_bounds_zup_meters": raw_web_bounds.as_ref().copied().map(Bounds::to_json),
             "raw_dimensions_meters": glb_raw.dimensions_meters,
             "source_bounds_meters": source_bounds.to_json(),
             "source_dimensions_meters": source_bounds.dimensions(),
@@ -1479,9 +1672,11 @@ fn deliver_stage(
         &mut records,
         "raw-glb",
         "web.raw_triangles",
-        json!(glb_raw.triangles),
-        "triangles",
-        json!(source_triangles),
+        CheckMeasurement::new(
+            json!(glb_raw.triangles),
+            "triangles",
+            json!(source_triangles),
+        ),
         json!({
             "raw_triangles": glb_raw.triangles,
             "source_triangles": source_triangles,
@@ -1549,11 +1744,9 @@ fn deliver_stage(
         &mut records,
         "readback-glb",
         "web.readback_bounds_m",
-        json!(web_readback_bounds_diff),
-        "m",
-        json!(GLB_TOLERANCE_M),
+        CheckMeasurement::new(json!(web_readback_bounds_diff), "m", json!(GLB_TOLERANCE_M)),
         json!({
-            "readback_bounds_meters": readback_web_bounds.as_ref().map(Bounds::to_json),
+            "readback_bounds_meters": readback_web_bounds.as_ref().copied().map(Bounds::to_json),
             "readback_dimensions_meters": glb_readback_geometry["dimensions"],
             "source_bounds_meters": source_bounds.to_json(),
             "part_mismatches": readback_part_mismatches,
@@ -1566,9 +1759,11 @@ fn deliver_stage(
         &mut records,
         "readback-glb",
         "web.readback_triangles",
-        json!(readback_web_triangles),
-        "triangles",
-        json!(source_triangles),
+        CheckMeasurement::new(
+            json!(readback_web_triangles),
+            "triangles",
+            json!(source_triangles),
+        ),
         json!({
             "readback_triangles": readback_web_triangles,
             "source_triangles": source_triangles,
@@ -1591,9 +1786,7 @@ fn deliver_stage(
         &mut records,
         "readback-glb",
         "web.ids",
-        json!(ids.id_mismatches),
-        "mismatched ids",
-        json!(0),
+        CheckMeasurement::new(json!(ids.id_mismatches), "mismatched ids", json!(0)),
         json!({
             "export_ids": ids.export_ids,
             "raw_ids": ids.raw_ids,
@@ -1608,9 +1801,11 @@ fn deliver_stage(
         &mut records,
         "readback-glb",
         "web.hierarchy",
-        json!(ids.hierarchy_mismatches),
-        "mismatched parent links",
-        json!(0),
+        CheckMeasurement::new(
+            json!(ids.hierarchy_mismatches),
+            "mismatched parent links",
+            json!(0),
+        ),
         json!({
             "export_ids": ids.export_ids,
             "raw_ids": ids.raw_ids,
@@ -1621,20 +1816,13 @@ fn deliver_stage(
         "parent hierarchy survives raw GLB nodes and fresh-session import",
     );
 
-    let materials = analyze_materials(
-        &inventory,
-        &dependencies,
-        &glb_raw,
-        &glb_readback_inventory,
-    );
+    let materials = analyze_materials(&inventory, &dependencies, &glb_raw, &glb_readback_inventory);
     let web_materials_pass = materials.issues.is_empty();
     add_check(
         &mut records,
         "readback-glb",
         "web.materials",
-        json!(materials.issues.len()),
-        "material issues",
-        json!(0),
+        CheckMeasurement::new(json!(materials.issues.len()), "material issues", json!(0)),
         json!({
             "expected_materials": materials.expected_materials,
             "raw_materials": materials.raw_materials,
@@ -1654,9 +1842,11 @@ fn deliver_stage(
         &mut records,
         "readback-glb",
         "web.textures",
-        json!(textures.missing_hashes.len()),
-        "missing texture digests",
-        json!(0),
+        CheckMeasurement::new(
+            json!(textures.missing_hashes.len()),
+            "missing texture digests",
+            json!(0),
+        ),
         json!({
             "expected_hashes": textures.expected_hashes,
             "matched": textures.matched,
@@ -1675,9 +1865,11 @@ fn deliver_stage(
         &mut records,
         "raw-glb",
         "web.no_external_uris",
-        json!(glb_raw.external_uris.len()),
-        "external URIs",
-        json!(0),
+        CheckMeasurement::new(
+            json!(glb_raw.external_uris.len()),
+            "external URIs",
+            json!(0),
+        ),
         json!({
             "external_uris": glb_raw.external_uris,
             "buffers": glb_raw.buffers,
@@ -1700,11 +1892,9 @@ fn deliver_stage(
         &mut records,
         "raw-stl",
         "print.raw_bounds_mm_zup",
-        json!(print_raw_bounds_diff),
-        "mm",
-        json!(STL_TOLERANCE_MM),
+        CheckMeasurement::new(json!(print_raw_bounds_diff), "mm", json!(STL_TOLERANCE_MM)),
         json!({
-            "raw_bounds_mm": raw_print_bounds.as_ref().map(Bounds::to_json),
+            "raw_bounds_mm": raw_print_bounds.as_ref().copied().map(Bounds::to_json),
             "raw_dimensions_mm": stl_raw.dimensions_mm,
             "expected_bounds_mm": expected_stl_bounds.to_json(),
             "source_bounds_meters": source_bounds.to_json(),
@@ -1718,9 +1908,11 @@ fn deliver_stage(
         &mut records,
         "raw-stl",
         "print.raw_triangles",
-        json!(stl_raw.triangles),
-        "triangles",
-        json!(source_triangles),
+        CheckMeasurement::new(
+            json!(stl_raw.triangles),
+            "triangles",
+            json!(source_triangles),
+        ),
         json!({
             "raw_triangles": stl_raw.triangles,
             "source_triangles": source_triangles,
@@ -1733,9 +1925,7 @@ fn deliver_stage(
         &mut records,
         "raw-stl",
         "print.single_shell",
-        json!(stl_raw.shells),
-        "connected shells",
-        json!(1),
+        CheckMeasurement::new(json!(stl_raw.shells), "connected shells", json!(1)),
         json!({
             "shells": stl_raw.shells,
             "shell_details": stl_raw.shell_details,
@@ -1754,15 +1944,17 @@ fn deliver_stage(
         &mut records,
         "raw-stl",
         "print.closed_manifold",
-        json!({
-            "open_edges": stl_raw.open_edges,
-            "non_manifold_edges": stl_raw.non_manifold_edges,
-            "degenerate_triangles": stl_raw.degenerate_triangles,
-            "orientation_consistent": stl_raw.orientation_consistent,
-            "signed_volume_mm3": stl_raw.signed_volume_mm3,
-        }),
-        "edge counts",
-        json!("open=0, non_manifold=0, degenerate=0, oriented outward"),
+        CheckMeasurement::new(
+            json!({
+                "open_edges": stl_raw.open_edges,
+                "non_manifold_edges": stl_raw.non_manifold_edges,
+                "degenerate_triangles": stl_raw.degenerate_triangles,
+                "orientation_consistent": stl_raw.orientation_consistent,
+                "signed_volume_mm3": stl_raw.signed_volume_mm3,
+            }),
+            "edge counts",
+            json!("open=0, non_manifold=0, degenerate=0, oriented outward"),
+        ),
         json!({
             "open_edges": stl_raw.open_edges,
             "non_manifold_edges": stl_raw.non_manifold_edges,
@@ -1787,11 +1979,13 @@ fn deliver_stage(
         &mut records,
         "readback-stl",
         "print.readback_bounds_m",
-        json!(print_readback_bounds_diff),
-        "m",
-        json!(STL_READBACK_TOLERANCE_M),
+        CheckMeasurement::new(
+            json!(print_readback_bounds_diff),
+            "m",
+            json!(STL_READBACK_TOLERANCE_M),
+        ),
         json!({
-            "readback_bounds_meters": readback_stl_bounds.as_ref().map(Bounds::to_json),
+            "readback_bounds_meters": readback_stl_bounds.as_ref().copied().map(Bounds::to_json),
             "readback_dimensions_meters": stl_readback_geometry["dimensions"],
             "source_bounds_meters": source_bounds.to_json(),
             "import": stl_import,
@@ -1805,9 +1999,11 @@ fn deliver_stage(
         &mut records,
         "readback-stl",
         "print.readback_triangles",
-        json!(readback_stl_triangles),
-        "triangles",
-        json!(source_triangles),
+        CheckMeasurement::new(
+            json!(readback_stl_triangles),
+            "triangles",
+            json!(source_triangles),
+        ),
         json!({
             "readback_triangles": readback_stl_triangles,
             "source_triangles": source_triangles,
@@ -1824,10 +2020,12 @@ fn deliver_stage(
         &materials,
         &textures,
         &ids,
-        web_materials_pass,
-        web_ids_pass,
-        web_hierarchy_pass,
-        web_textures_pass,
+        WebPreservationFlags {
+            materials: web_materials_pass,
+            ids: web_ids_pass,
+            hierarchy: web_hierarchy_pass,
+            textures: web_textures_pass,
+        },
     );
     let stl_losses: Vec<&Value> = losses
         .iter()
@@ -1836,7 +2034,14 @@ fn deliver_stage(
     let stl_preservation = &preservation["stl"];
     let print_format_losses_pass = {
         let mut ok = true;
-        for key in ["materials", "hierarchy", "ids", "textures", "skeleton", "actions"] {
+        for key in [
+            "materials",
+            "hierarchy",
+            "ids",
+            "textures",
+            "skeleton",
+            "actions",
+        ] {
             let status = stl_preservation[key].as_str().unwrap_or("unknown");
             if status == "lost" {
                 let recorded = stl_losses
@@ -1855,9 +2060,11 @@ fn deliver_stage(
         &mut records,
         "readback-stl",
         "print.format_losses",
-        json!(stl_losses.len()),
-        "recorded losses",
-        json!("every STL format loss explicitly recorded"),
+        CheckMeasurement::new(
+            json!(stl_losses.len()),
+            "recorded losses",
+            json!("every STL format loss explicitly recorded"),
+        ),
         json!({
             "preservation": preservation["stl"],
             "losses": stl_losses,
@@ -1866,22 +2073,27 @@ fn deliver_stage(
         "STL format losses are explicitly recorded and never reported as preserved",
     );
     let preservation_pass = ["glb", "stl"].iter().all(|format| {
-        ["materials", "hierarchy", "ids", "skeleton", "actions", "textures"]
-            .iter()
-            .all(|key| {
-                matches!(
-                    preservation[*format][*key].as_str(),
-                    Some("preserved" | "partial" | "lost" | "not_present")
-                )
-            })
+        [
+            "materials",
+            "hierarchy",
+            "ids",
+            "skeleton",
+            "actions",
+            "textures",
+        ]
+        .iter()
+        .all(|key| {
+            matches!(
+                preservation[*format][*key].as_str(),
+                Some("preserved" | "partial" | "lost" | "not_present")
+            )
+        })
     });
     add_check(
         &mut records,
         "preservation",
         "preservation.reported",
-        json!(2),
-        "formats",
-        json!(2),
+        CheckMeasurement::new(json!(2), "formats", json!(2)),
         json!({
             "preservation": preservation,
             "losses": losses,
@@ -1942,13 +2154,15 @@ fn deliver_stage(
         &mut records,
         "delivery",
         "delivery.binding",
-        json!({
-            "freeze": freeze_binding["source_blend_sha256"],
-            "glb": outputs_binding["glb"]["sha256"],
-            "stl": outputs_binding["stl"]["sha256"],
-        }),
-        "sha256",
-        json!("staged artifacts match internal binding"),
+        CheckMeasurement::new(
+            json!({
+                "freeze": freeze_binding["source_blend_sha256"],
+                "glb": outputs_binding["glb"]["sha256"],
+                "stl": outputs_binding["stl"]["sha256"],
+            }),
+            "sha256",
+            json!("staged artifacts match internal binding"),
+        ),
         json!({
             "policy_version": POLICY_VERSION,
             "freeze": freeze_binding,
@@ -2116,12 +2330,7 @@ fn deliver_stage(
     write_json(&staging.join("manifest.json"), &manifest)?;
     verify_bound_artifacts(staging, &binding)?;
     check_output_path(out, &all_protected)?;
-    fs::rename(staging, out).map_err(|err| {
-        io_error(format!(
-            "Could not publish package to new directory {}: {err}",
-            out.display()
-        ))
-    })?;
+    publish_new_directory(staging, out)?;
     Ok(json!({
         "status": "published",
         "output": out.display().to_string(),
@@ -2152,11 +2361,8 @@ fn deliver_stage(
     }))
 }
 
-pub fn deliver(
-    config: &Config,
-    session: &str,
-    request: &DeliverRequest,
-) -> Result<Value, BkError> {
+pub fn deliver(config: &Config, session: &str, request: &DeliverRequest) -> Result<Value, BkError> {
+    reject_final_output_symlink(&request.out)?;
     let out = resolve_output_path(config, &request.out)?;
     check_output_path(&out, &[])?;
     let _output_lock = acquire_output_lock(config, &out)?;
@@ -2168,8 +2374,12 @@ pub fn deliver(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    fs::create_dir_all(&parent)
-        .map_err(|err| io_error(format!("Could not create output parent {}: {err}", parent.display())))?;
+    fs::create_dir_all(&parent).map_err(|err| {
+        io_error(format!(
+            "Could not create output parent {}: {err}",
+            parent.display()
+        ))
+    })?;
     check_output_path(&out, &protected)?;
     let out_name = out
         .file_name()
@@ -2203,16 +2413,20 @@ pub fn deliver(
                 }
                 None => Map::new(),
             };
-            details.insert("diagnostics".into(), json!(diagnostics.display().to_string()));
+            details.insert(
+                "diagnostics".into(),
+                json!(diagnostics.display().to_string()),
+            );
             details.insert(
                 "manifest".into(),
                 json!(diagnostics.join("manifest.json").display().to_string()),
             );
             err.details = Some(Value::Object(details));
-            let manifest_checks_passed = super::common::read_json(&diagnostics.join("manifest.json"))
-                .ok()
-                .and_then(|manifest| manifest["checks"]["gate"]["passed"].as_bool())
-                .unwrap_or(false);
+            let manifest_checks_passed =
+                super::common::read_json(&diagnostics.join("manifest.json"))
+                    .ok()
+                    .and_then(|manifest| manifest["checks"]["gate"]["passed"].as_bool())
+                    .unwrap_or(false);
             let checks_passed = err.data["checks_passed"]
                 .as_bool()
                 .unwrap_or(manifest_checks_passed);
@@ -2231,5 +2445,51 @@ pub fn deliver(
             err.data = data;
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn publish_refuses_existing_empty_directory_without_replacing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        let out = temp.path().join("out");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("marker.txt"), b"staged").unwrap();
+        fs::create_dir(&out).unwrap();
+
+        let err = publish_new_directory(&staging, &out).unwrap_err();
+        assert_eq!(err.code, "OUTPUT_EXISTS");
+        assert_eq!(err.exit_code, EXIT_STATE);
+        assert!(fs::symlink_metadata(&out).unwrap().is_dir());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        assert_eq!(fs::read(staging.join("marker.txt")).unwrap(), b"staged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_output_symlink_is_rejected_before_path_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = reject_final_output_symlink(&link).unwrap_err();
+        assert_eq!(err.code, "OUTPUT_EXISTS");
+        assert_eq!(err.exit_code, EXIT_STATE);
+        let details = err.details.unwrap();
+        assert_eq!(details["symlink"], json!(true));
+        assert_eq!(details["output"], json!(link.display().to_string()));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
     }
 }

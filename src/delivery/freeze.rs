@@ -108,7 +108,9 @@ pub fn freeze_scene(
             "OUTPUT_EXISTS",
             format!("Freeze destination {} already exists.", dest.display()),
         )
-        .fix_hint("Choose a new directory for each freeze; existing destinations are never overwritten."));
+        .fix_hint(
+            "Choose a new directory for each freeze; existing destinations are never overwritten.",
+        ));
     }
     let staging = tempfile::Builder::new()
         .prefix(".bk-freeze-")
@@ -206,16 +208,18 @@ fn freeze_into(
     let (source_json, inventory, pre_geometry, base_dir) = match &request.source {
         FreezeSource::Live => {
             let info = sync_read(&adapter, session, "session.info", json!({}))?;
-            let inventory = delivery_action(
-                &adapter,
-                session,
-                json!({ "action": "inspect" }),
-                false,
-            )?;
+            let inventory =
+                delivery_action(&adapter, session, json!({ "action": "inspect" }), false)?;
             let pre_geometry = scene_inspection(&adapter, session)?;
             save_copy(&adapter, session, &source_blend)?;
-            let consistency =
-                live_consistency(&adapter, session, &store, &head, &source_blend, &pre_geometry)?;
+            let consistency = live_consistency(
+                &adapter,
+                session,
+                &store,
+                &head,
+                &source_blend,
+                &pre_geometry,
+            )?;
             let base_dir = inventory["filepath"]
                 .as_str()
                 .filter(|path| !path.trim().is_empty())
@@ -259,12 +263,8 @@ fn freeze_into(
             })?;
             let (inventory, pre_geometry) = with_isolated(&adapter.path, |isolated| {
                 open_blend(isolated, &source_blend)?;
-                let inventory = delivery_action(
-                    isolated,
-                    "x",
-                    json!({ "action": "inspect" }),
-                    false,
-                )?;
+                let inventory =
+                    delivery_action(isolated, "x", json!({ "action": "inspect" }), false)?;
                 let geometry = scene_inspection(isolated, "x")?;
                 Ok((inventory, geometry))
             })?;
@@ -530,17 +530,24 @@ fn copy_dependency(src: &Path, dependencies_dir: &Path) -> Result<FrozenFile, Bk
     })?;
     let len_before = metadata_before.len();
     let modified_before = metadata_before.modified().ok();
-    let mut input = fs::File::open(src)
-        .map_err(|err| io_error(format!("Could not open dependency {}: {err}", src.display())))?;
+    let mut input = fs::File::open(src).map_err(|err| {
+        io_error(format!(
+            "Could not open dependency {}: {err}",
+            src.display()
+        ))
+    })?;
     let mut temp = tempfile::NamedTempFile::new_in(dependencies_dir)
         .map_err(|err| io_error(format!("Could not create dependency staging file: {err}")))?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = input
-            .read(&mut buffer)
-            .map_err(|err| io_error(format!("Could not read dependency {}: {err}", src.display())))?;
+        let read = input.read(&mut buffer).map_err(|err| {
+            io_error(format!(
+                "Could not read dependency {}: {err}",
+                src.display()
+            ))
+        })?;
         if read == 0 {
             break;
         }
@@ -676,10 +683,13 @@ fn freeze_dependencies(
         entry.insert("kind".into(), json!("image"));
         entry.insert("name".into(), json!(name));
         entry.insert("source".into(), json!(source));
-        entry.insert("original".into(), json!({
-            "raw": raw,
-            "base": base_dir.map(|path| path.display().to_string()),
-        }));
+        entry.insert(
+            "original".into(),
+            json!({
+                "raw": raw,
+                "base": base_dir.map(|path| path.display().to_string()),
+            }),
+        );
         entry.insert("colorspace".into(), image["colorspace"].clone());
         entry.insert("size".into(), image["size"].clone());
         entry.insert("packed".into(), json!(packed));
@@ -767,11 +777,14 @@ fn freeze_dependencies(
             entry.insert("blend_path".into(), json!(blend_path));
             entry.insert("sha256".into(), json!(frozen.sha256));
             entry.insert("bytes".into(), json!(frozen.bytes));
-            entry.insert("original".into(), json!({
-                "raw": raw,
-                "base": base_dir.map(|path| path.display().to_string()),
-                "resolved": canonical_key,
-            }));
+            entry.insert(
+                "original".into(),
+                json!({
+                    "raw": raw,
+                    "base": base_dir.map(|path| path.display().to_string()),
+                    "resolved": canonical_key,
+                }),
+            );
             moves.push(json!({ "name": name, "path": blend_path }));
         } else {
             let reason = if source.is_empty() {

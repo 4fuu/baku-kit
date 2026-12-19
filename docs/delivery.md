@@ -10,7 +10,7 @@ No new Cargo dependencies were added. File digests use an in-module SHA-256 impl
 
 `bk deliver <OUT_DIR>` delivers to a **new** package directory. It freezes the live session by default; `--branch NAME` and `--revision REV` freeze only that committed snapshot. `--expect-sequence N` is the shared global publication-sequence guard.
 
-Existing output paths are refused with `OUTPUT_EXISTS`, whether they are files, directories, empty directories or symlinks; existing directories are never overwritten, moved aside or deleted. Before staging, the canonicalized output path is checked against protected paths and refused with `OUTPUT_OVERLAP` when it overlaps the live source blend or its directory (including handwritten scripts and report files beside it), external dependency files or directories, the current working directory (as output or ancestor), or `BK_HOME` (inside, equal or ancestor). Existing delivery packages and their report directories are therefore also refused with `OUTPUT_EXISTS`. No external check-report option exists; `--check-report` is rejected as a usage error.
+Existing output paths are refused with `OUTPUT_EXISTS`, whether they are files, directories, empty directories or symlinks; existing directories are never overwritten, moved aside or deleted. A final output path that is itself a symbolic link is rejected with `OUTPUT_EXISTS` (`details.symlink: true`) before `resolve_output_path` canonicalizes it, so a symlink is never resolved to another directory. Before staging, the canonicalized output path is checked against protected paths and refused with `OUTPUT_OVERLAP` when it overlaps the live source blend or its directory (including handwritten scripts and report files beside it), external dependency files or directories, the current working directory (as output or ancestor), or `BK_HOME` (inside, equal or ancestor). Existing delivery packages and their report directories are therefore also refused with `OUTPUT_EXISTS`. No external check-report option exists; `--check-report` is rejected as a usage error.
 
 CLI wiring belongs to the shared CLI module and is intentionally not part of the delivery-only commit. The required integration is:
 
@@ -188,10 +188,10 @@ Future validation, optimization, material and UV work must be integrated as inte
 - The web copy is exported by the existing [scripts/glb.js](../scripts/glb.js) `export` action (METRIC scale to meters, unique IDs and labels preserved, extras only). The print copy is exported by `delivery.js export_stl`.
 - Readback runs in separate fresh temporary runtimes with empty sessions, opening the actual staged GLB and STL files (not the freeze source). Reports are normalized to the final package paths before publishing.
 - After both outputs and all checks are produced, the report files and `manifest.json` are written. If any required check fails/is skipped/is missing/wrong-part/has insufficient or unbound evidence, or any export/parse/readback step fails, the staging directory is renamed to a hidden sibling diagnostics directory `.<out-name>-failed-<pid>-<nanos>-<n>` and no existing output is touched.
-- Immediately before publication, `verify_bound_artifacts` re-hashes the freeze manifest, frozen source, every frozen dependency, and both output files against the binding, then `check_output_path` re-checks that the target still does not exist and has no protected overlap. Only then is the staging directory renamed to the new `<OUT_DIR>`. There is no backup/swap path and no deletion or moving of any existing directory.
+- Immediately before publication, `verify_bound_artifacts` re-hashes the freeze manifest, frozen source, every frozen dependency, and both output files against the binding, then `check_output_path` re-checks that the target still does not exist and has no protected overlap. Publication uses an OS no-replace directory rename: `renameat2(RENAME_NOREPLACE)` on Linux and `renamex_np(RENAME_EXCL)` on macOS. A target that appears between the recheck and rename, including a concurrently created empty directory, produces `OUTPUT_EXISTS` without replacing it; an unavailable primitive returns `PUBLISH_UNSUPPORTED`. There is no backup/swap path and no deletion or moving of any existing directory.
 - The manifest and `reports/checks.json` embed the binding, policy version, internal check records and gate; the manifest also records freeze source/dependencies, output digests, export/raw/readback reports, `preservation` statuses and explicit `losses`.
 
-Publication and binding failure codes: `OUTPUT_EXISTS`, `OUTPUT_OVERLAP`, `OUTPUT_BUSY`, `CHECKS_BLOCKED`, `DELIVERY_BINDING_MISMATCH`; all leave existing paths untouched.
+Publication and binding failure codes: `OUTPUT_EXISTS`, `OUTPUT_OVERLAP`, `OUTPUT_BUSY`, `CHECKS_BLOCKED`, `DELIVERY_BINDING_MISMATCH`, `PUBLISH_UNSUPPORTED`; all leave existing paths untouched.
 
 ## Independent raw verification and readback
 
@@ -225,7 +225,8 @@ Fixture: `METRIC` scene with `scale_length = 0.01`; one closed 8-vertex box of 4
 
 Failure and isolation results from the same test:
 
-- Delivering to the existing package, the existing fixture directory, its parent or an existing empty directory failed `OUTPUT_EXISTS` without modifying any directory or file. Delivering to a new subdirectory inside the source directory or `BK_HOME` failed `OUTPUT_OVERLAP` without creating it. The isolated guard fixture (base blend, external texture and hand-edited script) kept identical tree hash, entries and file bytes throughout.
+- Delivering to the existing package, the existing fixture directory, its parent or an existing empty directory failed `OUTPUT_EXISTS` without modifying any directory or file. Delivering to a final symlink failed `OUTPUT_EXISTS` with `details.symlink: true` and the link path unchanged, proving rejection before path resolution. Delivering to a new subdirectory inside the source directory or `BK_HOME` failed `OUTPUT_OVERLAP` without creating it. The isolated guard fixture (base blend, external texture and hand-edited script) kept identical tree hash, entries and file bytes throughout.
+- The no-replace publication helper refused an existing empty destination directory with `OUTPUT_EXISTS`, leaving the directory empty and the staging package intact; this closes the check-to-rename window that could otherwise replace a concurrently created empty directory.
 - Passing `--check-report` with a fabricated required pass record for a non-existent part failed as `USAGE_ERROR` exit 2 and created no output; no external report path is read.
 - A two-shell scene passed all web checks but failed `print.single_shell` with measured 2 shells; the new target was not created, diagnostics retained the bound failing record, and the old package stayed unchanged.
 - A pending intent returned `REQUEST_PENDING`; a wrong `--expect-sequence` returned `STALE_HEAD`; both left the target absent and the old package unchanged.
@@ -241,4 +242,4 @@ Run the regression test once the shared CLI wiring is present:
 BK=target/debug/bk BK_BA="$HOME/.local/share/baku/current/bin/ba" tests/delivery.sh
 ```
 
-Set `DELIVERY_KEEP=1` to keep the temporary fixture, packages and diagnostics directory.
+The test uses ImageMagick 7 `magick` when available and falls back to ImageMagick 6 `convert`; set `MAGICK` to override. Set `DELIVERY_KEEP=1` to keep the temporary fixture, packages and diagnostics directory.

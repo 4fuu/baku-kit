@@ -61,6 +61,23 @@ impl Severity {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CheckMeasurement {
+    pub measured: Value,
+    pub unit: String,
+    pub threshold: Value,
+}
+
+impl CheckMeasurement {
+    pub fn new(measured: Value, unit: impl Into<String>, threshold: Value) -> Self {
+        Self {
+            measured,
+            unit: unit.into(),
+            threshold,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckRecord {
     pub stage: String,
@@ -87,9 +104,7 @@ impl CheckRecord {
     pub fn required(
         stage: impl Into<String>,
         rule: impl Into<String>,
-        measured: Value,
-        unit: impl Into<String>,
-        threshold: Value,
+        measurement: CheckMeasurement,
         evidence: Value,
         passed: bool,
         message: impl Into<String>,
@@ -99,9 +114,9 @@ impl CheckRecord {
             rule: rule.into(),
             part: None,
             location: None,
-            measured: Some(measured),
-            unit: Some(unit.into()),
-            threshold: Some(threshold),
+            measured: Some(measurement.measured),
+            unit: Some(measurement.unit),
+            threshold: Some(measurement.threshold),
             evidence,
             status: if passed {
                 CheckStatus::Pass
@@ -202,7 +217,8 @@ pub fn evaluate_checks(
             &mut blocking,
             "delivery.binding",
             "invalid_binding",
-            "internal check binding is missing policy version, freeze digest or output digests".into(),
+            "internal check binding is missing policy version, freeze digest or output digests"
+                .into(),
         );
     }
     for record in records {
@@ -239,7 +255,10 @@ pub fn evaluate_checks(
                 &mut blocking,
                 &record.rule,
                 "unknown_rule",
-                format!("required rule '{}' is not an internal delivery rule", record.rule),
+                format!(
+                    "required rule '{}' is not an internal delivery rule",
+                    record.rule
+                ),
             );
             continue;
         }
@@ -290,7 +309,10 @@ pub fn evaluate_checks(
                     &mut blocking,
                     &record.rule,
                     "wrong_part",
-                    format!("rule '{}' references part '{}' outside the frozen scene", record.rule, part),
+                    format!(
+                        "rule '{}' references part '{}' outside the frozen scene",
+                        record.rule, part
+                    ),
                 );
             }
         }
@@ -317,7 +339,10 @@ pub fn evaluate_checks(
                 &mut blocking,
                 &record.rule,
                 "wrong_binding",
-                format!("rule '{}' evidence is bound to a different freeze or output", record.rule),
+                format!(
+                    "rule '{}' evidence is bound to a different freeze or output",
+                    record.rule
+                ),
             );
         }
         if evidence.len() <= 1 && !matches!(record.rule.as_str(), "delivery.binding") {
@@ -341,7 +366,10 @@ pub fn evaluate_checks(
             .filter(|r| &r.rule == rule && r.severity == Severity::Required)
             .collect();
         if required.is_empty() {
-            if !blocking.iter().any(|b| &b.rule == rule && b.status == "missing") {
+            if !blocking
+                .iter()
+                .any(|b| &b.rule == rule && b.status == "missing")
+            {
                 block(
                     &mut blocking,
                     rule,
@@ -349,15 +377,15 @@ pub fn evaluate_checks(
                     format!("required internal check '{rule}' is missing"),
                 );
             }
-        } else if !required.iter().any(|r| r.status == CheckStatus::Pass) {
-            if !blocking.iter().any(|b| &b.rule == rule) {
-                block(
-                    &mut blocking,
-                    rule,
-                    "not_passed",
-                    format!("required internal check '{rule}' has no pass record"),
-                );
-            }
+        } else if !required.iter().any(|r| r.status == CheckStatus::Pass)
+            && !blocking.iter().any(|b| &b.rule == rule)
+        {
+            block(
+                &mut blocking,
+                rule,
+                "not_passed",
+                format!("required internal check '{rule}' has no pass record"),
+            );
         }
     }
     counts.blocking = blocking.len();
@@ -429,7 +457,12 @@ mod tests {
         let ctx = context(&binding, &parts);
         let rules = vec!["r.ok".to_string(), "r.rule".to_string()];
         let missing = evaluate_checks(
-            &[track("r.ok", CheckStatus::Pass, Severity::Required, &binding)],
+            &[track(
+                "r.ok",
+                CheckStatus::Pass,
+                Severity::Required,
+                &binding,
+            )],
             &rules,
             &ctx,
         );
@@ -453,7 +486,12 @@ mod tests {
             &[
                 track("r.ok", CheckStatus::Pass, Severity::Required, &binding),
                 track("r.rule", CheckStatus::Pass, Severity::Required, &binding),
-                track("foreign.rule", CheckStatus::Pass, Severity::Required, &binding),
+                track(
+                    "foreign.rule",
+                    CheckStatus::Pass,
+                    Severity::Required,
+                    &binding,
+                ),
             ],
             &rules,
             &ctx,
@@ -469,7 +507,7 @@ mod tests {
         let ctx = context(&binding, &parts);
         let rules = vec!["r.ok".to_string()];
         let good = track("r.ok", CheckStatus::Pass, Severity::Required, &binding);
-        assert!(evaluate_checks(&[good.clone()], &rules, &ctx).passed);
+        assert!(evaluate_checks(std::slice::from_ref(&good), &rules, &ctx).passed);
 
         let wrong_part = good.clone().with_part("not-in-this-scene");
         let gate = evaluate_checks(&[wrong_part], &rules, &ctx);
@@ -493,13 +531,19 @@ mod tests {
         missing_measure.measured = None;
         let gate = evaluate_checks(&[missing_measure], &rules, &ctx);
         assert!(!gate.passed);
-        assert!(gate.blocking.iter().any(|b| b.status == "missing_measurement"));
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|b| b.status == "missing_measurement"));
 
         let mut thin_evidence = good;
         thin_evidence.evidence = json!({"binding": binding});
         let gate = evaluate_checks(&[thin_evidence], &rules, &ctx);
         assert!(!gate.passed);
-        assert!(gate.blocking.iter().any(|b| b.status == "insufficient_evidence"));
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|b| b.status == "insufficient_evidence"));
     }
 
     #[test]

@@ -14,9 +14,9 @@
 //!     self-contained freeze directory (source.blend, dependencies/, manifest)
 //!     and never overwrites an existing destination.
 //!   - `deliver(&Config, session, &DeliverRequest)` stages, verifies and
-//!     publishes a web GLB + print STL package to a new directory only. It
-//!     never overwrites, moves or deletes existing paths and retains
-//!     diagnostics on blocked or failed runs.
+//!     publishes a web GLB + print STL package to a new directory only using
+//!     a platform no-replace directory rename. It never overwrites, moves or
+//!     deletes existing paths and retains diagnostics on blocked or failed runs.
 //!   - `scripts/delivery.js` exposes inspect, relocate, verify, export_stl and
 //!     import_stl actions to Baku scripts.
 //!   - `evaluate_checks` with `CheckContext` implements the internal required
@@ -32,8 +32,8 @@ mod sha256;
 
 #[allow(unused_imports)]
 pub use checks::{
-    evaluate_checks, gate_json, CheckContext, CheckCounts, CheckRecord, CheckStatus, GateReport,
-    Severity, CHECK_SCHEMA, POLICY_VERSION, REQUIRED_RULES,
+    evaluate_checks, gate_json, CheckContext, CheckCounts, CheckMeasurement, CheckRecord,
+    CheckStatus, GateReport, Severity, CHECK_SCHEMA, POLICY_VERSION, REQUIRED_RULES,
 };
 #[allow(unused_imports)]
 pub use freeze::{freeze_scene, FreezePackage, FreezeRequest, FreezeSource, FREEZE_SCHEMA};

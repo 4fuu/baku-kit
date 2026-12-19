@@ -2,8 +2,9 @@
 # Phase 3 delivery regression test for Baku 0.7.5 and the bk delivery command.
 #
 # Requires the shared CLI wiring for `bk deliver` (see docs/delivery.md), the
-# pinned Baku runtime, jq, python3 and ImageMagick (magick). Set BK to the bk
-# executable when it is not on PATH and BK_BA to the pinned ba executable.
+# pinned Baku runtime, jq, python3 and ImageMagick 6 or 7 (`convert` or
+# `magick`). Set BK to the bk executable when it is not on PATH, BK_BA to the
+# pinned ba executable, or MAGICK to the ImageMagick executable.
 #
 # Covers: locked live freeze with pending/sequence/tip checks; explicit branch
 # and revision snapshots; external texture byte freezing and relocation;
@@ -13,13 +14,14 @@
 # reporting; bound internal required-check gating blocking skipped/failed,
 # missing, wrong-part and unbound records; new-directory-only publication that
 # preserves existing packages, protected source/dependency/script paths,
-# working directory and BK_HOME; concurrent same-target delivery, lock
-# timeout and pre-publish recheck; retained diagnostics; readback with
-# original source resources unavailable.
+# working directory and BK_HOME; final output symlink rejection, concurrent
+# same-target delivery, lock timeout and pre-publish recheck; retained
+# diagnostics; readback with original source resources unavailable.
 #
 # Environment:
 #   BK              bk executable (default: bk on PATH)
 #   BK_BA           path to the ba 0.7.5 executable
+#   MAGICK          ImageMagick executable (default: magick or convert)
 #   DELIVERY_KEEP   set to 1 to keep the temporary directory
 
 set -euo pipefail
@@ -35,7 +37,9 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "$1 is required"; }
 
 need jq
 need python3
-need magick
+MAGICK="${MAGICK:-$(command -v magick || command -v convert || true)}"
+[[ -n "$MAGICK" && -x "$MAGICK" ]] || fail "ImageMagick 6 or 7 (convert or magick) is required"
+export MAGICK
 command -v "$BK" >/dev/null 2>&1 || fail "bk executable not found: $BK (set BK)"
 if [[ -n "${BK_BA:-}" ]]; then
   BA="$BK_BA"
@@ -78,7 +82,7 @@ sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 # 1. Centimeter fixture: external texture, parent EMPTY, one closed shell.
 # ---------------------------------------------------------------------------
 log "1. Build centimeter textured single-shell live fixture"
-magick -size 8x8 gradient:'#ff8000-#205080' "$WORK/src/tex.png"
+"$MAGICK" -size 8x8 gradient:'#ff8000-#205080' "$WORK/src/tex.png"
 printf '// user hand-edited script sentinel\n' > "$WORK/src/hand.js"
 TEX_SHA=$(sha_of "$WORK/src/tex.png")
 HAND_SHA=$(sha_of "$WORK/src/hand.js")
@@ -324,6 +328,28 @@ jq -e '.error.code == "OUTPUT_EXISTS"' "$WORK/deliver-empty.json" >/dev/null \
   || fail "existing empty directory not refused"
 [[ -z "$(ls -A "$WORK/out/existing-empty")" ]] || fail "existing empty directory was modified"
 
+SYMLINK_VICTIM="$WORK/out/symlink-victim"
+mkdir -p "$SYMLINK_VICTIM"
+printf 'keep\n' > "$SYMLINK_VICTIM/keep.txt"
+SYMLINK_HASH=$(tree_hash "$SYMLINK_VICTIM")
+SYMLINK_OUTPUT="$WORK/out/symlink-target"
+ln -s "$SYMLINK_VICTIM" "$SYMLINK_OUTPUT"
+set +e
+"$BK" --session live --json deliver "$SYMLINK_OUTPUT" > "$WORK/deliver-symlink.json"
+SYMLINK_CODE=$?
+set -e
+[[ $SYMLINK_CODE -eq 5 ]] || fail "final output symlink exit code $SYMLINK_CODE"
+jq -e --arg output "$SYMLINK_OUTPUT" '
+  .ok == false and
+  .error.code == "OUTPUT_EXISTS" and
+  .error.details.symlink == true and
+  .error.details.output == $output
+' "$WORK/deliver-symlink.json" >/dev/null \
+  || fail "final output symlink not rejected before path resolution"
+[[ -L "$SYMLINK_OUTPUT" && "$(readlink "$SYMLINK_OUTPUT")" == "$SYMLINK_VICTIM" ]] \
+  || fail "final output symlink changed"
+[[ "$(tree_hash "$SYMLINK_VICTIM")" == "$SYMLINK_HASH" ]] || fail "final output symlink victim changed"
+
 for target in "$WORK/src/delivery-out" "$BK_HOME/delivery-out"; do
   set +e
   "$BK" --session live --json deliver "$target" > "$WORK/deliver-overlap.json"
@@ -450,7 +476,7 @@ jq -e '.error.code == "DEPENDENCY_BASE_UNAVAILABLE" and .error.details.raw == "/
 # 7. Packed snapshot: explicit branch and revision ignore drifted live scene.
 # ---------------------------------------------------------------------------
 log "7. Explicit branch/revision use committed packed snapshot while live drifts"
-magick -size 8x8 xc:'#ffcc30' "$WORK/src/packed.png"
+"$MAGICK" -size 8x8 xc:'#ffcc30' "$WORK/src/packed.png"
 bk_session packed session reset --width 64 --height 64 >/dev/null
 bk_session packed script - --params "{\"img\":\"$WORK/src/packed.png\"}" >/dev/null <<'JS'
 C.scene.unit_settings.system = "METRIC";
@@ -515,7 +541,7 @@ jq -e '.freeze.source.kind == "revision" and .freeze.source.tip == "rev-000001" 
 # 8. Missing and dirty external dependencies fail explicitly.
 # ---------------------------------------------------------------------------
 log "8. Missing and dirty external dependencies fail explicitly"
-magick -size 6x6 xc:'#3080ff' "$WORK/src/missing.png"
+"$MAGICK" -size 6x6 xc:'#3080ff' "$WORK/src/missing.png"
 bk_session missing session reset --width 64 --height 64 >/dev/null
 bk_session missing script - --params "{\"img\":\"$WORK/src/missing.png\"}" >/dev/null <<'JS'
 C.scene.unit_settings.system = "METRIC";
@@ -548,7 +574,7 @@ jq -e '.error.code == "DEPENDENCY_MISSING" and (.error.message | contains("missi
 [[ ! -e "$MISS_TARGET" ]] || fail "missing dependency failure created target"
 [[ "$(tree_hash "$PKG")" == "$GOOD_HASH" ]] || fail "missing dependency changed old output"
 
-magick -size 6x6 xc:'#30ff80' "$WORK/src/dirty.png"
+"$MAGICK" -size 6x6 xc:'#30ff80' "$WORK/src/dirty.png"
 DIRTY_SHA=$(sha_of "$WORK/src/dirty.png")
 bk_session dirty session reset --width 64 --height 64 >/dev/null
 bk_session dirty script - --params "{\"img\":\"$WORK/src/dirty.png\"}" >/dev/null <<'JS'
