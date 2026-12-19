@@ -3271,6 +3271,20 @@ async function bkRunNormal(rawParams) {
     projection.actual_hit_transmission.selected_set_matches_normal_bake =
       transmitSelectedObjects.length === normalSelectedObjects.length &&
       transmitSelectedObjects.every((name, index) => name === normalSelectedObjects[index]);
+    if (!projection.actual_hit_transmission.selected_set_matches_normal_bake) {
+      throw bkFail("SELECTION_SET_MISMATCH",
+        "normal bake selected object set differs from actual-hit transmission selection",
+        "Inspect selected object lists; refuse to bake or save output when the selected sets differ",
+        {
+          projection: projection,
+          binding_units: bindingUnits,
+          transmit_selected_set: transmitSelectedObjects.slice(),
+          normal_selected_set: normalSelectedObjects.slice(),
+          selected_set_matches_normal_bake: false,
+          baku_flags: bakeBaseParams,
+          target_uv: uvReport.report
+        });
+    }
     const hitParams = Object.assign({}, bakeBaseParams, { margin: 0 });
     let hitOperatorResult = null;
     try {
@@ -3325,18 +3339,54 @@ async function bkRunNormal(rawParams) {
     }
     const outputPostBake = bkValidateNewOutput(p.output, "post_bake");
     const encoded = new Float32Array(pixelCount * 4);
+    const strictEncoding = {
+      rule: "strict interior centers keep checked baked RGB even when final bake alpha <= 0.5; neutral is only for uncovered/dilated-excluded pixels outside strict centers",
+      checked_strict_centers: 0,
+      alpha_below_opaque_centers: 0,
+      encoded_recheck_mismatches: 0,
+      examples: [],
+      passed: false
+    };
     for (let i = 0; i < pixelCount; i++) {
       const idx = 4 * i;
-      if (linear[idx + 3] > 0.5) {
-        encoded[idx] = Math.min(1, Math.max(0, linear[idx]));
-        encoded[idx + 1] = Math.min(1, Math.max(0, linear[idx + 1]));
-        encoded[idx + 2] = Math.min(1, Math.max(0, linear[idx + 2]));
+      const strict = audit.predData.predValid[i] === 1;
+      const clampedR = Math.min(1, Math.max(0, linear[idx]));
+      const clampedG = Math.min(1, Math.max(0, linear[idx + 1]));
+      const clampedB = Math.min(1, Math.max(0, linear[idx + 2]));
+      if (strict || linear[idx + 3] > 0.5) {
+        encoded[idx] = clampedR;
+        encoded[idx + 1] = clampedG;
+        encoded[idx + 2] = clampedB;
       } else {
         encoded[idx] = 0.5;
         encoded[idx + 1] = 0.5;
         encoded[idx + 2] = 1.0;
       }
       encoded[idx + 3] = 1.0;
+      if (strict) {
+        strictEncoding.checked_strict_centers++;
+        if (linear[idx + 3] <= 0.5) strictEncoding.alpha_below_opaque_centers++;
+        if (encoded[idx] !== clampedR || encoded[idx + 1] !== clampedG || encoded[idx + 2] !== clampedB) {
+          strictEncoding.encoded_recheck_mismatches++;
+          if (strictEncoding.examples.length < BK_MAX_MISSING_SAMPLES) {
+            strictEncoding.examples.push({
+              pixel: [i % p.resolution, Math.floor(i / p.resolution)],
+              encoded_rgb: [encoded[idx], encoded[idx + 1], encoded[idx + 2]],
+              checked_clamped_rgb: [clampedR, clampedG, clampedB],
+              bake_alpha: linear[idx + 3]
+            });
+          }
+        }
+      }
+    }
+    strictEncoding.passed =
+      strictEncoding.checked_strict_centers === uvReport.report.coverage.totals.strict_center_pixels &&
+      strictEncoding.encoded_recheck_mismatches === 0;
+    if (!strictEncoding.passed) {
+      throw bkFail("NORMAL_NUMERIC_MISMATCH",
+        "final encoded pixel buffer overwrote checked strict interior normal RGB",
+        "Inspect strict_encoding; strict interior centers must keep their checked baked RGB regardless of bake alpha",
+        { strict_encoding: strictEncoding, actual_normal_check: normalVerify, projection: projection });
     }
     const outImg = D.images.new("BK_NormalEncoded", p.resolution, p.resolution, { alpha: true });
     outImg.colorspace_settings.name = "Non-Color";
@@ -3396,7 +3446,8 @@ async function bkRunNormal(rawParams) {
             bit_depth: 8,
             channels: "RGBA",
             alpha: "opaque 255",
-            background: "neutral (0.5,0.5,1.0,1.0) wherever final bake alpha <= 0.5",
+            background: "neutral (0.5,0.5,1.0,1.0) outside strict interior centers wherever final bake alpha <= 0.5; strict interior centers always encode checked baked RGB",
+            strict_interior_priority: strictEncoding,
             red: "0.5 + 0.5 * dot(N_world, T)",
             green: p.green_channel === "neg_y" ? "0.5 - 0.5 * dot(N_world, B)" : "0.5 + 0.5 * dot(N_world, B)",
             blue: "0.5 + 0.5 * dot(N_world, N_target_geometric)",

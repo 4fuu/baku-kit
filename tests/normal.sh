@@ -577,6 +577,9 @@ assert normal["normal_space"] == "TANGENT" and normal["green_channel"] == "pos_y
 assert "pos_y" in normal["green_axis_convention"] and "OpenGL" in normal["green_axis_convention"]
 assert normal["baku_flags"] == {"normal_space": "TANGENT", "normal_r": "POS_X", "normal_g": "POS_Y", "normal_b": "POS_Z"}
 assert normal["encoding"]["color_space"] == "Non-Color" and normal["encoding"]["transfer"].find("none") != -1
+sp = normal["encoding"]["strict_interior_priority"]
+assert sp["passed"] is True and sp["checked_strict_centers"] == 8568 and sp["encoded_recheck_mismatches"] == 0, sp
+assert sp["alpha_below_opaque_centers"] == 0 and "alpha <= 0.5" in normal["encoding"]["background"], sp
 assert "flat-shaded static target/source only" in normal["tangent_basis"]["note"]
 nv = normal["actual_normal_check"]
 assert nv["passed"] is True and nv["strict_interior_expected"] == nv["strict_interior_checked"] == 8568
