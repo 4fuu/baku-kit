@@ -6,9 +6,11 @@
 # local-region seam selection, unwrap on a new and existing layer (including
 # smart_project), fractional pixel-margin packing, independent absolute px/m and
 # world-area recomputation, exact double-island overlap versus adjacent touching
-# non-overlap, partial overlap, out-of-bounds reporting, metric scenes, shared
-# mesh copy-on-write with identity reassignment, save/reopen, pre-write failure
-# envelopes with zero scene changes, and post-write throw rollback.
+# non-overlap, partial overlap, out-of-bounds reporting, degenerate-UV and
+# zero-world-area blocking, 16K tiny overlap versus shared-edge control, all-island
+# density including beyond the 64-item cap, metric scenes, shared mesh copy-on-write
+# with identity reassignment, save/reopen, pre-write failure envelopes with zero
+# scene changes, and post-write throw rollback.
 #
 # Environment:
 #   BK_BA     path to Baku 0.7.5 ba executable
@@ -45,13 +47,14 @@ S_AUTHOR_REOPEN="bkuv-author-reopen-$$"
 S_SELECT="bkuv-select-$$"
 S_REPORT="bkuv-report-$$"
 S_METRIC="bkuv-metric-$$"
+S_DENSITY="bkuv-density-$$"
 S_SHARED="bkuv-shared-$$"
 S_SHARED_REOPEN="bkuv-shared-reopen-$$"
 S_VALID="bkuv-valid-$$"
 S_ROLL_THROW="bkuv-rollthrow-$$"
 S_ROLL_OP="bkuv-rollop-$$"
 S_ROLL_CAUGHT="bkuv-rollcaught-$$"
-SESSIONS="$S_AUTHOR $S_AUTHOR_REOPEN $S_SELECT $S_REPORT $S_METRIC $S_SHARED $S_SHARED_REOPEN $S_VALID $S_ROLL_THROW $S_ROLL_OP $S_ROLL_CAUGHT"
+SESSIONS="$S_AUTHOR $S_AUTHOR_REOPEN $S_SELECT $S_REPORT $S_METRIC $S_DENSITY $S_SHARED $S_SHARED_REOPEN $S_VALID $S_ROLL_THROW $S_ROLL_OP $S_ROLL_CAUGHT"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -503,9 +506,116 @@ for (let k = 0; k < 4; k++) {
   boundsLayer.data[k].uv.y = boundsUv[k][1];
 }
 addPart("OutOfBoundsPart", "fixture/oob", boundsMe);
+
+function trianglePairPart(name, id, verts, uv) {
+  const me = D.meshes.new(name + "Mesh");
+  me.from_pydata(verts, [], [[0, 1, 2], [3, 4, 5]]);
+  me.update();
+  const layer = me.uv_layers.new({ name: "UVMap" });
+  for (let i = 0; i < 6; i++) {
+    layer.data[i].uv.x = uv[i][0];
+    layer.data[i].uv.y = uv[i][1];
+  }
+  return addPart(name, id, me);
+}
+trianglePairPart(
+  "UvCollapsePart", "fixture/uv-collapse",
+  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1]],
+  [[0.1, 0.1], [0.4, 0.1], [0.1, 0.4], [0.7, 0.7], [0.7, 0.7], [0.7, 0.7]]
+);
+trianglePairPart(
+  "WorldCollinearPart", "fixture/world-collinear",
+  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 2], [1, 0, 2], [2, 0, 2]],
+  [[0.1, 0.1], [0.4, 0.1], [0.1, 0.4], [0.5, 0.5], [0.8, 0.5], [0.5, 0.8]]
+);
+const pixelStep = 6 / 16384;
+trianglePairPart(
+  "TinyOverlapPart", "fixture/tiny-overlap",
+  [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0], [3, 0, 0], [2, 1, 0]],
+  [
+    [0.25, 0.25], [0.25 + pixelStep, 0.25], [0.25, 0.25 + pixelStep],
+    [0.25, 0.25], [0.25 + pixelStep, 0.25], [0.25, 0.25 + pixelStep]
+  ]
+);
+const sharedEdgeMe = D.meshes.new("SharedEdgeMesh");
+sharedEdgeMe.from_pydata(
+  [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+  [],
+  [[0, 1, 2], [0, 2, 3]]
+);
+sharedEdgeMe.update();
+const sharedEdgeLayer = sharedEdgeMe.uv_layers.new({ name: "UVMap" });
+const seA = [0.25, 0.25];
+const seB = [0.25 + pixelStep, 0.25];
+const seC = [0.25 + pixelStep, 0.25 + pixelStep];
+const seD = [0.25, 0.25 + pixelStep];
+const sharedEdgeUv = [seA, seB, seC, seA, seC, seD];
+for (let i = 0; i < 6; i++) {
+  sharedEdgeLayer.data[i].uv.x = sharedEdgeUv[i][0];
+  sharedEdgeLayer.data[i].uv.y = sharedEdgeUv[i][1];
+}
+addPart("SharedEdgePart", "fixture/shared-edge", sharedEdgeMe);
+
 for (const other of C.scene.objects) other.select_set(false);
 overlap.select_set(true);
 C.view_layer.objects.active = overlap;
+C.view_layer.update();
+return { ok: true };
+JS
+
+cat > "$WORK/fixture_density.js" <<'JS'
+function addPart(name, id, mesh) {
+  const ob = D.objects.new(name, mesh);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  ob["bk_label"] = name;
+  return ob;
+}
+function assignQuadUv(layer, faceIndex, x, y, side) {
+  const corners = [[x, y], [x + side, y], [x + side, y + side], [x, y + side]];
+  for (let k = 0; k < 4; k++) {
+    layer.data[faceIndex * 4 + k].uv.x = corners[k][0];
+    layer.data[faceIndex * 4 + k].uv.y = corners[k][1];
+  }
+}
+const mixMe = D.meshes.new("DensityMixMesh");
+mixMe.from_pydata(
+  [
+    [0, 0, 0], [0.5, 0, 0], [0.5, 0.5, 0], [0, 0.5, 0],
+    [1, 0, 0], [1.5, 0, 0], [1.5, 0.5, 0], [1, 0.5, 0]
+  ],
+  [],
+  [[0, 1, 2, 3], [4, 5, 6, 7]]
+);
+mixMe.update();
+const mixLayer = mixMe.uv_layers.new({ name: "UVMap" });
+assignQuadUv(mixLayer, 0, 0.25, 0.25, 0.5);
+assignQuadUv(mixLayer, 1, 0.75, 0.75, 3 / 8192);
+addPart("DensityMixPart", "fixture/density-mix", mixMe);
+
+const truncMe = D.meshes.new("DensityTruncatedMesh");
+const truncVerts = [];
+const truncFaces = [];
+for (let i = 0; i < 65; i++) {
+  const col = i % 8;
+  const row = Math.floor(i / 8);
+  const x = col * 0.15;
+  const y = row * 0.15;
+  const base = truncVerts.length;
+  truncVerts.push([x, y, 0], [x + 0.1, y, 0], [x + 0.1, y + 0.1, 0], [x, y + 0.1, 0]);
+  truncFaces.push([base, base + 1, base + 2, base + 3]);
+}
+truncMe.from_pydata(truncVerts, [], truncFaces);
+truncMe.update();
+const truncLayer = truncMe.uv_layers.new({ name: "UVMap" });
+for (let i = 0; i < 65; i++) {
+  if (i < 64) {
+    assignQuadUv(truncLayer, i, 0.03 + (i % 8) * 0.11, 0.03 + Math.floor(i / 8) * 0.11, 0.1);
+  } else {
+    assignQuadUv(truncLayer, i, 0.95, 0.95, 0.1 * 6 / 8192);
+  }
+}
+addPart("DensityTruncatedPart", "fixture/density-truncated", truncMe);
 C.view_layer.update();
 return { ok: true };
 JS
@@ -609,6 +719,11 @@ save_blend "$S_AUTHOR" "$WORK/metric.blend"
 close_session "$S_AUTHOR"
 
 reset_session "$S_AUTHOR"
+run_script "$S_AUTHOR" "$WORK/fixture_density.js" '{}' "$WORK/fixture_density.json"
+save_blend "$S_AUTHOR" "$WORK/density.blend"
+close_session "$S_AUTHOR"
+
+reset_session "$S_AUTHOR"
 run_script "$S_AUTHOR" "$WORK/fixture_validation.js" '{}' "$WORK/fixture_validation.json"
 save_blend "$S_AUTHOR" "$WORK/validation.blend"
 close_session "$S_AUTHOR"
@@ -633,8 +748,9 @@ run_probe "$S_AUTHOR" "$WORK/author_after_unwrap.json"
 run_uv "$S_AUTHOR" '{"op":"pack","part":"fixture/author","resolution":256,"margin_px":16}' "$WORK/author_pack.json"
 run_probe "$S_AUTHOR" "$WORK/author_after_pack.json"
 PACK_PX=$(jq -r '.report.px_per_m' "$WORK/author_pack.json.result")
-PASS_PX=$(python3 -c 'import sys; print(float(sys.argv[1]) * 0.99)' "$PACK_PX")
-FAIL_PX=$(python3 -c 'import sys; print(float(sys.argv[1]) * 1.01)' "$PACK_PX")
+PACK_MIN=$(jq -r '.report.islands.min_px_per_m' "$WORK/author_pack.json.result")
+PASS_PX=$(python3 -c 'import sys; print(min(float(sys.argv[1]), float(sys.argv[2])) * 0.99)' "$PACK_PX" "$PACK_MIN")
+FAIL_PX=$(python3 -c 'import sys; print(min(float(sys.argv[1]), float(sys.argv[2])) * 1.01)' "$PACK_PX" "$PACK_MIN")
 run_uv "$S_AUTHOR" "$(printf '{"op":"report","part":"fixture/author","resolution":256,"min_margin_px":16,"min_px_per_m":%s}' "$PASS_PX")" "$WORK/author_report_thresh.json"
 run_uv "$S_AUTHOR" "$(printf '{"op":"report","part":"fixture/author","resolution":256,"min_margin_px":17,"min_px_per_m":%s}' "$FAIL_PX")" "$WORK/author_report_failthresh.json"
 save_blend "$S_AUTHOR" "$WORK/author_done.blend"
@@ -736,7 +852,10 @@ assert ur["overlap"]["island_pair_count"] == 0 and ur["overlap"]["total_area_uv"
 assert ur["out_of_bounds"]["face_count"] == 0 and ur["out_of_bounds"]["loop_count"] == 0
 assert ur["bounds"]["min"][0] >= -1e-6 and ur["bounds"]["min"][1] >= -1e-6
 assert ur["bounds"]["max"][0] <= 1 + 1e-6 and ur["bounds"]["max"][1] <= 1 + 1e-6
-assert ur["triangles"] == {"total": 12, "degenerate_uv": 0, "zero_world_area": 0}
+assert ur["triangles"] == {
+    "total": 12, "degenerate_uv": 0, "degenerate_uv_faces": [],
+    "zero_world_area": 0, "zero_world_area_faces": []
+}
 assert ur["margin"]["border_px"] >= -0.01 and ur["margin"]["min_px"] >= -0.01
 assert ur["checks"]["in_bounds"] is True and ur["checks"]["no_overlap"] is True
 assert ur["checks"]["margin_ok"] is True and ur["checks"]["density_ok"] is True
@@ -792,7 +911,9 @@ assert thr_fail["report"]["checks"]["margin_ok"] is False
 assert thr_fail["report"]["checks"]["density_ok"] is False
 assert thr_fail["report"]["checks"]["all_ok"] is False
 assert thr_fail["report"]["checks"]["thresholds"]["min_margin_px"] == 17.0
-assert near(thr_fail["report"]["checks"]["thresholds"]["min_px_per_m"], float(load(os.path.join(w, "author_pack.json.result"))["report"]["px_per_m"]) * 1.01, 1e-12)
+pack_report = load(os.path.join(w, "author_pack.json.result"))["report"]
+expected_fail_px = min(pack_report["px_per_m"], pack_report["islands"]["min_px_per_m"]) * 1.01
+assert near(thr_fail["report"]["checks"]["thresholds"]["min_px_per_m"], expected_fail_px, 1e-12)
 
 reopened = load(os.path.join(w, "author_reopen.json"))
 assert near_tree(reopened, after_pack, 1e-6), "save/reopen changed the author scene"
@@ -971,6 +1092,10 @@ run_uv "$S_REPORT" '{"op":"report","part":"fixture/gap","resolution":200,"min_ma
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/gap","resolution":200,"min_margin_px":11}' "$WORK/rep_gap_fail.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/partial","resolution":100}' "$WORK/rep_partial.json"
 run_uv "$S_REPORT" '{"op":"report","part":"fixture/oob","resolution":200}' "$WORK/rep_oob.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/uv-collapse","resolution":1024}' "$WORK/rep_uv_collapse.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/world-collinear","resolution":1024}' "$WORK/rep_world_collinear.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/tiny-overlap","resolution":16384}' "$WORK/rep_tiny_overlap.json"
+run_uv "$S_REPORT" '{"op":"report","part":"fixture/shared-edge","resolution":16384}' "$WORK/rep_shared_edge.json"
 run_probe "$S_REPORT" "$WORK/rep_after.json"
 close_session "$S_REPORT"
 
@@ -1020,6 +1145,7 @@ assert o["margin"]["island_gap_px"] == 0 and o["margin"]["min_px"] == 0
 assert o["out_of_bounds"]["face_count"] == 0 and o["out_of_bounds"]["loop_count"] == 0
 assert o["checks"]["in_bounds"] is True and o["checks"]["no_overlap"] is False
 assert o["checks"]["margin_ok"] is True and o["checks"]["density_ok"] is True
+assert o["checks"]["no_degenerate_uv"] is True and o["checks"]["no_zero_world_area"] is True
 assert o["checks"]["all_ok"] is False
 
 adj = report_of("rep_adjacent")
@@ -1086,7 +1212,87 @@ assert oob["out_of_bounds"]["tolerance_uv"] == 1e-6
 assert oob["checks"]["in_bounds"] is False and oob["checks"]["no_overlap"] is True
 assert oob["checks"]["margin_ok"] is False and oob["checks"]["density_ok"] is True
 assert oob["checks"]["all_ok"] is False
-print("ok: exact overlap, adjacent touch, measured gap, partial overlap and out-of-bounds reports")
+
+collapse = report_of("rep_uv_collapse")["report"]
+assert collapse["triangles"]["total"] == 2
+assert collapse["triangles"]["degenerate_uv"] == 1
+assert collapse["triangles"]["degenerate_uv_faces"] == [1]
+assert collapse["triangles"]["zero_world_area"] == 0
+assert collapse["triangles"]["zero_world_area_faces"] == []
+assert collapse["islands"]["count"] == 2
+assert collapse["islands"]["items"][1]["uv_area"] == 0
+assert collapse["islands"]["items"][1]["px_per_m"] == 0
+assert collapse["islands"]["min_px_per_m"] == 0
+assert collapse["overlap"]["pair_count"] == 0
+assert collapse["checks"]["in_bounds"] is True and collapse["checks"]["no_overlap"] is True
+assert collapse["checks"]["no_degenerate_uv"] is False
+assert collapse["checks"]["no_zero_world_area"] is True
+assert collapse["checks"]["margin_ok"] is True and collapse["checks"]["density_ok"] is True
+assert collapse["checks"]["all_ok"] is False
+
+collinear = report_of("rep_world_collinear")["report"]
+assert collinear["triangles"]["total"] == 2
+assert collinear["triangles"]["zero_world_area"] == 1
+assert collinear["triangles"]["zero_world_area_faces"] == [1]
+assert collinear["triangles"]["degenerate_uv"] == 0
+assert collinear["triangles"]["degenerate_uv_faces"] == []
+assert near(collinear["world_area_m2"], 0.5, 1e-4)
+assert near(collinear["uv_area"], 0.09, 1e-4)
+assert collinear["islands"]["count"] == 2
+assert collinear["islands"]["items"][1]["world_area_m2"] == 0
+assert collinear["islands"]["items"][1]["px_per_m"] == 0
+assert collinear["islands"]["min_px_per_m"] == 0
+assert collinear["overlap"]["pair_count"] == 0
+assert collinear["checks"]["no_degenerate_uv"] is True
+assert collinear["checks"]["no_zero_world_area"] is False
+assert collinear["checks"]["all_ok"] is False
+
+tiny = report_of("rep_tiny_overlap")["report"]
+assert tiny["resolution"] == 16384
+R16 = 16384
+small_area_uv = 0.5 * (6.0 / R16) ** 2
+assert near(tiny["world_area_m2"], 1.0, 1e-4)
+assert near(tiny["uv_area"], 2.0 * small_area_uv, 1e-4), (tiny["uv_area"], 2.0 * small_area_uv)
+assert near(tiny["px_per_m"], 6.0, 1e-4), tiny["px_per_m"]
+assert tiny["islands"]["count"] == 2
+assert tiny["overlap"]["pair_count"] == 1
+assert tiny["overlap"]["face_count"] == 2
+assert tiny["overlap"]["island_pair_count"] == 1
+assert near(tiny["overlap"]["total_area_uv"], small_area_uv, 1e-4)
+assert near(tiny["overlap"]["total_area_px"], 18.0, 1e-4), tiny["overlap"]
+assert near(tiny["overlap"]["max_area_uv"], small_area_uv, 1e-4)
+assert tiny["overlap"]["tolerance_area_uv"] == 1e-14
+assert tiny["overlap"]["relative_tolerance"] == 1e-4
+assert len(tiny["overlap"]["samples"]) == 1
+assert near(tiny["overlap"]["samples"][0]["area_px"], 18.0, 1e-4)
+assert tiny["out_of_bounds"]["face_count"] == 0
+assert tiny["triangles"]["degenerate_uv"] == 0 and tiny["triangles"]["zero_world_area"] == 0
+assert tiny["checks"]["in_bounds"] is True
+assert tiny["checks"]["no_overlap"] is False
+assert tiny["checks"]["no_degenerate_uv"] is True and tiny["checks"]["no_zero_world_area"] is True
+assert tiny["checks"]["all_ok"] is False
+
+shared_control = report_of("rep_shared_edge")["report"]
+assert shared_control["resolution"] == 16384
+assert shared_control["islands"]["count"] == 1
+assert shared_control["islands"]["truncated"] is False
+assert near(shared_control["world_area_m2"], 1.0, 1e-4)
+assert near(shared_control["uv_area"], 2.0 * small_area_uv, 1e-4)
+assert near(shared_control["px_per_m"], 6.0, 1e-4)
+assert shared_control["overlap"]["pair_count"] == 0
+assert shared_control["overlap"]["face_count"] == 0
+assert shared_control["overlap"]["island_pair_count"] == 0
+assert shared_control["overlap"]["total_area_uv"] == 0
+assert shared_control["overlap"]["total_area_px"] == 0
+assert shared_control["overlap"]["samples"] == []
+assert shared_control["triangles"]["degenerate_uv"] == 0
+assert shared_control["triangles"]["zero_world_area"] == 0
+assert shared_control["checks"]["in_bounds"] is True
+assert shared_control["checks"]["no_overlap"] is True
+assert shared_control["checks"]["no_degenerate_uv"] is True
+assert shared_control["checks"]["no_zero_world_area"] is True
+assert shared_control["checks"]["all_ok"] is True
+print("ok: exact overlap, adjacent touch, measured gap, partial overlap, out-of-bounds, degenerate blocking and 16K 6px overlap/shared-edge controls")
 PY
 
 # ---------------------------------------------------------------------------
@@ -1104,6 +1310,14 @@ run_uv "$S_METRIC" "$(printf '{"op":"report","part":"fixture/metric","resolution
 run_uv "$S_METRIC" "$(printf '{"op":"report","part":"fixture/metric","resolution":512,"min_margin_px":1,"min_px_per_m":%s}' "$METRIC_FAIL")" "$WORK/metric_fail.json"
 run_probe "$S_METRIC" "$WORK/metric_after.json"
 close_session "$S_METRIC"
+open_existing "$S_DENSITY" "$WORK/density.blend"
+run_probe "$S_DENSITY" "$WORK/density_before.json"
+run_uv "$S_DENSITY" '{"op":"report","part":"fixture/density-mix","resolution":8192}' "$WORK/density_mix.json"
+run_uv "$S_DENSITY" '{"op":"report","part":"fixture/density-mix","resolution":8192,"min_px_per_m":1000}' "$WORK/density_mix_1000.json"
+run_uv "$S_DENSITY" '{"op":"report","part":"fixture/density-truncated","resolution":8192}' "$WORK/density_trunc.json"
+run_uv "$S_DENSITY" '{"op":"report","part":"fixture/density-truncated","resolution":8192,"min_px_per_m":1000}' "$WORK/density_trunc_1000.json"
+run_probe "$S_DENSITY" "$WORK/density_after.json"
+close_session "$S_DENSITY"
 
 python3 - "$WORK" <<'PY'
 import sys
@@ -1146,7 +1360,66 @@ assert f["report"]["checks"]["margin_ok"] is False
 assert f["report"]["checks"]["density_ok"] is False
 assert f["report"]["checks"]["in_bounds"] is True and f["report"]["checks"]["no_overlap"] is True
 assert f["report"]["checks"]["all_ok"] is False
-print("ok: metric scale conversion and absolute px/m at 512/1024 plus thresholds")
+
+d_before = load(os.path.join(w, "density_before.json"))
+d_after = load(os.path.join(w, "density_after.json"))
+assert d_before == d_after, "density reports modified the scene"
+mix = res("density_mix")["report"]
+expected_mix_px = math.sqrt((8192.0 ** 2 + 6.0 ** 2) / 2.0)
+assert near(mix["world_area_m2"], 0.5, 1e-6)
+assert near(mix["uv_area"], 0.25 + (3.0 / 8192.0) ** 2, 1e-6)
+assert near(mix["px_per_m"], expected_mix_px, 1e-6), (mix["px_per_m"], expected_mix_px)
+assert near(expected_mix_px, 5792.62, 1e-2)
+assert mix["islands"]["count"] == 2 and mix["islands"]["truncated"] is False
+assert len(mix["islands"]["items"]) == 2
+assert near(mix["islands"]["items"][0]["px_per_m"], 8192.0, 1e-4)
+assert near(mix["islands"]["items"][1]["px_per_m"], 6.0, 1e-4)
+assert near(mix["islands"]["min_px_per_m"], 6.0, 1e-4)
+assert near(mix["islands"]["max_px_per_m"], 8192.0, 1e-4)
+assert mix["checks"]["density_rms_ok"] is True
+assert mix["checks"]["density_min_island_ok"] is True
+assert mix["checks"]["density_ok"] is True and mix["checks"]["all_ok"] is True
+
+mix_1000 = res("density_mix_1000")
+assert mix_1000["ok"] is True and mix_1000["read_only"] is True and mix_1000["changed"] is False
+m = mix_1000["report"]
+assert near(m["px_per_m"], expected_mix_px, 1e-6)
+assert near(m["islands"]["min_px_per_m"], 6.0, 1e-4)
+assert m["checks"]["thresholds"] == {"min_margin_px": 0.0, "min_px_per_m": 1000.0}
+assert m["checks"]["in_bounds"] is True and m["checks"]["no_overlap"] is True
+assert m["checks"]["no_degenerate_uv"] is True and m["checks"]["no_zero_world_area"] is True
+assert m["checks"]["density_rms_ok"] is True
+assert m["checks"]["density_min_island_ok"] is False
+assert m["checks"]["density_ok"] is False
+assert m["checks"]["all_ok"] is False
+
+trunc = res("density_trunc")["report"]
+expected_trunc_px = math.sqrt((64.0 * 8192.0 ** 2 + 6.0 ** 2) / 65.0)
+assert trunc["islands"]["count"] == 65
+assert trunc["islands"]["truncated"] is True
+assert len(trunc["islands"]["items"]) == 64
+assert all(item["px_per_m"] > 8000.0 for item in trunc["islands"]["items"])
+assert near(trunc["islands"]["min_px_per_m"], 6.0, 5e-3), trunc["islands"]["min_px_per_m"]
+assert trunc["islands"]["min_px_per_m"] < 10.0
+assert near(trunc["islands"]["max_px_per_m"], 8192.0, 5e-3)
+assert near(trunc["px_per_m"], expected_trunc_px, 5e-4), (trunc["px_per_m"], expected_trunc_px)
+assert trunc["overlap"]["pair_count"] == 0
+assert trunc["checks"]["in_bounds"] is True and trunc["checks"]["no_overlap"] is True
+assert trunc["checks"]["no_degenerate_uv"] is True and trunc["checks"]["no_zero_world_area"] is True
+assert trunc["checks"]["density_rms_ok"] is True
+assert trunc["checks"]["density_min_island_ok"] is True
+assert trunc["checks"]["density_ok"] is True and trunc["checks"]["all_ok"] is True
+
+trunc_1000 = res("density_trunc_1000")["report"]
+assert trunc_1000["islands"]["count"] == 65 and trunc_1000["islands"]["truncated"] is True
+assert trunc_1000["islands"]["min_px_per_m"] < 10.0
+assert near(trunc_1000["px_per_m"], expected_trunc_px, 5e-4)
+assert trunc_1000["checks"]["thresholds"]["min_px_per_m"] == 1000.0
+assert trunc_1000["checks"]["density_rms_ok"] is True
+assert trunc_1000["checks"]["density_min_island_ok"] is False
+assert trunc_1000["checks"]["density_ok"] is False
+assert trunc_1000["checks"]["all_ok"] is False
+print("ok: metric scale conversion, absolute px/m, 8192/6 all-island density and truncated-island checks")
 PY
 
 # ---------------------------------------------------------------------------

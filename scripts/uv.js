@@ -44,7 +44,8 @@ const BK_EPSILON = 1e-12;
 const BK_WORLD_EPSILON = 1e-12;
 const BK_UV_BOUNDS_EPS = 1e-6;
 const BK_UV_AREA_EPS = 1e-14;
-const BK_OVERLAP_AREA_EPS = 1e-7;
+const BK_OVERLAP_AREA_FLOOR = 1e-14;
+const BK_OVERLAP_REL_EPS = 1e-4;
 const BK_ISLAND_UV_TOL = 1e-5;
 const bkFloat32Scratch = new Float32Array(1);
 
@@ -981,7 +982,7 @@ function bkTriangleOverlapArea(ta, tb) {
     sum += p0[0] * p1[1] - p1[0] * p0[1];
   }
   const area = Math.abs(sum) * 0.5;
-  return bkIsFiniteNumber(area) && area > BK_OVERLAP_AREA_EPS ? area : 0;
+  return bkIsFiniteNumber(area) && area > BK_OVERLAP_AREA_FLOOR ? area : 0;
 }
 
 function bkOrient2D(ax, ay, bx, by, cx, cy) {
@@ -1094,6 +1095,8 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
   let uvArea = 0;
   let degUv = 0;
   let zeroWorld = 0;
+  const degUvFaces = new Set();
+  const zeroWorldFaces = new Set();
   for (let ti = 0; ti < ntri; ti++) {
     const l0 = triLoops[3 * ti], l1 = triLoops[3 * ti + 1], l2 = triLoops[3 * ti + 2];
     const poly = triPoly[ti];
@@ -1134,8 +1137,14 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
     tris[ti] = rec;
     worldArea += wA;
     uvArea += uvA;
-    if (uvA <= BK_UV_AREA_EPS) degUv++;
-    if (wA <= BK_WORLD_AREA_EPS) zeroWorld++;
+    if (uvA <= BK_UV_AREA_EPS) {
+      degUv++;
+      if (poly >= 0) degUvFaces.add(poly);
+    }
+    if (wA <= BK_WORLD_AREA_EPS) {
+      zeroWorld++;
+      if (poly >= 0) zeroWorldFaces.add(poly);
+    }
   }
   const pxPerM = uvArea > 0 && worldArea > 0
     ? R * Math.sqrt(uvArea / worldArea)
@@ -1231,12 +1240,23 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
     segs.push([tr.u2, tr.v2, tr.u0, tr.v0]);
   }
   const islandItems = [];
-  const itemLimit = Math.min(islandCount, BK_MAX_ISLAND_ITEMS);
-  for (let i = 0; i < itemLimit; i++) {
+  let islandMinDensity = Infinity;
+  let islandMaxDensity = -Infinity;
+  for (let i = 0; i < islandCount; i++) {
     const isl = islands[i];
     const density = isl.worldArea > 0 && isl.uvArea > 0
       ? R * Math.sqrt(isl.uvArea / isl.worldArea)
       : 0;
+    isl.density = density;
+    if (density < islandMinDensity) islandMinDensity = density;
+    if (density > islandMaxDensity) islandMaxDensity = density;
+  }
+  const islandMinPxPerM = islandCount > 0 && bkIsFiniteNumber(islandMinDensity) ? islandMinDensity : 0;
+  const islandMaxPxPerM = islandCount > 0 && bkIsFiniteNumber(islandMaxDensity) ? islandMaxDensity : 0;
+  const itemLimit = Math.min(islandCount, BK_MAX_ISLAND_ITEMS);
+  for (let i = 0; i < itemLimit; i++) {
+    const isl = islands[i];
+    const density = isl.density;
     const bminU = bkIsFiniteNumber(isl.minU) ? isl.minU : 0;
     const bmaxU = bkIsFiniteNumber(isl.maxU) ? isl.maxU : 0;
     const bminV = bkIsFiniteNumber(isl.minV) ? isl.minV : 0;
@@ -1330,7 +1350,7 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
   const candidates = [];
   for (let ti = 0; ti < ntri; ti++) {
     const tr = tris[ti];
-    if (tr !== null && tr.ua > BK_OVERLAP_AREA_EPS) candidates.push(ti);
+    if (tr !== null && tr.ua > BK_UV_AREA_EPS) candidates.push(ti);
   }
   candidates.sort((a, b) => (tris[a].minU - tris[b].minU) || (a - b));
   let overlapPairs = 0;
@@ -1346,8 +1366,12 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       if (tb.minU >= ta.maxU - 1e-12) break;
       if (tb.maxU <= ta.minU + 1e-12) continue;
       if (tb.minV >= ta.maxV - 1e-12 || tb.maxV <= ta.minV + 1e-12) continue;
+      const overlapThreshold = Math.max(
+        BK_OVERLAP_AREA_FLOOR,
+        BK_OVERLAP_REL_EPS * Math.min(ta.ua, tb.ua)
+      );
       const area = bkTriangleOverlapArea(ta, tb);
-      if (area > BK_OVERLAP_AREA_EPS) {
+      if (area > overlapThreshold) {
         overlapPairs++;
         overlapTotalArea += area;
         if (area > maxOverlapArea) maxOverlapArea = area;
@@ -1383,8 +1407,12 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
   const marginTolPx = Math.max(0.01, BK_UV_BOUNDS_EPS * R);
   const inBounds = oobFaces.size === 0;
   const noOverlap = overlapPairs === 0;
+  const noDegenerateUv = degUv === 0;
+  const noZeroWorldArea = zeroWorld === 0;
   const marginOk = marginMinPx >= minMarginPx - marginTolPx;
-  const densityOk = uvArea > 0 && worldArea > 0 && pxPerM >= minPxPerM - 1e-9;
+  const densityRmsOk = uvArea > 0 && worldArea > 0 && pxPerM >= minPxPerM - 1e-9;
+  const densityMinIslandOk = islandCount > 0 && islandMinPxPerM >= minPxPerM - 1e-9;
+  const densityOk = densityRmsOk && densityMinIslandOk;
   return {
     uv_layer: layerName,
     uv_layers: bkUvLayerNames(me),
@@ -1410,11 +1438,15 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
     triangles: {
       total: ntri,
       degenerate_uv: degUv,
-      zero_world_area: zeroWorld
+      degenerate_uv_faces: Array.from(degUvFaces).sort((a, b) => a - b),
+      zero_world_area: zeroWorld,
+      zero_world_area_faces: Array.from(zeroWorldFaces).sort((a, b) => a - b)
     },
     islands: {
       count: islandCount,
       truncated: islandCount > BK_MAX_ISLAND_ITEMS,
+      min_px_per_m: bkClean(islandMinPxPerM),
+      max_px_per_m: bkClean(islandMaxPxPerM),
       items: islandItems
     },
     margin: {
@@ -1441,15 +1473,20 @@ function bkBuildUvReport(target, layerName, resolution, thresholds) {
       total_area_uv: bkClean(overlapTotalArea),
       total_area_px: bkClean(overlapTotalArea * R * R),
       max_area_uv: bkClean(maxOverlapArea),
-      tolerance_area_uv: BK_OVERLAP_AREA_EPS,
+      tolerance_area_uv: BK_OVERLAP_AREA_FLOOR,
+      relative_tolerance: BK_OVERLAP_REL_EPS,
       samples: overlapSamples
     },
     checks: {
       in_bounds: inBounds,
       no_overlap: noOverlap,
+      no_degenerate_uv: noDegenerateUv,
+      no_zero_world_area: noZeroWorldArea,
       margin_ok: marginOk,
+      density_rms_ok: densityRmsOk,
+      density_min_island_ok: densityMinIslandOk,
       density_ok: densityOk,
-      all_ok: inBounds && noOverlap && marginOk && densityOk,
+      all_ok: inBounds && noOverlap && marginOk && densityOk && noDegenerateUv && noZeroWorldArea,
       thresholds: {
         min_margin_px: bkClean(minMarginPx),
         min_px_per_m: bkClean(minPxPerM)
