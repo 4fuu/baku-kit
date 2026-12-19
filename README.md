@@ -2,7 +2,7 @@
 
 Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. You can generate a chair, edit individual parts and compare variants against a reference image or each other. The CLI embeds the modeling scripts and a prebuilt TypeScript and Three.js viewer. You don't need Node.js to install or use it.
 
-**Status: early Phase 1 implementation.** The CLI and workflow below work with the pinned Baku 0.7.5 runtime. Features planned for later phases, including code generation, are tracked in [ROADMAP.md](ROADMAP.md) and are not part of this CLI yet.
+**Status: Phase 1 chair workflow verified on Linux x64.** The CLI uses the pinned Baku 0.7.5 runtime. See the [roadmap](ROADMAP.md) for later phases, including code generation.
 
 ## What you can do now
 
@@ -54,7 +54,7 @@ The inspected scene reports `complete: true`, 12 parts, and dimensions measuring
 
 ## Current limitations
 
-- This is a Phase 1 subset. It includes one chair generator and base-mesh edits on parts with unique string `bk_id` values. It does not generate replayable scripts yet.
+- The CLI includes one chair generator and base-mesh edits on parts with unique string `bk_id` values. It does not generate replayable scripts yet.
 - Native scripts, snapshot restores, and direct Baku calls bypass history. `bk sync` records the resulting live scene as a non-replayable revision (`recorded: false`). Baku Kit history is stored per named session under `BK_HOME/scenes/<session>` and is not stored inside saved `.blend` files.
 - Selection and editing use base-mesh geometry, and several edits have explicit guards (for example, bevel requires a uniform, unsheared transform, mirror rejects meshes carrying data it cannot rebuild, and booleans act on whole parts). See [docs/modeling.md](docs/modeling.md#current-limitations) for the full list.
 - `bk export` handles static `MESH` and `EMPTY` objects in the active scene; procedural shader graphs and unsupported object types do not pass through GLB unchanged. `bk import` expects `.glb`.

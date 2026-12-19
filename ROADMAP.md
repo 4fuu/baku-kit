@@ -41,11 +41,11 @@ Baku Kit will not call external AI providers, manage their credentials, run an i
 
 ### Keep parts editable across operations
 
-- [ ] Create, open and save `.blend` scenes. Import and export GLB. Manage units, origins, transforms, hierarchy, dimensions and bounding boxes. Assign stable part IDs and allow manual labels on imports.
-- [ ] Generate a chair from seat width, seat height, backrest angle and leg style. Retain part relationships, material slots and parameters. Include wood, metal and solid-color presets.
-- [ ] Preview selections by part, region, normal, edge angle or connectivity. Transform, bevel, extrude, mirror and apply booleans. Allow native scripts in the same scene and check part references after edits.
-- [ ] Snapshot before destructive edits. Show differences and restore previous states. Rebuild in a copy by default when regeneration could overwrite freeform edits.
-- [ ] Record successful, supported Baku Kit construction steps with their parameters, inputs, part references and branch. Exclude abandoned branches, undone steps, failed attempts and inspection calls from code generation.
+- [x] Create, open and save `.blend` scenes. Import and export GLB. Manage units, origins, transforms, hierarchy, dimensions and bounding boxes. Assign stable part IDs and allow manual labels on imports.
+- [x] Generate a chair from seat width, seat height, backrest angle and leg style. Retain part relationships, material slots and parameters. Include wood, metal and solid-color presets.
+- [x] Preview selections by part, region, normal, edge angle or connectivity. Transform, bevel, extrude, mirror and apply booleans. Allow native scripts in the same scene and check part references after edits.
+- [x] Snapshot before destructive edits. Show differences and restore previous states. Rebuild in a copy by default when regeneration could overwrite freeform edits.
+- [x] Record successful, supported Baku Kit construction steps with their parameters, inputs, part references and branch. Keep abandoned branches, undone steps, failed attempts and inspection calls out of the active recipe history used for Phase 2 code generation.
 
 ### Compare references and alternatives without exporting first
 
@@ -61,11 +61,13 @@ Baku Kit will not call external AI providers, manage their credentials, run an i
 
 ### Show the same scene to the user and the agent
 
-- [ ] Produce orthographic and isometric views, contact sheets, close-ups and wireframes. Report dimensions, triangle counts, suspect normals, degenerate faces and non-manifold geometry by location.
-- [ ] Start the viewer with one command such as `bk viewer --port 7400`. Serve the page and updates on one loopback port by default. Use platform port forwarding in a sandbox. Closing the page must leave the modeling session running.
-- [ ] Support orbit, pan, zoom, part focus, hierarchy, dimensions, wireframe and live updates. Display the scene revision, flag stale frames and reconnect after interruptions. Reuse CLI comparison settings for reference overlays and variant review. Add part ID copying and timeline controls as the editing and animation tools mature.
+- [x] Produce orthographic and isometric views, contact sheets, close-ups and wireframes. Report dimensions, triangle counts, suspect normals, degenerate faces and non-manifold geometry by location.
+- [x] Start the viewer with `bk viewer --port 7400`. Serve the page and updates on one loopback port by default. Use platform port forwarding in a sandbox. Closing the page must leave the modeling session running.
+- [x] Support orbit, pan, zoom, part focus, ID copying, hierarchy, dimensions, wireframe and refresh after edits. Display the scene revision, flag stale frames and reconnect after interruptions. Reuse CLI comparison settings for reference overlays and variant review. Timeline controls belong with Phase 4 animation.
 
 **Acceptance:** Build a chair from a side reference. Change the backrest without moving the legs. Compare two seat widths at the same scale, watch the viewer update, roll back, reopen and reimport the exported GLB. Verify dimensions at each step.
+
+See the [review walkthrough](docs/review.md) and [CLI regression test](tests/workflow.py). The Linux CPU check used a rendered side reference. In Chromium with software WebGL, the viewer matched `bk inspect` before and after rollback. At 200 pixels per meter, the 40 cm and 50 cm variants measured 80 and 100 pixels across.
 
 ## Phase 2: Modeling and code generation
 
