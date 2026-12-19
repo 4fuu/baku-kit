@@ -508,6 +508,28 @@ function bkValidateModifiers(target, partId) {
   return modifiers;
 }
 
+function bkValidateNoShapeKeys(target, partId) {
+  let shapeKeys = null;
+  try { shapeKeys = target.data.shape_keys; } catch (err) { shapeKeys = null; }
+  if (shapeKeys === null || shapeKeys === undefined) {
+    return { count: 0, key_blocks: [] };
+  }
+  const blocks = [];
+  try {
+    for (const block of shapeKeys.key_blocks) {
+      blocks.push({
+        name: String(block.name || ""),
+        value: typeof block.value === "number" && bkIsFiniteNumber(block.value) ? bkClean(block.value) : null
+      });
+    }
+  } catch (err) {}
+  throw bkFail("UNSUPPORTED_SHAPE_KEYS",
+    "target '" + partId + "' has " + (blocks.length > 0 ? blocks.length : 1) +
+      " shape key(s); the first base-color sample bakes only static base meshes without shape keys",
+    "Remove shape keys or apply/freeze an evaluated static mesh before base-color baking",
+    { part: partId, count: blocks.length, key_blocks: blocks, shape_keys_present: true });
+}
+
 function bkValidateLiveLinkState(link, spec, context) {
   const summary = {
     slot: context.slot,
@@ -1192,115 +1214,6 @@ function bkTriangleOverlapArea(ta, tb) {
   return bkIsFiniteNumber(area) && area > 0 ? area : 0;
 }
 
-function bkCcwUvVerts(ta) {
-  const v = [ta.u0, ta.v0, ta.u1, ta.v1, ta.u2, ta.v2];
-  if (ta.exSign < 0) {
-    const tu = v[2], tv = v[3];
-    v[2] = v[4]; v[3] = v[5];
-    v[4] = tu; v[5] = tv;
-  }
-  return v;
-}
-
-function bkRowInterval(verts, y) {
-  let lo = -Infinity;
-  let hi = Infinity;
-  for (let ei = 0; ei < 3; ei++) {
-    const ej = (ei + 1) % 3;
-    const ax = verts[2 * ei], ay = verts[2 * ei + 1];
-    const bx = verts[2 * ej], by = verts[2 * ej + 1];
-    const dx = bx - ax;
-    const dy = by - ay;
-    const c = dx * (y - ay) + dy * ax;
-    if (dy === 0) {
-      if (!(c > 0)) return null;
-    } else {
-      const bound = c / dy;
-      if (dy > 0) {
-        if (bound < hi) hi = bound;
-      } else {
-        if (bound > lo) lo = bound;
-      }
-    }
-  }
-  return lo < hi ? [lo, hi] : null;
-}
-
-function bkExactPointStrictInTri(exX, exY, exSign, i, j, resolution, scale) {
-  const twoScale = 1n << BigInt(scale);
-  const twoRes = BigInt(2 * resolution);
-  const px = BigInt(2 * i + 1) * twoScale;
-  const py = BigInt(2 * j + 1) * twoScale;
-  for (let ei = 0; ei < 3; ei++) {
-    const ej = (ei + 1) % 3;
-    const dx = exX[ej] - exX[ei];
-    const dy = exY[ej] - exY[ei];
-    const nx = px - twoRes * exX[ei];
-    const ny = py - twoRes * exY[ei];
-    const cross = dx * ny - dy * nx;
-    if (exSign > 0) {
-      if (cross <= 0n) return false;
-    } else if (cross >= 0n) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function bkTriangleSampleCenters(tr, resolution, scale, maxCount) {
-  const verts = bkCcwUvVerts(tr);
-  const minY = Math.min(verts[1], verts[3], verts[5]);
-  const maxY = Math.max(verts[1], verts[3], verts[5]);
-  let j0 = Math.floor(minY * resolution - 0.5) - 1;
-  let j1 = Math.ceil(maxY * resolution - 0.5) + 1;
-  if (j0 < 0) j0 = 0;
-  if (j1 >= resolution) j1 = resolution - 1;
-  const rows = [];
-  const span = j1 - j0;
-  if (span >= 0) {
-    const fractions = [0.25, 0.5, 0.75];
-    for (let fi = 0; fi < fractions.length; fi++) {
-      const j = Math.round(j0 + span * fractions[fi]);
-      if (j >= j0 && j <= j1 && rows.indexOf(j) === -1) rows.push(j);
-    }
-    if (rows.indexOf(j0) === -1) rows.push(j0);
-    if (rows.indexOf(j1) === -1) rows.push(j1);
-    rows.sort((a, b) => a - b);
-  }
-  const out = [];
-  const padPx = 1e-6;
-  for (let ri = 0; ri < rows.length && out.length < maxCount; ri++) {
-    const j = rows[ri];
-    const y = (j + 0.5) / resolution;
-    const interval = bkRowInterval(verts, y);
-    if (interval === null) continue;
-    const L = interval[0], U = interval[1];
-    if (L > U + 1e-12) continue;
-    let i0 = Math.floor(L * resolution - 0.5 - padPx) + 1;
-    if (i0 < 0) i0 = 0;
-    let i1 = Math.ceil(U * resolution - 0.5 + padPx) - 1;
-    if (i1 >= resolution) i1 = resolution - 1;
-    const candidates = [];
-    if (i0 <= i1) {
-      candidates.push(i0);
-      if (i1 !== i0) candidates.push(i1);
-      const mid = Math.floor((i0 + i1) / 2);
-      if (candidates.indexOf(mid) === -1) candidates.push(mid);
-    }
-    for (let ci = 0; ci < candidates.length && out.length < maxCount; ci++) {
-      const i = candidates[ci];
-      if (!bkExactPointStrictInTri(tr.exX, tr.exY, tr.exSign, i, j, resolution, scale)) continue;
-      out.push({
-        triangle: tr.ti,
-        face: tr.poly,
-        pixel: [i, j],
-        uv: [(i + 0.5) / resolution, (j + 0.5) / resolution]
-      });
-    }
-  }
-  return out;
-}
-
 function bkOrient2D(ax, ay, bx, by, cx, cy) {
   return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
@@ -1505,6 +1418,7 @@ function bkBuildCoverageReport(plan, actual) {
   const slotMap = new Map();
   let totalExpected = 0;
   let totalStrict = 0;
+  let totalVerificationSamples = 0;
   let totalActual = 0;
   let totalMissing = 0;
   for (let gi = 0; gi < groups.length; gi++) {
@@ -1513,6 +1427,7 @@ function bkBuildCoverageReport(plan, actual) {
     const missingHits = actual ? actual.groupMissing[gi] : null;
     totalExpected += g.expected_pixels;
     totalStrict += g.strict_center_pixels;
+    totalVerificationSamples += g._samples.length;
     if (actual) {
       totalActual += actualHits;
       totalMissing += missingHits;
@@ -1562,7 +1477,9 @@ function bkBuildCoverageReport(plan, actual) {
       expected_equals_actual: actual ? (actualHits === g.expected_pixels && missingHits === 0) : null,
       samples_displayed: g._samples.length,
       samples_truncated: g.expected_pixels > g._samples.length,
-      sample: g._samples.length > 0 ? g._samples[0] : null
+      sample: g._samples.length > 0 ? g._samples[0] : null,
+      verification_samples: g._samples.slice(),
+      verification_sampling: g.verification_sampling
     });
   }
   const slotReports = Array.from(slotMap.values()).sort((a, b) => a.slot - b.slot);
@@ -1579,13 +1496,24 @@ function bkBuildCoverageReport(plan, actual) {
       boundary_hits: "margin=0 hits on pixel cells touching triangle closure without positive-area overlap are allowed and reported separately; dilation is never used for coverage",
       dilation_excluded: true,
       all_covered_pixels_checked: true,
-      display_only: "reference_samples and missing_examples are display lists; verdict uses all pixels, islands and slots"
+      display_only: "global reference_samples and missing_examples are display lists capped for readability; verdict uses all pixels, islands and slots; groups[].verification_samples are unbounded by the global 24-point display cap and exist for Rust final-PNG color verification"
+    },
+    verification_sample_policy: {
+      grouped_by: "island and slot (one verification_samples array per island/slot group)",
+      max_samples_per_group: BK_MAX_ISLAND_SAMPLES,
+      global_display_cap_applies_to_group_verification_samples: false,
+      global_display_cap_only_for: "coverage.reference_samples",
+      candidate_range: "all strict interior canvas pixel centers belonging to the island/slot group",
+      selection: "distinct faces selected first (spatial farthest when more than the per-group cap), samples allocated round-robin across selected faces, then farthest-point spatial selection over strict pixel candidates",
+      color_proof_scope: "a stratified verification subset per group; not a claim that all pixels were externally decoded; full hit/coverage verdict separately checks every pixel"
     },
     resolution: plan.resolution,
     display_limits: {
       per_island_slot: BK_MAX_ISLAND_SAMPLES,
       total_reference_samples: BK_MAX_READBACK_SAMPLES,
-      missing_examples: BK_MAX_MISSING_SAMPLES
+      missing_examples: BK_MAX_MISSING_SAMPLES,
+      verification_samples_per_group: BK_MAX_ISLAND_SAMPLES,
+      verification_samples_global_cap: null
     },
     display_truncated: displayTruncated,
     reference_samples_truncated: displayTruncated,
@@ -1594,6 +1522,7 @@ function bkBuildCoverageReport(plan, actual) {
       canvas_pixels: plan.resolution * plan.resolution,
       expected_pixels: totalExpected,
       strict_center_pixels: totalStrict,
+      verification_sample_count: totalVerificationSamples,
       actual_hit_pixels: actual ? totalActual : null,
       missing_hit_pixels: actual ? totalMissing : null,
       raw_alpha_hit_pixels: actual ? actual.rawHits : null,
@@ -1815,7 +1744,10 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
       groupMap.set(key, gid);
       groups.push({
         island: islandIndex, slot: slotIndex, faces: 0, triangles: 0,
-        expected_pixels: 0, strict_center_pixels: 0, _samples: [], _fallback: []
+        expected_pixels: 0, strict_center_pixels: 0,
+        _faces: [], _samples: [], _fallback: [],
+        _strictMinI: resolution, _strictMaxI: -1,
+        _strictMinJ: resolution, _strictMaxJ: -1
       });
     }
     return gid;
@@ -1823,7 +1755,10 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
   for (let fi = 0; fi < topo.nf; fi++) {
     const gid = ensureGroup(islandOfFace[fi], faceSlot[fi]);
     groups[gid].faces++;
+    groups[gid]._faces.push(fi);
   }
+  const faceTris = new Array(topo.nf);
+  for (let fi = 0; fi < topo.nf; fi++) faceTris[fi] = [];
 
   let geomCount = 0;
   const geomFaceSet = new Set();
@@ -1863,6 +1798,7 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
     const gid = ensureGroup(islandOfFace[tr.poly], faceSlot[tr.poly]);
     triGroup[ti] = gid;
     groups[gid].triangles++;
+    faceTris[tr.poly].push(ti);
   }
 
   // Exact strict pixel-center coverage (UV center census and reference samples).
@@ -1871,6 +1807,22 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
     groups[gi].strict_center_pixels = 0;
     groups[gi]._samples = [];
     groups[gi]._fallback = [];
+    groups[gi]._strictMinI = resolution;
+    groups[gi]._strictMaxI = -1;
+    groups[gi]._strictMinJ = resolution;
+    groups[gi]._strictMaxJ = -1;
+  }
+  const strictFacePixels = new Int32Array(topo.nf);
+  const strictFaceMinI = new Int32Array(topo.nf);
+  const strictFaceMaxI = new Int32Array(topo.nf);
+  const strictFaceMinJ = new Int32Array(topo.nf);
+  const strictFaceMaxJ = new Int32Array(topo.nf);
+  for (let fi = 0; fi < topo.nf; fi++) {
+    strictFacePixels[fi] = 0;
+    strictFaceMinI[fi] = resolution;
+    strictFaceMaxI[fi] = -1;
+    strictFaceMinJ[fi] = resolution;
+    strictFaceMaxJ[fi] = -1;
   }
   for (let ti = 0; ti < ntri; ti++) {
     const tr = tris[ti];
@@ -1878,15 +1830,23 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
     const gid = triGroup[ti];
     if (gid < 0) continue;
     const g = groups[gid];
+    const face = tr.poly;
     const minJ = Math.max(0, Math.floor(tr.minV * resolution - 0.5) - 1);
     const maxJ = Math.min(resolution - 1, Math.ceil(tr.maxV * resolution - 0.5) + 1);
     for (let j = minJ; j <= maxJ; j++) {
       const range = bkTriangleExactRowRange(tr, j, resolution, exactScale);
       if (!range) continue;
-      for (let i = range[0]; i <= range[1]; i++) {
-        g.strict_center_pixels++;
-        if (g._fallback.length < BK_MAX_ISLAND_SAMPLES) g._fallback.push({ pixel: [i, j], triangle: ti });
-      }
+      const count = range[1] - range[0] + 1;
+      g.strict_center_pixels += count;
+      strictFacePixels[face] += count;
+      if (range[0] < strictFaceMinI[face]) strictFaceMinI[face] = range[0];
+      if (range[1] > strictFaceMaxI[face]) strictFaceMaxI[face] = range[1];
+      if (j < strictFaceMinJ[face]) strictFaceMinJ[face] = j;
+      if (j > strictFaceMaxJ[face]) strictFaceMaxJ[face] = j;
+      if (range[0] < g._strictMinI) g._strictMinI = range[0];
+      if (range[1] > g._strictMaxI) g._strictMaxI = range[1];
+      if (j < g._strictMinJ) g._strictMinJ = j;
+      if (j > g._strictMaxJ) g._strictMaxJ = j;
     }
   }
 
@@ -1922,41 +1882,152 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
     groups[gid].expected_pixels++;
   }
 
-  for (let ti = 0; ti < ntri; ti++) {
-    const tr = tris[ti];
-    if (tr === null) continue;
-    const gid = triGroup[ti];
-    if (gid < 0) continue;
-    const g = groups[gid];
-    if (g._samples.length >= BK_MAX_ISLAND_SAMPLES) continue;
-    const local = bkTriangleSampleCenters(tr, resolution, exactScale, BK_MAX_ISLAND_SAMPLES);
-    for (let si = 0; si < local.length && g._samples.length < BK_MAX_ISLAND_SAMPLES; si++) {
-      const p = local[si];
-      const idx = p.pixel[1] * resolution + p.pixel[0];
-      if (expectedTri[idx] !== ti) continue;
-      let dup = false;
-      for (let k = 0; k < g._samples.length; k++) {
-        if (g._samples[k].pixel[0] === p.pixel[0] && g._samples[k].pixel[1] === p.pixel[1]) {
-          dup = true;
-          break;
+  function faceSamplePool(fi) {
+    const pool = [];
+    const seen = new Set();
+    const list = faceTris[fi] || [];
+    for (let ti = 0; ti < list.length; ti++) {
+      const tr = tris[list[ti]];
+      if (!tr) continue;
+      const jMin = Math.max(0, Math.floor(tr.minV * resolution - 0.5) - 1);
+      const jMax = Math.min(resolution - 1, Math.ceil(tr.maxV * resolution - 0.5) + 1);
+      const rows = [];
+      for (let j = jMin; j <= jMax; j++) {
+        const range = bkTriangleExactRowRange(tr, j, resolution, exactScale);
+        if (range) rows.push({ j: j, i0: range[0], i1: range[1] });
+      }
+      if (rows.length === 0) continue;
+      const rowTake = Math.min(12, rows.length);
+      for (let k = 0; k < rowTake; k++) {
+        const idx = rows.length === 1 ? 0 : Math.round(k * (rows.length - 1) / (rowTake - 1));
+        const rr = rows[idx];
+        const mid = Math.floor((rr.i0 + rr.i1) / 2);
+        const iVals = [rr.i0, rr.i1, mid,
+          Math.floor((rr.i0 + mid) / 2), Math.floor((mid + rr.i1) / 2)];
+        for (let vi = 0; vi < iVals.length; vi++) {
+          const i = iVals[vi];
+          const key = rr.j * resolution + i;
+          if (seen.has(key)) continue;
+          const assigned = expectedTri[key];
+          if (assigned < 0 || triGroup[assigned] !== triGroup[list[ti]]) continue;
+          seen.add(key);
+          pool.push({ pixel: [i, rr.j], triangle: list[ti], face: fi });
         }
       }
-      if (!dup) g._samples.push({ pixel: [p.pixel[0], p.pixel[1]], triangle: ti });
     }
+    return pool;
   }
+
+  function selectFacesForGroup(faceCandidates) {
+    if (faceCandidates.length <= BK_MAX_ISLAND_SAMPLES) return faceCandidates.slice();
+    const centers = new Map();
+    for (let i = 0; i < faceCandidates.length; i++) {
+      const fi = faceCandidates[i];
+      centers.set(fi, [
+        (strictFaceMinI[fi] + strictFaceMaxI[fi]) / 2,
+        (strictFaceMinJ[fi] + strictFaceMaxJ[fi]) / 2
+      ]);
+    }
+    const selected = [faceCandidates[0]];
+    while (selected.length < BK_MAX_ISLAND_SAMPLES) {
+      let bestFace = -1;
+      let bestScore = -1;
+      for (let i = 0; i < faceCandidates.length; i++) {
+        const fi = faceCandidates[i];
+        if (selected.indexOf(fi) !== -1) continue;
+        const c = centers.get(fi);
+        let minD = Infinity;
+        for (let k = 0; k < selected.length; k++) {
+          const sc = centers.get(selected[k]);
+          const dx = c[0] - sc[0], dy = c[1] - sc[1];
+          const d = dx * dx + dy * dy;
+          if (d < minD) minD = d;
+        }
+        if (bestFace === -1 || minD > bestScore) {
+          bestFace = fi;
+          bestScore = minD;
+        }
+      }
+      if (bestFace === -1) break;
+      selected.push(bestFace);
+    }
+    return selected;
+  }
+
+  function pickGroupSamplesFromPool(pool, need, g, selectedKeys) {
+    let added = 0;
+    while (added < need) {
+      let best = null;
+      let bestScore = -1;
+      for (let ci = 0; ci < pool.length; ci++) {
+        const c = pool[ci];
+        const key = c.pixel[1] * resolution + c.pixel[0];
+        if (selectedKeys.has(key)) continue;
+        let score = 0;
+        if (g._samples.length === 0) {
+          const fi = c.face;
+          const cx = (strictFaceMinI[fi] + strictFaceMaxI[fi]) / 2;
+          const cy = (strictFaceMinJ[fi] + strictFaceMaxJ[fi]) / 2;
+          const dx = c.pixel[0] - cx, dy = c.pixel[1] - cy;
+          score = dx * dx + dy * dy;
+        } else {
+          let minD = Infinity;
+          for (let si = 0; si < g._samples.length; si++) {
+            const q = g._samples[si];
+            const dx = c.pixel[0] - q.pixel[0];
+            const dy = c.pixel[1] - q.pixel[1];
+            const d = dx * dx + dy * dy;
+            if (d < minD) minD = d;
+          }
+          score = minD;
+        }
+        if (best === null || score > bestScore) {
+          best = c;
+          bestScore = score;
+        }
+      }
+      if (!best) break;
+      const key = best.pixel[1] * resolution + best.pixel[0];
+      selectedKeys.add(key);
+      g._samples.push({ pixel: [best.pixel[0], best.pixel[1]], triangle: best.triangle });
+      added++;
+    }
+    return added;
+  }
+
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
-    for (let fi = 0; fi < g._fallback.length && g._samples.length < BK_MAX_ISLAND_SAMPLES; fi++) {
-      const entry = g._fallback[fi];
-      const i = entry.pixel[0], j = entry.pixel[1];
-      let dup = false;
-      for (let k = 0; k < g._samples.length; k++) {
-        if (g._samples[k].pixel[0] === i && g._samples[k].pixel[1] === j) {
-          dup = true;
-          break;
-        }
+    if (g.strict_center_pixels === 0) continue;
+    const faceCandidates = g._faces.filter((fi) => strictFacePixels[fi] > 0);
+    if (faceCandidates.length === 0) continue;
+    const selectedFaces = selectFacesForGroup(faceCandidates);
+    const quotas = new Array(selectedFaces.length);
+    for (let k = 0; k < quotas.length; k++) quotas[k] = 0;
+    let remainingQuota = BK_MAX_ISLAND_SAMPLES;
+    while (remainingQuota > 0) {
+      let progressed = false;
+      for (let k = 0; k < selectedFaces.length && remainingQuota > 0; k++) {
+        quotas[k]++;
+        remainingQuota--;
+        progressed = true;
       }
-      if (!dup) g._samples.push({ pixel: [i, j], triangle: entry.triangle });
+      if (!progressed) break;
+    }
+    const pools = new Map();
+    for (let k = 0; k < selectedFaces.length; k++) {
+      pools.set(selectedFaces[k], faceSamplePool(selectedFaces[k]));
+    }
+    const selectedKeys = new Set();
+    for (let k = 0; k < selectedFaces.length; k++) {
+      pickGroupSamplesFromPool(pools.get(selectedFaces[k]), quotas[k], g, selectedKeys);
+    }
+    const targetSamples = Math.min(BK_MAX_ISLAND_SAMPLES, g.strict_center_pixels);
+    let progressed = true;
+    while (g._samples.length < targetSamples && progressed) {
+      progressed = false;
+      for (let k = 0; k < selectedFaces.length && g._samples.length < targetSamples; k++) {
+        if (pickGroupSamplesFromPool(pools.get(selectedFaces[k]), 1, g, selectedKeys) > 0) progressed = true;
+      }
     }
   }
 
@@ -2022,6 +2093,40 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
       out.push(makeCoverageSample(g.island, g.slot, g._samples[si]));
     }
     g._samples = out;
+    const faceCandidates = g._faces.filter((fi) => strictFacePixels[fi] > 0);
+    const coveredFaces = [];
+    const triSet = new Set();
+    let minI = resolution, maxI = -1, minJ = resolution, maxJ = -1;
+    for (let si = 0; si < out.length; si++) {
+      const s = out[si];
+      if (coveredFaces.indexOf(s.face) === -1) coveredFaces.push(s.face);
+      triSet.add(s.triangle);
+      if (s.pixel[0] < minI) minI = s.pixel[0];
+      if (s.pixel[0] > maxI) maxI = s.pixel[0];
+      if (s.pixel[1] < minJ) minJ = s.pixel[1];
+      if (s.pixel[1] > maxJ) maxJ = s.pixel[1];
+    }
+    coveredFaces.sort((a, b) => a - b);
+    const candidateBounds = g.strict_center_pixels > 0 ? {
+      min_pixel: [g._strictMinI, g._strictMinJ],
+      max_pixel: [g._strictMaxI, g._strictMaxJ]
+    } : null;
+    g.verification_sampling = {
+      policy: "per island-slot group; strict interior canvas pixel centers only; distinct faces selected first (spatially farthest when more than max), samples allocated round-robin across selected faces, then farthest-point spatial selection within the group",
+      candidate_range: "all strict interior canvas pixel centers belonging to this island/slot group",
+      candidate_bounds: candidateBounds,
+      max_samples_per_group: BK_MAX_ISLAND_SAMPLES,
+      selected_samples: out.length,
+      strict_center_pixels: g.strict_center_pixels,
+      faces_with_strict_centers: faceCandidates.length,
+      faces_covered: coveredFaces,
+      all_faces_with_strict_centers_covered: faceCandidates.length === coveredFaces.length,
+      distinct_triangles: triSet.size,
+      selected_pixel_bounds: out.length > 0 ? {
+        min_pixel: [minI, minJ], max_pixel: [maxI, maxJ]
+      } : null,
+      color_proof_scope: "stratified verification subset only, not full-group color proof; full hit/coverage verdict separately checks every pixel"
+    };
   }
   const referenceSamples = [];
   for (let round = 0; round < BK_MAX_ISLAND_SAMPLES && referenceSamples.length < BK_MAX_READBACK_SAMPLES; round++) {
@@ -2461,6 +2566,7 @@ async function bkRunBaseColor(rawParams) {
       "Choose a MESH part with faces");
   }
   const modifierReport = bkValidateModifiers(target, p.part);
+  const shapeKeyReport = bkValidateNoShapeKeys(target, p.part);
   const transformReport = bkValidateTransform(target, p.part);
   const uvNames = bkUvLayerNames(me);
   const targetUvIndex = bkFindUvLayer(me, p.target_uv);
@@ -2528,6 +2634,7 @@ async function bkRunBaseColor(rawParams) {
         target_uv: p.target_uv,
         slots: slotPlans,
         modifiers: modifierReport,
+        shape_keys: shapeKeyReport,
         source_uv_range: sourceUvRange
       });
   }
@@ -2735,11 +2842,13 @@ async function bkRunBaseColor(rawParams) {
       uvReport.report.checks.no_empty_islands &&
       sourceUvRange.ok &&
       modifierReport.length === 0 &&
+      shapeKeyReport.count === 0 &&
       uvReport.report.coverage.checks.expected_equals_actual;
     const result = {
       report: {
         transform: transformReport,
         modifiers: { count: modifierReport.length, items: modifierReport },
+        shape_keys: shapeKeyReport,
         materials: {
           slots: slotTargetSummary,
           source_uvs: sourceUvs,
@@ -2787,6 +2896,7 @@ async function bkRunBaseColor(rawParams) {
           supported_images: true,
           source_images_verified_after_bake: true,
           modifiers_ok: modifierReport.length === 0,
+          shape_keys_ok: shapeKeyReport.count === 0,
           source_uvs_locked: true,
           source_uv_sampling_ok: sourceUvRange.ok,
           transform_ok: true,
@@ -2835,6 +2945,7 @@ async function bkRunBaseColor(rawParams) {
       source_uv_sampling: sourceUvRange,
       source_images: sourceImages,
       modifiers: modifierReport,
+      shape_keys: shapeKeyReport,
       slots: slotTargetSummary,
       transform: transformReport,
       bake: {

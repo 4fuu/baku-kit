@@ -384,6 +384,42 @@ function addSevenIslandPart(name, id, degenerateIndex) {
 addSevenIslandPart("SevenIslandPart", "fixture/seven-islands", -1);
 addSevenIslandPart("Degenerate3DFirstPart", "fixture/degenerate-3d-first", 0);
 addSevenIslandPart("Degenerate3DLastPart", "fixture/degenerate-3d-last", 6);
+function addTwoFaceContinuousPart(name, id, withShapeKey) {
+  const verts = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 1, 0], [1, 1, 0], [2, 1, 0]];
+  const faces = [[0, 1, 4, 3], [1, 2, 5, 4]];
+  const uvs = [
+    [0.125, 0.25], [0.5, 0.25], [0.5, 0.75], [0.125, 0.75],
+    [0.5, 0.25], [0.875, 0.25], [0.875, 0.75], [0.5, 0.75]
+  ];
+  const ob = addMeshObject(name, id, verts, faces, [matSimple]);
+  addUvLayer(ob.data, "BakeUV", uvs);
+  if (withShapeKey) {
+    ob.shape_key_add({ name: "Basis" });
+    const fold = ob.shape_key_add({ name: "Fold" });
+    fold.data[2].co = [1, 0, 0];
+    fold.data[5].co = [1, 1, 0];
+    fold.value = 0;
+  }
+  return ob;
+}
+addTwoFaceContinuousPart("TwoFaceNormalPart", "fixture/two-face-normal", false);
+addTwoFaceContinuousPart("ShapeKeyFoldPart", "fixture/shape-key-fold", true);
+function addTwentyFiveIslandPart(name, id) {
+  const verts = [], faces = [], uvs = [];
+  for (let f = 0; f < 25; f++) {
+    const col = f % 5, row = Math.floor(f / 5);
+    const x0 = col * 2, y0 = row * 2;
+    const base = verts.length;
+    verts.push([x0, y0, 0], [x0 + 1, y0, 0], [x0 + 1, y0 + 1, 0], [x0, y0 + 1, 0]);
+    faces.push([base, base + 1, base + 2, base + 3]);
+    const ux = 0.02 + col * 0.195, uy = 0.02 + row * 0.195;
+    uvs.push([ux, uy], [ux + 0.16, uy], [ux + 0.16, uy + 0.16], [ux, uy + 0.16]);
+  }
+  const ob = addMeshObject(name, id, verts, faces, [matSimple]);
+  addUvLayer(ob.data, "BakeUV", uvs);
+  return ob;
+}
+addTwentyFiveIslandPart("TwentyFiveIslandPart", "fixture/twenty-five-islands");
 {
   const visible = addQuadPart("ModifierPart", "fixture/modifier", matSimple, goodDst, null);
   visible.modifiers.new("Subdivision", "SUBSURF");
@@ -504,7 +540,14 @@ const objects = Array.from(D.objects, ob => ({
   bk_id: (() => { try { return ob["bk_id"] || null; } catch (e) { return null; } })(),
   scale: nums(ob.scale), delta_scale: nums(ob.delta_scale),
   loc: nums(ob.location), rot: nums(ob.rotation_euler),
-  materials: Array.from(ob.material_slots || [], s => s.material ? s.material.name : null)
+  materials: Array.from(ob.material_slots || [], s => s.material ? s.material.name : null),
+  shape_keys: (() => {
+    try {
+      const sk = ob.data && ob.data.shape_keys;
+      if (!sk) return null;
+      return Array.from(sk.key_blocks, k => ({ name: k.name, value: Math.round(k.value * 1e6) / 1e6 }));
+    } catch (e) { return null; }
+  })()
 })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 const selected = Array.from(C.scene.objects).filter(o => o.select_get()).map(o => o.name).sort();
 return {
@@ -1122,7 +1165,116 @@ for s in covm["reference_samples"]:
 print("ok: legal black/magenta independently decode and 7-island full-pixel verdict ignores display truncation")
 PY
 
-log "6. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
+log "6. Shape-key rejection, distributed group verification samples, two-face and 25-island last group"
+open_existing "$S_SPECIAL" "$DELIVERY/panel_delivery.blend"
+rm -f "$DELIVERY/out_fail/shape_key_w0.png" "$DELIVERY/out_fail/shape_key_w1.png" "$DELIVERY/out/two_face.png" "$DELIVERY/out/twenty_five.png"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/shape-key-fold\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shape_key_w0.png\"}" "$WORK/shape_key_w0.json"
+cat > "$WORK/set_fold_one.js" <<'JS'
+const ob = D.objects.get("ShapeKeyFoldPart");
+const sk = ob.data.shape_keys;
+const fold = Array.from(sk.key_blocks).find((k) => k.name === "Fold");
+fold.value = 1;
+return {
+  shape_keys_present: !!sk,
+  keys: Array.from(sk.key_blocks, (k) => ({ name: k.name, value: k.value }))
+};
+JS
+run_script "$S_SPECIAL" "$WORK/set_fold_one.js" "{}" "$WORK/fold_one_setup.json"
+run_script "$S_SPECIAL" "$WORK/probe.js" "{}" "$WORK/probe_shape_before.json"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/shape-key-fold\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/shape_key_w1.png\"}" "$WORK/shape_key_w1.json"
+run_script "$S_SPECIAL" "$WORK/probe.js" "{}" "$WORK/probe_shape_after.json"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/two-face-normal\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out/two_face.png\"}" "$WORK/two_face.json"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/twenty-five-islands\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out/twenty_five.png\"}" "$WORK/twenty_five.json"
+close_session "$S_SPECIAL"
+python3 - "$WORK" "$DELIVERY/out/two_face.png" "$DELIVERY/out/twenty_five.png" "$CONVERT" <<'PY'
+import json, os, subprocess, sys
+w, two_png, twenty_png, convert = sys.argv[1:5]
+def load(name):
+    return json.load(open(os.path.join(w, name + ".json.result")))
+def decode_rgb(path):
+    return subprocess.run([convert, path, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
+def png_pixel(raw, R, H, x, y):
+    row = H - 1 - y
+    i = (row * R + x) * 3
+    return list(raw[i:i+3])
+for name, expected_fold in (("shape_key_w0", 0), ("shape_key_w1", 1)):
+    r = load(name)
+    assert r["ok"] is False and r["changed"] is False, r
+    assert r["error"]["code"] == "UNSUPPORTED_SHAPE_KEYS", r["error"]
+    d = r["error"]["details"]
+    assert d["shape_keys_present"] is True and d["count"] == 2, d
+    names = [b["name"] for b in d["key_blocks"]]
+    assert names == ["Basis", "Fold"], names
+    fold = [b for b in d["key_blocks"] if b["name"] == "Fold"][0]
+    assert abs(fold["value"] - expected_fold) < 1e-5, fold
+    assert not os.path.exists(os.path.join(w, "delivery", "out_fail", name + ".png"))
+assert load("probe_shape_before") == load("probe_shape_after"), "shape-key rejection changed scene state"
+shape_ob = [o for o in load("probe_shape_after")["objects"] if o["name"] == "ShapeKeyFoldPart"][0]
+assert shape_ob["shape_keys"] and abs([k for k in shape_ob["shape_keys"] if k["name"] == "Fold"][0]["value"] - 1) < 1e-5, shape_ob
+
+two = load("two_face")
+assert two["ok"] is True and two["changed"] is False and two["report"]["checks"]["all_ok"] is True
+assert two["report"]["shape_keys"] == {"count": 0, "key_blocks": []}, two["report"]["shape_keys"]
+assert two["report"]["checks"]["shape_keys_ok"] is True
+uv = two["report"]["target_uv"]
+assert uv["islands"]["count"] == 1 and uv["islands"]["items"][0]["faces"] == 2
+cov = uv["coverage"]
+assert len(cov["groups"]) == 1 and cov["groups"][0]["island"] == 0 and cov["groups"][0]["slot"] == 0
+g = cov["groups"][0]
+assert g["faces"] == 2 and g["strict_center_pixels"] == 6144 and g["expected_pixels"] == 6144, g
+assert g["actual_hit_pixels"] == 6144 and g["missing_hit_pixels"] == 0
+assert cov["totals"]["unexpected_hit_pixels"] == 0
+vs = g["verification_samples"]
+assert len(vs) == 4 and len({(s["pixel"][0], s["pixel"][1]) for s in vs}) == 4
+assert {s["face"] for s in vs} == {0, 1}, vs
+assert sorted(s["face"] for s in vs) == [0, 0, 1, 1], vs
+xs = [s["pixel"][0] for s in vs]; ys = [s["pixel"][1] for s in vs]
+assert min(xs) < 64 <= max(xs), xs
+assert max(xs) - min(xs) >= 60 and max(ys) - min(ys) >= 30, (xs, ys)
+samp = g["verification_sampling"]
+assert samp["max_samples_per_group"] == 4 and samp["selected_samples"] == 4
+assert samp["faces_with_strict_centers"] == 2 and samp["faces_covered"] == [0, 1]
+assert samp["all_faces_with_strict_centers_covered"] is True
+assert samp["candidate_bounds"] == {"min_pixel": [16, 32], "max_pixel": [111, 95]}, samp["candidate_bounds"]
+assert "strict interior" in samp["candidate_range"]
+assert "not full-group color proof" in samp["color_proof_scope"]
+assert cov["verification_sample_policy"]["global_display_cap_applies_to_group_verification_samples"] is False
+raw_two = decode_rgb(two_png)
+R = two["report"]["output"]["width"]
+for y in range(32, 96):
+    for x in range(16, 112):
+        assert png_pixel(raw_two, R, R, x, y) == [118, 118, 118], (x, y, png_pixel(raw_two, R, R, x, y))
+for s in vs:
+    assert png_pixel(raw_two, R, R, s["pixel"][0], s["pixel"][1]) == [118, 118, 118], s
+
+tf = load("twenty_five")
+assert tf["ok"] is True and tf["changed"] is False and tf["report"]["checks"]["all_ok"] is True
+cov25 = tf["report"]["target_uv"]["coverage"]
+assert cov25["totals"]["island_count"] == 25 and cov25["totals"]["group_count"] == 25
+assert cov25["totals"]["verification_sample_count"] == 100, cov25["totals"]
+assert len(cov25["groups"]) == 25
+assert all(len(g["verification_samples"]) == 4 for g in cov25["groups"])
+refs = cov25["reference_samples"]
+assert len(refs) == 24 and cov25["display_truncated"] is True
+assert {s["island"] for s in refs} == set(range(24)), "global display list should stop before island 24"
+last = cov25["groups"][-1]
+assert last["island"] == 24 and last["slot"] == 0
+last_vs = last["verification_samples"]
+assert len(last_vs) == 4 and len({(s["pixel"][0], s["pixel"][1]) for s in last_vs}) == 4
+assert last["verification_sampling"]["selected_samples"] == 4
+assert last["verification_sampling"]["faces_covered"] and last["verification_sampling"]["faces_with_strict_centers"] == 1
+assert last["expected_pixels"] == last["actual_hit_pixels"]
+raw_tf = decode_rgb(twenty_png)
+Rtf = tf["report"]["output"]["width"]
+for g in cov25["groups"]:
+    for s in g["verification_samples"]:
+        assert png_pixel(raw_tf, Rtf, Rtf, s["pixel"][0], s["pixel"][1]) == [118, 118, 118], (g["island"], s)
+for s in last_vs:
+    assert png_pixel(raw_tf, Rtf, Rtf, s["pixel"][0], s["pixel"][1]) == [118, 118, 118], s
+print("ok: shape keys rejected at weight 0/1, two-face group samples cover both faces/spread, 25-island last group has 4 samples outside global cap")
+PY
+
+log "7. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
 open_existing "$S_REOPEN" "$DELIVERY/panel_delivery.blend"
 run_script "$S_REOPEN" "$WORK/probe.js" "{}" "$WORK/probe_reopen.json"
 close_session "$S_REOPEN"
@@ -1148,7 +1300,7 @@ python3 - "$DELIVERY" "$FAILOUT" <<'PY'
 import os, sys
 delivery, failout = sys.argv[1:3]
 out = sorted(os.listdir(os.path.join(delivery, "out")))
-assert out == ["black.png", "clamp.png", "gray.png", "magenta.png", "seven.png"], out
+assert out == ["black.png", "clamp.png", "gray.png", "magenta.png", "seven.png", "twenty_five.png", "two_face.png"], out
 assert not any(name.startswith(".") or name.endswith(".tmp") for name in out)
 print("ok: reopen shows only original external Pattern image and output directory has only external PNGs")
 PY
