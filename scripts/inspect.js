@@ -3,6 +3,10 @@
 // Geometry fingerprints hash evaluated local positions and topology (16 hex chars).
 // Suspect normals are non-finite, zero, non-unit, or aligned against a valid face.
 // Degenerate faces are relative-area collapsed; non-manifold edges have face uses != 2.
+// Objects absent from the view-layer depsgraph keep identity with evaluated:false and
+// null evaluated fields; complete:false marks bounds/triangles as partial aggregates.
+// METRIC unit_settings.scale_length converts world bounds, matrix translations and
+// sample locations to metres; `scale` exposes that factor for camera integration.
 
 const MAX_SAMPLES = 8;
 const TRIANGLE_EPSILON = 64 * Number.EPSILON;
@@ -60,6 +64,17 @@ function geometryFingerprint(coords, edgeVerts, loopVert, polyStart, polyTotal) 
 
 C.view_layer.update();
 const depsgraph = C.evaluated_depsgraph_get();
+const unitSettings = C.scene.unit_settings;
+let worldScale = 1;
+if (
+  unitSettings !== null &&
+  unitSettings !== undefined &&
+  unitSettings.system === "METRIC" &&
+  Number.isFinite(unitSettings.scale_length) &&
+  unitSettings.scale_length > 0
+) {
+  worldScale = unitSettings.scale_length;
+}
 
 const objects = [];
 const seenNames = new Set();
@@ -94,23 +109,33 @@ for (const ob of objects) {
     name: ob.name,
     parent: parentId,
     type: ob.type,
+    evaluated: false,
     matrix: null,
     bounds: null,
-    triangles: 0,
+    triangles: null,
     geometry: null,
     issues: null,
   };
+  parts.push(part);
+
+  const evaluatedObject = depsgraph.objects.get(ob.name);
+  if (evaluatedObject === null || evaluatedObject === undefined) continue;
 
   const ev = ob.evaluated_get(depsgraph);
   const matrixWorld = ev.matrix_world;
   const matrix = [];
   for (let r = 0; r < 4; r++) {
-    for (let c = 0; c < 4; c++) matrix.push(clean(matrixWorld[r][c]));
+    for (let c = 0; c < 4; c++) {
+      let value = matrixWorld[r][c];
+      if (c === 3 && r < 3) value *= worldScale;
+      matrix.push(clean(value));
+    }
   }
+  part.evaluated = true;
   part.matrix = matrix;
 
   if (ob.type === "EMPTY") {
-    parts.push(part);
+    part.triangles = 0;
     continue;
   }
 
@@ -118,9 +143,9 @@ for (const ob of objects) {
   const m10 = matrix[4], m11 = matrix[5], m12 = matrix[6], m13 = matrix[7];
   const m20 = matrix[8], m21 = matrix[9], m22 = matrix[10], m23 = matrix[11];
   const worldOf = (x, y, z) => {
-    const wx = m00 * x + m01 * y + m02 * z + m03;
-    const wy = m10 * x + m11 * y + m12 * z + m13;
-    const wz = m20 * x + m21 * y + m22 * z + m23;
+    const wx = worldScale * (m00 * x + m01 * y + m02 * z) + m03;
+    const wy = worldScale * (m10 * x + m11 * y + m12 * z) + m13;
+    const wz = worldScale * (m20 * x + m21 * y + m22 * z) + m23;
     if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) return null;
     return [clean(wx), clean(wy), clean(wz)];
   };
@@ -372,16 +397,16 @@ for (const ob of objects) {
   } finally {
     ev.to_mesh_clear();
   }
-
-  parts.push(part);
 }
 
 let sceneMinX = Infinity, sceneMinY = Infinity, sceneMinZ = Infinity;
 let sceneMaxX = -Infinity, sceneMaxY = -Infinity, sceneMaxZ = -Infinity;
 let haveBounds = false;
+let complete = true;
 let totalTriangles = 0;
 for (const part of parts) {
-  totalTriangles += part.triangles;
+  if (!part.evaluated) complete = false;
+  if (part.triangles !== null) totalTriangles += part.triangles;
   const b = part.bounds;
   if (b === null) continue;
   haveBounds = true;
@@ -419,5 +444,7 @@ return {
     ? { min: [clean(sceneMinX), clean(sceneMinY), clean(sceneMinZ)], max: [clean(sceneMaxX), clean(sceneMaxY), clean(sceneMaxZ)] }
     : null,
   triangles: totalTriangles,
+  complete: complete,
+  scale: clean(worldScale),
   duplicate_ids: duplicateIds,
 };

@@ -4,12 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSPECT="$ROOT/scripts/inspect.js"
 
-BA="${BA:-${BAKU_PREFIX:-$HOME/.local/share/baku}/versions/0.7.5/bin/ba}"
-if [ ! -x "$BA" ] && command -v ba >/dev/null 2>&1; then
-  BA="$(command -v ba)"
-fi
-if [ ! -x "$BA" ]; then
-  echo "tests/inspect.sh: Baku binary not found; install Baku 0.7.5 per docs/runtime.md or set BA" >&2
+BA="${BK_BA:-ba}"
+if ! command -v "$BA" >/dev/null 2>&1; then
+  echo "tests/inspect.sh: Baku 0.7.5 not found; set BK_BA or add ba to PATH (see docs/runtime.md)" >&2
   exit 1
 fi
 VERSION="$("$BA" --version)"
@@ -21,8 +18,8 @@ case "$VERSION" in
     ;;
 esac
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/baku-inspect-test.XXXXXX")"
-RT="$WORK/runtime"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/bi.XXXXXX")"
+RT="$WORK/r"
 mkdir -p "$RT"
 cleanup() {
   "$BA" --runtime-dir "$RT" --session inspect-test session.shutdown >/dev/null 2>&1 || true
@@ -150,6 +147,36 @@ C.scene.collection.objects.link(orphan);
 orphan.location = [0, 0, -10];
 orphan["bk_id"] = "orphan";
 
+bpy.ops.mesh.primitive_cube_add({size: 1});
+const hiddenCube = C.active_object;
+hiddenCube.name = "HiddenArrayCube";
+hiddenCube.parent = root;
+hiddenCube.location = [2, 0, 0];
+hiddenCube["bk_id"] = "hidden-array";
+hiddenCube["bk_label"] = "Hidden Array Cube";
+const hiddenArray = hiddenCube.modifiers.new("ArrayX", "ARRAY");
+hiddenArray.count = 2;
+hiddenArray.use_relative_offset = false;
+hiddenArray.use_constant_offset = true;
+hiddenArray.constant_offset_displace = [2, 0, 0];
+hiddenCube.hide_viewport = true;
+
+const excludedCol = D.collections.new("ExcludedCollection");
+C.scene.collection.children.link(excludedCol);
+const excMe = D.meshes.new("ExcludedCubeData");
+excMe.from_pydata(
+  [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],
+   [-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+excMe.update();
+const excludedCube = D.objects.new("ExcludedCube", excMe);
+excludedCol.objects.link(excludedCube);
+excludedCube.location = [100, 0, 0];
+excludedCube["bk_id"] = "excluded-cube";
+C.view_layer.layer_collection.children.get("ExcludedCollection").exclude = true;
+
 return { objects: Array.from(C.scene.objects).map((ob) => ob.name) };
 JS
 
@@ -173,13 +200,16 @@ def only($r; $name):
 def countNamed($r; $name): [$r.parts[] | select(.name == $name)] | length;
 
 . as $r
-| expect(($r | keys | sort) == ["bounds", "duplicate_ids", "parts", "triangles"]; "top-level keys")
-| expect(($r.parts | length) == 14; "expected 14 parts")
+| expect(($r | keys | sort) == ["bounds", "complete", "duplicate_ids", "parts", "scale", "triangles"]; "top-level keys")
+| expect(($r.parts | length) == 16; "expected 16 parts")
 | expect(([$r.parts[].name] == ([$r.parts[].name] | sort)); "parts are not sorted by name")
 | expect(all($r.parts[];
-    ((keys | sort) == ["bounds", "geometry", "id", "issues", "label", "matrix", "name", "parent", "triangles", "type"]));
+    ((keys | sort) == ["bounds", "evaluated", "geometry", "id", "issues", "label", "matrix", "name", "parent", "triangles", "type"]));
   "part field set")
-| expect(all($r.parts[]; (.matrix | length) == 16 and all(.matrix[]; type == "number")); "part matrix shape")
+| expect(all($r.parts[]; (.evaluated == true or .evaluated == false)); "evaluated flag type")
+| expect(([$r.parts[] | select(.evaluated == true)] | length) == 14; "evaluated part count")
+| expect(([$r.parts[] | select(.evaluated == false)] | length) == 2; "unevaluated part count")
+| expect(all($r.parts[]; .matrix == null or ((.matrix | length) == 16 and all(.matrix[]; type == "number"))); "part matrix shape")
 | expect(all($r.parts[];
     .issues == null or
     ((.issues | keys | sort) == ["degenerate_faces", "non_manifold_edges", "suspect_normals"] and
@@ -188,9 +218,24 @@ def countNamed($r; $name): [$r.parts[] | select(.name == $name)] | length;
 | expect(($r | tojson | length) < 32768; "result too large; possible mesh buffer leak")
 | expect(countNamed($r; "OrphanEmpty") == 0; "unrelated empty was included")
 
+| only($r; "HiddenArrayCube") as $hidden
+| expect($hidden.id == "hidden-array" and $hidden.label == "Hidden Array Cube"; "HiddenArrayCube identity")
+| expect($hidden.type == "MESH" and $hidden.parent == "parent-root"; "HiddenArrayCube type/parent")
+| expect($hidden.evaluated == false; "HiddenArrayCube evaluated flag")
+| expect($hidden.matrix == null and $hidden.bounds == null and $hidden.triangles == null and $hidden.geometry == null and $hidden.issues == null; "HiddenArrayCube unreliable fields must be null")
+
+| only($r; "ExcludedCube") as $excluded
+| expect($excluded.id == "excluded-cube" and $excluded.label == "ExcludedCube"; "ExcludedCube identity")
+| expect($excluded.type == "MESH" and $excluded.parent == null; "ExcludedCube type/parent")
+| expect($excluded.evaluated == false; "ExcludedCube evaluated flag")
+| expect($excluded.matrix == null and $excluded.bounds == null and $excluded.triangles == null and $excluded.geometry == null and $excluded.issues == null; "ExcludedCube unreliable fields must be null")
+
+| expect(all($r.parts[] | select(.name != "HiddenArrayCube" and .name != "ExcludedCube"); .evaluated == true); "visible parts evaluated")
+
 | only($r; "CleanCube") as $clean
 | expect($clean.id == null and $clean.label == "CleanCube"; "CleanCube identity")
 | expect($clean.type == "MESH" and $clean.parent == null; "CleanCube type/parent")
+| expect($clean.evaluated == true; "CleanCube evaluated flag")
 | expect(vnear($clean.matrix; [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; 1e-9); "CleanCube matrix")
 | expect($clean.bounds != null and vnear($clean.bounds.min; [-0.5,-0.5,-0.5]; 1e-9) and vnear($clean.bounds.max; [0.5,0.5,0.5]; 1e-9); "CleanCube bounds")
 | expect($clean.triangles == 12; "CleanCube triangles")
@@ -285,8 +330,10 @@ def countNamed($r; $name): [$r.parts[] | select(.name == $name)] | length;
 | expect($dupA.id == "dup-id" and $dupB.id == "dup-id"; "duplicate ids preserved")
 | expect($r.duplicate_ids == ["dup-id"]; "duplicate_ids flag")
 
+| expect($r.complete == false; "incomplete aggregate flag")
+| expect(near($r.scale; 1; 1e-9); "default unit scale")
 | expect($r.triangles == 116; "top-level triangles value")
-| expect($r.triangles == ([$r.parts[].triangles] | add); "top-level triangles sum")
+| expect($r.triangles == ([$r.parts[].triangles | select(. != null)] | add); "top-level triangles sum")
 | expect($r.bounds != null; "top-level bounds null")
 | expect(vnear($r.bounds.min; [-4.5,-1,-1]; 1e-5) and vnear($r.bounds.max; [19,7.5,1]; 1e-5); "top-level bounds value")
 | expect(
@@ -298,6 +345,74 @@ def countNamed($r; $name): [$r.parts[] | select(.name == $name)] | length;
     near($r.bounds.max[2]; ([$r.parts[].bounds | select(. != null) | .max[2]] | max); 1e-9);
   "top-level bounds union")
 | "contract assertions passed"
+JQ
+
+cat > "$WORK/assert_metric.jq" <<'JQ'
+def absv: if . < 0 then -. else . end;
+def near($a; $b; $tol): (($a - $b) | absv) <= $tol;
+def vnear($a; $b; $tol):
+  ($a | type) == "array" and ($b | type) == "array" and
+  ($a | length) == ($b | length) and
+  (reduce range(0; $a | length) as $i (true; . and near($a[$i]; $b[$i]; $tol)));
+def hex16: type == "string" and test("^[0-9a-f]{16}$");
+def expect($cond; $msg): if $cond then . else error($msg) end;
+def only($r; $name):
+  ([$r.parts[] | select(.name == $name)]) as $a
+  | if ($a | length) == 1 then $a[0] else error("expected one part named " + $name) end;
+
+.[0] as $r
+| .[1] as $pre
+| ($pre.parts | map({key: .name, value: .}) | from_entries) as $preMap
+| expect(near($r.scale; 0.01; 1e-6); "metric scale value")
+| expect($r.complete == false; "metric complete flag")
+| expect($r.triangles == 116; "metric triangles")
+| expect($r.triangles == ([$r.parts[].triangles | select(. != null)] | add); "metric triangles sum")
+| expect($r.bounds != null; "metric bounds null")
+| expect(vnear($r.bounds.min; [-0.045,-0.01,-0.01]; 1e-5) and vnear($r.bounds.max; [0.19,0.075,0.01]; 1e-5); "metric bounds")
+| expect(all(($r.parts[] | select(.evaluated == true));
+    .name as $n
+    | ($preMap[$n].evaluated == true) and
+      (.geometry == $preMap[$n].geometry) and
+      (.triangles == $preMap[$n].triangles));
+  "metric changes local geometry or triangles")
+| expect(all(($r.parts[] | select(.evaluated == false));
+    .name as $n
+    | ($preMap[$n].evaluated == false) and
+      .matrix == null and .bounds == null and .triangles == null and
+      .geometry == null and .issues == null);
+  "metric hidden/excluded fields")
+
+| only($r; "CleanCube") as $clean
+| expect($clean.evaluated == true; "metric CleanCube evaluated")
+| expect(vnear($clean.matrix; [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; 1e-9); "metric CleanCube matrix")
+| expect($clean.bounds != null and vnear($clean.bounds.min; [-0.005,-0.005,-0.005]; 1e-5) and vnear($clean.bounds.max; [0.005,0.005,0.005]; 1e-5); "metric CleanCube bounds")
+
+| only($r; "ChildCube") as $child
+| expect(vnear($child.matrix; [0,-1,0,0.10, 1,0,0,0.07, 0,0,1,0, 0,0,0,1]; 1e-5); "metric ChildCube matrix")
+| expect($child.bounds != null and vnear($child.bounds.min; [0.095,0.065,-0.005]; 1e-5) and vnear($child.bounds.max; [0.105,0.075,0.005]; 1e-5); "metric ChildCube bounds")
+
+| only($r; "GrandEmpty") as $grand
+| expect($grand.evaluated == true; "metric GrandEmpty evaluated")
+| expect(vnear($grand.matrix; [1,0,0,0, 0,1,0,0.05, 0,0,1,0, 0,0,0,1]; 1e-5); "metric GrandEmpty matrix")
+
+| only($r; "RootEmpty") as $root
+| expect($root.evaluated == true; "metric RootEmpty evaluated")
+| expect(vnear($root.matrix; [0,-1,0,0.10, 1,0,0,0.05, 0,0,1,0, 0,0,0,1]; 1e-5); "metric RootEmpty matrix")
+
+| only($r; "ModifierCube") as $mod
+| expect($mod.bounds != null and vnear($mod.bounds.min; [-0.005,-0.005,-0.005]; 1e-5) and vnear($mod.bounds.max; [0.025,0.005,0.005]; 1e-5) and $mod.triangles == 24; "metric modifier")
+
+| only($r; "SuspectNormals") as $sus
+| expect(vnear(($sus.issues.suspect_normals.samples | map(select(.loop == 0)) | .[0].location); [0.02,0,0]; 1e-6); "metric suspect loc 0")
+| expect(vnear(($sus.issues.suspect_normals.samples | map(select(.loop == 1)) | .[0].location); [0.03,0,0]; 1e-6); "metric suspect loc 1")
+| expect(vnear(($sus.issues.suspect_normals.samples | map(select(.loop == 2)) | .[0].location); [0.02,0.01,0]; 1e-6); "metric suspect loc 2")
+
+| only($r; "DegenerateFace") as $deg
+| expect(vnear($deg.issues.degenerate_faces.samples[0].location; [0.01,0.03,0]; 1e-6); "metric degenerate loc")
+
+| only($r; "NonManifold") as $nm
+| expect(any($nm.issues.non_manifold_edges.samples[]; .uses == 3 and .vertices == [0,1] and vnear(.location; [0.005,0,0]; 1e-6)); "metric nonmanifold loc")
+| "metric assertions passed"
 JQ
 
 run_inspect() {
@@ -352,6 +467,15 @@ if ! jq -e '
   exit 1
 fi
 
+"$BA" --runtime-dir "$RT" --session inspect-test script.run --code \
+  'return [D.objects.get("HiddenArrayCube").hide_viewport, C.view_layer.layer_collection.children.get("ExcludedCollection").exclude];' \
+  > "$WORK/flags.json"
+if ! jq -e '.result == [true, true]' "$WORK/flags.json" >/dev/null; then
+  echo "inspection changed visibility or exclusion flags" >&2
+  cat "$WORK/flags.json" >&2
+  exit 1
+fi
+
 "$BA" --runtime-dir "$RT" --session inspect-test session.save --path "$WORK/fixture.blend" >/dev/null
 "$BA" --runtime-dir "$RT" --session reopened session.open --path "$WORK/fixture.blend" >/dev/null
 run_inspect reopened "$WORK/reopen.json"
@@ -362,7 +486,30 @@ if ! cmp -s "$WORK/canon1.json" "$WORK/canon-reopen.json"; then
   exit 1
 fi
 
+"$BA" --runtime-dir "$RT" --session inspect-test script.run --code \
+  'C.scene.unit_settings.system = "METRIC"; C.scene.unit_settings.scale_length = 0.01; D.objects.get("SuspectNormals").location = [2, 0, 0]; D.objects.get("DegenerateFace").location = [0, 3, 0]; return true;' \
+  >/dev/null
+"$BA" --runtime-dir "$RT" --session inspect-test snapshot.save --name before-metric >/dev/null
+run_inspect inspect-test "$WORK/metric-run.json"
+cp "$WORK/result.json" "$WORK/metric.json"
+"$BA" --runtime-dir "$RT" --session inspect-test snapshot.diff --name before-metric > "$WORK/metric-diff.json"
+if ! jq -e '
+  .summary.added == 0 and .summary.changed == 0 and .summary.removed == 0 and
+  (.objects.added | length) == 0 and
+  (.objects.changed | length) == 0 and
+  (.objects.removed | length) == 0
+' "$WORK/metric-diff.json" >/dev/null; then
+  echo "metric inspection changed the scene" >&2
+  cat "$WORK/metric-diff.json" >&2
+  exit 1
+fi
+if ! jq -s -e -f "$WORK/assert_metric.jq" "$WORK/metric.json" "$WORK/result1.json" > "$WORK/assert-metric.out"; then
+  echo "metric contract assertions failed" >&2
+  cat "$WORK/assert-metric.out" >&2 || true
+  exit 1
+fi
+
 jq -r '
-  "ok: \(.parts | length) parts, \(.triangles) triangles, " +
+  "ok: \(.parts | length) parts (\(.triangles) triangles, complete=\(.complete), scale=\(.scale)), " +
   "bounds=\(.bounds | tojson), duplicate_ids=\(.duplicate_ids | tojson)"
 ' "$WORK/result1.json"
