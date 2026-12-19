@@ -9,11 +9,11 @@ use super::common::{
 };
 use super::formats::{parse_glb, GlbImage, GlbNode, GlbReport};
 use super::profiles::{
-    GAME_COLLISION_GRID_RESOLUTION, GAME_COLLISION_PROMISE, GAME_MAX_BOUNDS_ERROR_RATIO,
-    GAME_MAX_COLLISION_HIT_MISMATCH_RATIO, GAME_MAX_SURFACE_ERROR_RATIO, GAME_MAX_TEXTURE_PX,
-    GAME_MAX_TRIANGLES, GAME_MIN_PART_TRIANGLES, GAME_PRESERVE_BOUNDARIES, GAME_PRESERVE_SHARP,
-    GAME_PRESERVE_UV_SEAMS, GAME_WELD_DUPLICATE_VERTICES, PINNED_BAKU_COMMIT,
-    PINNED_BLENDER_VERSION,
+    game_preserve_uv_seams, GAME_COLLISION_GRID_RESOLUTION, GAME_COLLISION_PROMISE,
+    GAME_MAX_BOUNDS_ERROR_RATIO, GAME_MAX_COLLISION_HIT_MISMATCH_RATIO,
+    GAME_MAX_SURFACE_ERROR_RATIO, GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES, GAME_MIN_PART_TRIANGLES,
+    GAME_PRESERVE_BOUNDARIES, GAME_PRESERVE_SHARP, GAME_WELD_DUPLICATE_VERTICES,
+    PINNED_BAKU_COMMIT, PINNED_BLENDER_VERSION,
 };
 use super::sha256;
 
@@ -121,7 +121,7 @@ fn expected_parameters(input: &GameRoleInput<'_>) -> Value {
         "min_part_triangles": GAME_MIN_PART_TRIANGLES,
         "preserve_boundaries": GAME_PRESERVE_BOUNDARIES,
         "preserve_sharp": GAME_PRESERVE_SHARP,
-        "preserve_uv_seams": GAME_PRESERVE_UV_SEAMS,
+        "preserve_uv_seams": game_preserve_uv_seams(input.role),
         "weld_duplicate_vertices": GAME_WELD_DUPLICATE_VERTICES,
         "max_bounds_error_ratio": GAME_MAX_BOUNDS_ERROR_RATIO,
         "max_surface_error_ratio": GAME_MAX_SURFACE_ERROR_RATIO,
@@ -148,7 +148,7 @@ fn derive_script_params(input: &GameRoleInput<'_>) -> Value {
         "min_part_triangles": GAME_MIN_PART_TRIANGLES,
         "preserve_boundaries": GAME_PRESERVE_BOUNDARIES,
         "preserve_sharp": GAME_PRESERVE_SHARP,
-        "preserve_uv_seams": GAME_PRESERVE_UV_SEAMS,
+        "preserve_uv_seams": game_preserve_uv_seams(input.role),
         "weld_duplicate_vertices": GAME_WELD_DUPLICATE_VERTICES,
         "max_bounds_error_ratio": GAME_MAX_BOUNDS_ERROR_RATIO,
         "max_surface_error_ratio": GAME_MAX_SURFACE_ERROR_RATIO,
@@ -509,6 +509,33 @@ fn sort_unique_strings(value: &Value, label: &str) -> Result<Vec<String>, String
 
 fn close_enough(actual: f64, expected: f64, tolerance: f64) -> bool {
     (actual - expected).abs() <= tolerance * actual.abs().max(expected.abs()).max(1.0)
+}
+
+fn json_values_close(actual: &Value, expected: &Value, tolerance: f64) -> bool {
+    match (actual, expected) {
+        (Value::Number(_), Value::Number(_)) => match (actual.as_f64(), expected.as_f64()) {
+            (Some(left), Some(right)) => {
+                left.is_finite() && right.is_finite() && close_enough(left, right, tolerance)
+            }
+            _ => false,
+        },
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| json_values_close(a, b, tolerance))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| json_values_close(value, other, tolerance))
+                })
+        }
+        _ => actual == expected,
+    }
 }
 
 fn bounds_from_raw(bounds: &Option<super::formats::Bounds>, label: &str) -> Result<Value, String> {
@@ -2088,7 +2115,87 @@ pub(super) fn validate_collision_scope(value: &Value) -> Result<Value, String> {
     }))
 }
 
-fn decode_image(image: &GlbImage, label: &str) -> Result<(u32, u32, Vec<u8>, String), String> {
+fn image_bit_depth(data: &[u8], format: image::ImageFormat, label: &str) -> Result<u8, String> {
+    let bit_depth = match format {
+        image::ImageFormat::Png => {
+            if data.len() < 29
+                || data[..8] != [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+                || data[12..16] != *b"IHDR"
+            {
+                return Err(format!("{label} PNG header/IHDR is invalid"));
+            }
+            let color_type = data[25];
+            if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                return Err(format!(
+                    "{label} PNG color type {color_type} is unsupported"
+                ));
+            }
+            data[24]
+        }
+        image::ImageFormat::Jpeg => {
+            let mut index = 2usize;
+            let mut precision = None;
+            while index + 2 <= data.len() {
+                if data[index] != 0xff {
+                    return Err(format!("{label} JPEG segment marker is invalid"));
+                }
+                while index < data.len() && data[index] == 0xff {
+                    index += 1;
+                }
+                if index >= data.len() {
+                    break;
+                }
+                let marker = data[index];
+                index += 1;
+                if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) {
+                    continue;
+                }
+                if marker == 0xda {
+                    break;
+                }
+                if index + 2 > data.len() {
+                    break;
+                }
+                let length = u16::from_be_bytes([data[index], data[index + 1]]) as usize;
+                if length < 2 || index + length > data.len() {
+                    return Err(format!("{label} JPEG segment length is invalid"));
+                }
+                if matches!(
+                    marker,
+                    0xc0 | 0xc1
+                        | 0xc2
+                        | 0xc3
+                        | 0xc5
+                        | 0xc6
+                        | 0xc7
+                        | 0xc9
+                        | 0xca
+                        | 0xcb
+                        | 0xcd
+                        | 0xce
+                        | 0xcf
+                ) {
+                    if length < 8 {
+                        return Err(format!("{label} JPEG SOF segment is truncated"));
+                    }
+                    precision = Some(data[index + 2]);
+                    break;
+                }
+                index += length;
+            }
+            precision.ok_or_else(|| format!("{label} JPEG has no SOF precision marker"))?
+        }
+        other => return Err(format!("{label} uses unsupported image format {other:?}")),
+    };
+    if bit_depth != 8 {
+        return Err(format!(
+            "{label} image bit depth {bit_depth} is unsupported; original 8-bit source and artifact images are required (no silent down-conversion)"
+        ));
+    }
+    Ok(bit_depth)
+}
+
+fn decode_image(image: &GlbImage, label: &str) -> Result<(u32, u32, Vec<u8>, String, u8), String> {
     let format = match image.mime_type.as_deref() {
         Some("image/png") => image::ImageFormat::Png,
         Some("image/jpeg") => image::ImageFormat::Jpeg,
@@ -2099,6 +2206,7 @@ fn decode_image(image: &GlbImage, label: &str) -> Result<(u32, u32, Vec<u8>, Str
     if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
         return Err(format!("{label} uses unsupported image format {format:?}"));
     }
+    let bit_depth = image_bit_depth(&image.data, format, label)?;
     let decoded = image::load_from_memory_with_format(&image.data, format)
         .map_err(|err| format!("{label} image could not be decoded: {err}"))?;
     let rgba = decoded.to_rgba8();
@@ -2106,7 +2214,13 @@ fn decode_image(image: &GlbImage, label: &str) -> Result<(u32, u32, Vec<u8>, Str
     if width == 0 || height == 0 {
         return Err(format!("{label} decoded image has zero dimensions"));
     }
-    Ok((width, height, rgba.into_raw(), format!("{format:?}")))
+    Ok((
+        width,
+        height,
+        rgba.into_raw(),
+        format!("{format:?}"),
+        bit_depth,
+    ))
 }
 
 fn image_key(image: &GlbImage, index: usize, label: &str) -> Result<String, String> {
@@ -2152,14 +2266,19 @@ fn compare_image_fidelity(base: &GlbReport, artifact: &GlbReport) -> Result<Valu
     let mut images = Vec::new();
     for (key, base_image) in &base_by_key {
         let artifact_image = artifact_by_key[key];
-        let (base_w, base_h, base_rgba, base_format) =
+        let (base_w, base_h, base_rgba, base_format, base_bit_depth) =
             decode_image(base_image, &format!("baseline image '{key}'"))?;
-        let (artifact_w, artifact_h, artifact_rgba, artifact_format) =
+        let (artifact_w, artifact_h, artifact_rgba, artifact_format, artifact_bit_depth) =
             decode_image(artifact_image, &format!("derived image '{key}'"))?;
         if (base_w, base_h) != (artifact_w, artifact_h) {
             return Err(format!(
                 "decoded image dimensions differ for '{key}': {}x{} vs {}x{}",
                 base_w, base_h, artifact_w, artifact_h
+            ));
+        }
+        if base_bit_depth != 8 || artifact_bit_depth != 8 || base_bit_depth != artifact_bit_depth {
+            return Err(format!(
+                "image bit depth differs or is unsupported for '{key}': source {base_bit_depth}, artifact {artifact_bit_depth}; original 8-bit equality is required"
             ));
         }
         if base_image.width != Some(base_w) || base_image.height != Some(base_h) {
@@ -2194,6 +2313,8 @@ fn compare_image_fidelity(base: &GlbReport, artifact: &GlbReport) -> Result<Valu
             "width": base_w,
             "height": base_h,
             "channels": 4,
+            "source_bit_depth": base_bit_depth,
+            "artifact_bit_depth": artifact_bit_depth,
             "source_format": base_format,
             "artifact_format": artifact_format,
             "source_bytes": base_image.data.len(),
@@ -2210,6 +2331,9 @@ fn compare_image_fidelity(base: &GlbReport, artifact: &GlbReport) -> Result<Valu
     Ok(json!({
         "decoded": true,
         "method": "decoded_rgba8_pixel_equality",
+        "bit_depth_policy": "require_original_8_bit_source_and_artifact",
+        "supported_bit_depths": [8],
+        "original_bit_depth_required": true,
         "byte_exact_required": false,
         "all_pixels_equal": true,
         "image_count": images.len(),
@@ -2425,18 +2549,25 @@ fn validate_summary_against_derive(
 ) -> Result<(), String> {
     let verify_summary = object(verify_summary, label)?;
     let derive_summary = object(derive_summary, "derive.artifact")?;
-    for key in [
-        "triangles",
-        "materials",
-        "materials_detail",
-        "images",
-        "fingerprint",
-    ] {
+    for key in ["triangles", "materials", "images", "fingerprint"] {
         if verify_summary.get(key) != derive_summary.get(key) {
             return Err(format!(
                 "{label}.{key} differs from derive artifact summary"
             ));
         }
+    }
+    if !json_values_close(
+        verify_summary
+            .get("materials_detail")
+            .unwrap_or(&Value::Null),
+        derive_summary
+            .get("materials_detail")
+            .unwrap_or(&Value::Null),
+        1e-9,
+    ) {
+        return Err(format!(
+            "{label}.materials_detail differs from derive artifact summary"
+        ));
     }
     let verify_parts = validate_placeholder_parts(
         verify_summary
@@ -2494,13 +2625,17 @@ fn validate_summary_against_derive(
                     } else {
                         let left = array(left, label)?;
                         let right = array(right, label)?;
-                        if left.len() != right.len()
-                            || left.iter().zip(right).any(|(x, y)| {
-                                (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN))
-                                    .abs()
-                                    > 1e-5
-                            })
-                        {
+                        let same = left.len() == right.len()
+                            && left.len() == 3
+                            && left.iter().zip(right).all(|(x, y)| {
+                                matches!(
+                                    (x.as_f64(), y.as_f64()),
+                                    (Some(a), Some(b)) if a.is_finite()
+                                        && b.is_finite()
+                                        && (a - b).abs() <= 1e-5
+                                )
+                            });
+                        if !same {
                             return Err(format!(
                                 "{label}.parts[{id}].dimensions differs from derive artifact"
                             ));
@@ -2781,7 +2916,10 @@ fn validate_and_normalize(
         return Err("derive.level does not match the requested LOD".into());
     }
     let expected_params = expected_parameters(input);
-    if derive_obj.get("parameters") != Some(&expected_params) {
+    if !derive_obj
+        .get("parameters")
+        .is_some_and(|value| json_values_close(value, &expected_params, 1e-12))
+    {
         return Err("derive.parameters differs from the fixed game derivation config".into());
     }
     let tool = validate_tool(
@@ -2828,7 +2966,11 @@ fn validate_and_normalize(
     if source_info["materials"] != artifact_info["materials"] {
         return Err("derived artifact material names differ from source".into());
     }
-    if source_info["materials_detail"] != artifact_info["materials_detail"] {
+    if !json_values_close(
+        &source_info["materials_detail"],
+        &artifact_info["materials_detail"],
+        1e-9,
+    ) {
         return Err("derived artifact material/PBR details differ from source".into());
     }
     if source_info["images"] != artifact_info["images"] {
@@ -2965,7 +3107,10 @@ fn validate_and_normalize(
     {
         return Err("verify.artifact does not bind the staged derived artifact".into());
     }
-    if verify_obj.get("parameters") != Some(&expected_params) {
+    if !verify_obj
+        .get("parameters")
+        .is_some_and(|value| json_values_close(value, &expected_params, 1e-12))
+    {
         return Err("verify.parameters differs from the fixed game derivation config".into());
     }
     let verify_tool = validate_tool(
@@ -2987,7 +3132,11 @@ fn validate_and_normalize(
             .is_none_or(|value| !close_enough(value, source_diagonal, 1e-5))
         || v_source.get("parts").and_then(Value::as_u64) != Some(input.target_parts.len() as u64)
         || v_source.get("materials") != source_info.get("materials")
-        || v_source.get("materials_detail") != source_info.get("materials_detail")
+        || !json_values_close(
+            v_source.get("materials_detail").unwrap_or(&Value::Null),
+            source_info.get("materials_detail").unwrap_or(&Value::Null),
+            1e-9,
+        )
         || v_source.get("images") != source_info.get("images")
         || v_source.get("fingerprint") != source_info.get("fingerprint")
     {
@@ -3003,7 +3152,11 @@ fn validate_and_normalize(
         1e-5,
         "verify.source.bounds",
     )?;
-    if v_source.get("dimensions") != source_info.get("dimensions") {
+    if !json_values_close(
+        v_source.get("dimensions").unwrap_or(&Value::Null),
+        source_info.get("dimensions").unwrap_or(&Value::Null),
+        1e-9,
+    ) {
         return Err("verify.source.dimensions differs from derive source".into());
     }
     let verify_artifact_info = validate_summary(
@@ -3024,7 +3177,13 @@ fn validate_and_normalize(
             .ok_or_else(|| "derive.artifact is missing".to_string())?,
         "verify.artifact_scene",
     )?;
-    if verify_obj["artifact_scene"].get("materials_detail") != source_info.get("materials_detail") {
+    if !json_values_close(
+        verify_obj["artifact_scene"]
+            .get("materials_detail")
+            .unwrap_or(&Value::Null),
+        source_info.get("materials_detail").unwrap_or(&Value::Null),
+        1e-9,
+    ) {
         return Err("verify reopened material/PBR details differ from source".into());
     }
     let verify_checks = validate_verify_checks(
@@ -3033,7 +3192,11 @@ fn validate_and_normalize(
             .ok_or_else(|| "verify.checks is missing".to_string())?,
         input.role,
     )?;
-    if verify_obj.get("part_mapping") != derive_obj.get("part_mapping") {
+    if !json_values_close(
+        verify_obj.get("part_mapping").unwrap_or(&Value::Null),
+        derive_obj.get("part_mapping").unwrap_or(&Value::Null),
+        1e-9,
+    ) {
         return Err("verify.part_mapping differs from derive.part_mapping".into());
     }
     if verify_obj.get("collision_scope") != derive_obj.get("collision_scope") {
@@ -3064,6 +3227,8 @@ fn validate_and_normalize(
         "max_part_error_ratio",
         "verify.measurements.bounds",
     )?;
+    let d_bounds = object(&bounds_error, "derive.measurements.bounds")?;
+    let d_bounds_max = f64_value(d_bounds, "max_error_m", "derive.measurements.bounds")?;
     if !close_enough(v_ratio, GAME_MAX_BOUNDS_ERROR_RATIO, 1e-12)
         || !close_enough(
             v_tolerance,
@@ -3087,12 +3252,23 @@ fn validate_and_normalize(
             .and_then(Value::as_bool)
             != Some(true)
         || v_bounds.get("within_tolerance").and_then(Value::as_bool) != Some(true)
-        || v_bounds.get("max_delta_m") != bounds_error.get("max_error_m")
+        || !close_enough(max_delta, d_bounds_max, 1e-9)
     {
         return Err("verify.measurements.bounds does not match the derive bounds evidence".into());
     }
     let v_surface = child_object(v_measurements, "surface", "verify.measurements")?;
     let d_surface = object(&surface_error, "surface")?;
+    let v_surface_part_ratio = f64_value(
+        v_surface,
+        "max_part_error_ratio",
+        "verify.measurements.surface",
+    )?;
+    let v_surface_max = f64_value(v_surface, "max_error_m", "verify.measurements.surface")?;
+    let v_surface_rms = f64_value(v_surface, "rms_error_m", "verify.measurements.surface")?;
+    let v_surface_error_ratio = f64_value(v_surface, "error_ratio", "verify.measurements.surface")?;
+    let v_surface_tolerance = f64_value(v_surface, "tolerance_m", "verify.measurements.surface")?;
+    let v_surface_tolerance_ratio =
+        f64_value(v_surface, "tolerance_ratio", "verify.measurements.surface")?;
     if string(v_surface, "method", "verify.measurements.surface")?
         != "bidirectional_surface_samples_to_surface"
         || string(v_surface, "sample_method", "verify.measurements.surface")?
@@ -3105,19 +3281,69 @@ fn validate_and_normalize(
             .get("barycentric_interior_samples_per_triangle")
             .and_then(Value::as_u64)
             != Some(4)
-        || v_surface.get("directions") != d_surface.get("directions")
-        || v_surface.get("sample_count") != d_surface.get("sample_count")
-        || v_surface.get("vertex_samples") != d_surface.get("vertex_samples")
-        || v_surface.get("interior_samples") != d_surface.get("interior_samples")
-        || v_surface.get("max_error_m") != d_surface.get("max_error_m")
-        || v_surface.get("rms_error_m") != d_surface.get("rms_error_m")
-        || v_surface.get("error_ratio") != d_surface.get("error_ratio")
-        || v_surface.get("tolerance_ratio") != d_surface.get("tolerance_ratio")
-        || v_surface.get("tolerance_m") != d_surface.get("tolerance_m")
-        || v_surface
-            .get("max_part_error_ratio")
-            .and_then(Value::as_f64)
-            .is_none_or(|value| value > GAME_MAX_SURFACE_ERROR_RATIO + 1e-12)
+        || !json_values_close(
+            v_surface.get("directions").unwrap_or(&Value::Null),
+            d_surface.get("directions").unwrap_or(&Value::Null),
+            1e-9,
+        )
+        || !json_values_close(
+            v_surface.get("sample_count").unwrap_or(&Value::Null),
+            d_surface.get("sample_count").unwrap_or(&Value::Null),
+            1e-9,
+        )
+        || !json_values_close(
+            v_surface.get("vertex_samples").unwrap_or(&Value::Null),
+            d_surface.get("vertex_samples").unwrap_or(&Value::Null),
+            1e-9,
+        )
+        || !json_values_close(
+            v_surface.get("interior_samples").unwrap_or(&Value::Null),
+            d_surface.get("interior_samples").unwrap_or(&Value::Null),
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_max,
+            f64_value(d_surface, "max_error_m", "derive.measurements.surface")?,
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_rms,
+            f64_value(d_surface, "rms_error_m", "derive.measurements.surface")?,
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_error_ratio,
+            f64_value(d_surface, "error_ratio", "derive.measurements.surface")?,
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_tolerance_ratio,
+            f64_value(d_surface, "tolerance_ratio", "derive.measurements.surface")?,
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_tolerance,
+            f64_value(d_surface, "tolerance_m", "derive.measurements.surface")?,
+            1e-9,
+        )
+        || !close_enough(
+            v_surface_part_ratio,
+            f64_value(
+                d_surface,
+                "max_part_error_ratio",
+                "derive.measurements.surface",
+            )?,
+            1e-9,
+        )
+        || v_surface_max < 0.0
+        || v_surface_rms < 0.0
+        || v_surface_rms > v_surface_max + 1e-12
+        || v_surface_max > v_surface_tolerance + 1e-12
+        || v_surface_error_ratio < 0.0
+        || v_surface_tolerance_ratio <= 0.0
+        || (v_surface_tolerance_ratio - GAME_MAX_SURFACE_ERROR_RATIO).abs() > 1e-12
+        || v_surface_part_ratio < 0.0
+        || v_surface_part_ratio > v_surface_tolerance_ratio + 1e-12
         || v_surface
             .get("own_part_tolerances_enforced")
             .and_then(Value::as_bool)
@@ -3215,7 +3441,11 @@ fn validate_and_normalize(
             || v_hit.get("passed").and_then(Value::as_bool) != Some(true)
             || v_hit.get("actual_occupancy_match").and_then(Value::as_bool) != Some(true)
             || v_hit.get("actual_counts_match").and_then(Value::as_bool) != Some(true)
-            || v_hit.get("expected") != measurements.get("collision_hit")
+            || !json_values_close(
+                v_hit.get("expected").unwrap_or(&Value::Null),
+                measurements.get("collision_hit").unwrap_or(&Value::Null),
+                1e-9,
+            )
         {
             return Err("verify collision occupancy evidence is incomplete or not passing".into());
         }
@@ -3818,4 +4048,236 @@ pub(super) fn validate_normalized_collision_hit(
         "collision_hit.applicable",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbImage, RgbaImage};
+    use std::io::Cursor;
+
+    fn encoded(image: DynamicImage, format: ImageFormat) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        image.write_to(&mut cursor, format).unwrap();
+        cursor.into_inner()
+    }
+
+    fn rgba8_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let image: RgbaImage = ImageBuffer::from_raw(width, height, bytes).unwrap();
+        encoded(DynamicImage::ImageRgba8(image), ImageFormat::Png)
+    }
+
+    fn rgb8_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let image: RgbImage = ImageBuffer::from_raw(width, height, bytes).unwrap();
+        encoded(DynamicImage::ImageRgb8(image), ImageFormat::Png)
+    }
+
+    fn rgb16_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u16; 3]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&pixel(x, y));
+            }
+        }
+        let image: ImageBuffer<Rgb<u16>, Vec<u16>> =
+            ImageBuffer::from_raw(width, height, bytes).unwrap();
+        encoded(DynamicImage::ImageRgb16(image), ImageFormat::Png)
+    }
+
+    fn glb_report(data: Vec<u8>, width: u32, height: u32) -> GlbReport {
+        let sha256 = sha256::hash_bytes(&data);
+        GlbReport {
+            format: "glTF 2.0 binary".into(),
+            bytes: 0,
+            gltf_version: "2.0".into(),
+            generator: None,
+            bounds_gltf_meters: None,
+            bounds_zup_meters: None,
+            dimensions_meters: None,
+            triangles: 0,
+            meshes: 0,
+            nodes: Vec::new(),
+            node_ids: Vec::new(),
+            duplicate_ids: Vec::new(),
+            materials: Vec::new(),
+            images: vec![GlbImage {
+                name: Some("tex".into()),
+                mime_type: Some("image/png".into()),
+                stored: "embedded".into(),
+                uri: None,
+                buffer_view: Some(0),
+                sha256: Some(sha256.clone()),
+                bytes: Some(data.len() as u64),
+                width: Some(width),
+                height: Some(height),
+                data,
+            }],
+            textures: 1,
+            buffers: 1,
+            external_uris: Vec::new(),
+            extensions_used: Vec::new(),
+            extensions_required: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pixel_fidelity_requires_equal_original_8_bit_images() {
+        let source = rgba8_png(2, 2, |x, y| {
+            [100 + (x as u8) * 20, 80 + (y as u8) * 30, 60, 255]
+        });
+        let identical = source.clone();
+        let low_bit_changed = rgba8_png(2, 2, |x, y| {
+            let base = 100 + (x as u8) * 20;
+            [
+                if x == 1 && y == 0 { base + 1 } else { base },
+                80 + (y as u8) * 30,
+                60,
+                255,
+            ]
+        });
+        let output = compare_image_fidelity(
+            &glb_report(source.clone(), 2, 2),
+            &glb_report(identical, 2, 2),
+        )
+        .expect("identical original 8-bit images must match");
+        assert_eq!(
+            output["bit_depth_policy"],
+            "require_original_8_bit_source_and_artifact"
+        );
+        assert_eq!(output["supported_bit_depths"], json!([8]));
+        assert_eq!(output["images"][0]["source_bit_depth"], 8);
+        assert_eq!(output["images"][0]["artifact_bit_depth"], 8);
+
+        let error = compare_image_fidelity(
+            &glb_report(source, 2, 2),
+            &glb_report(low_bit_changed, 2, 2),
+        )
+        .expect_err("a changed 8-bit low bit must not compare equal");
+        assert!(error.contains("decoded RGBA pixels differ"), "{error}");
+    }
+
+    #[test]
+    fn pixel_fidelity_rejects_16_bit_source_or_artifact_without_downconversion() {
+        let source8 = rgb8_png(2, 1, |_, _| [100, 100, 100]);
+        let artifact16 = rgb16_png(2, 1, |x, _| [25700 + x as u16, 25700, 25700]);
+        let error = compare_image_fidelity(
+            &glb_report(source8.clone(), 2, 1),
+            &glb_report(artifact16.clone(), 2, 1),
+        )
+        .expect_err("16-bit artifact must be rejected before RGBA8 comparison");
+        assert!(error.contains("bit depth 16 is unsupported"), "{error}");
+
+        let error =
+            compare_image_fidelity(&glb_report(artifact16, 2, 1), &glb_report(source8, 2, 1))
+                .expect_err("16-bit source must be rejected before RGBA8 comparison");
+        assert!(error.contains("bit depth 16 is unsupported"), "{error}");
+
+        let equal16 = rgb16_png(2, 1, |_, _| [32896, 32896, 32896]);
+        let error = compare_image_fidelity(
+            &glb_report(equal16.clone(), 2, 1),
+            &glb_report(equal16, 2, 1),
+        )
+        .expect_err("even identical 16-bit images are outside the v1 policy");
+        assert!(error.contains("bit depth 16 is unsupported"), "{error}");
+    }
+
+    #[test]
+    fn pixel_fidelity_rejects_64_distinct_16_bit_values_that_collapse_to_8_bit() {
+        let source8 = rgb8_png(64, 1, |_, _| [100, 100, 100]);
+        let artifact16 = rgb16_png(64, 1, |x, _| [25700 + x as u16, 25700, 25700]);
+        let artifact_decoded =
+            image::load_from_memory_with_format(&artifact16, ImageFormat::Png).unwrap();
+        let collapsed = artifact_decoded.to_rgba8();
+        assert!(collapsed
+            .pixels()
+            .all(|pixel| pixel.0 == [100, 100, 100, 255]));
+        assert_eq!(
+            (0..64)
+                .map(|x| 25700u16 + x)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            64
+        );
+
+        let error =
+            compare_image_fidelity(&glb_report(source8, 64, 1), &glb_report(artifact16, 64, 1))
+                .expect_err(
+                    "64 distinct 16-bit red values collapsing to eight-bit must be rejected",
+                );
+        assert!(error.contains("bit depth 16 is unsupported"), "{error}");
+    }
+
+    #[test]
+    fn numeric_json_comparison_accepts_zero_and_equal_numbers_but_not_tolerance_mismatch() {
+        let actual = json!({
+            "max_delta_m": 0,
+            "max_error_m": 4.210472012822208e-6,
+            "directions": {"a": {"max_error_m": 0, "rms_error_m": 0.0}},
+        });
+        let expected = json!({
+            "max_delta_m": 0.0,
+            "max_error_m": 4.210472012822208e-6,
+            "directions": {"a": {"max_error_m": 0.0, "rms_error_m": 0}},
+        });
+        assert!(json_values_close(&actual, &expected, 1e-12));
+        assert!(!json_values_close(&json!(0.000001), &json!(0.0), 1e-9));
+        assert!(!json_values_close(&json!(null), &json!(0.0), 1e-9));
+        assert!(!json_values_close(&json!("0"), &json!(0.0), 1e-9));
+    }
+
+    fn summary_with_dimensions(dimensions: Value) -> Value {
+        json!({
+            "triangles": 12,
+            "materials": ["ShellPaint"],
+            "materials_detail": [{"name": "ShellPaint", "pbr": {"roughness": 1}}],
+            "images": [],
+            "fingerprint": "abcdef0123456789",
+            "parts": [{
+                "id": "shell",
+                "label": "Shell",
+                "name": "Shell",
+                "parent": null,
+                "type": "MESH",
+                "triangles": 12,
+                "materials": ["ShellPaint"],
+                "material_slots": ["ShellPaint"],
+                "material_face_counts": [{"slot": 0, "material": "ShellPaint", "faces": 12}],
+                "material_assignment_fingerprint": "abcdef0123456789",
+                "uv_layers": ["UVMap"],
+                "uv_bindings": [{"name": "UVMap", "fingerprint": "abcdef0123456789"}],
+                "uv_binding_fingerprint": "abcdef0123456789",
+                "fingerprint": "abcdef0123456789",
+                "bounds": null,
+                "dimensions": dimensions
+            }]
+        })
+    }
+
+    #[test]
+    fn summary_derive_comparison_accepts_number_forms_and_rejects_non_numeric_dimensions() {
+        let verify = summary_with_dimensions(json!([1.0, 0.25, 0]));
+        let derive = summary_with_dimensions(json!([1, 0.25, 0.0]));
+        validate_summary_against_derive(&verify, &derive, "verify.artifact_scene")
+            .expect("equal numeric values in different JSON representations must match");
+
+        let invalid = summary_with_dimensions(json!([null, 0.25, 0]));
+        let error = validate_summary_against_derive(&invalid, &derive, "verify.artifact_scene")
+            .expect_err("missing/non-numeric dimensions must not pass via NaN comparison");
+        assert!(error.contains("dimensions differs"), "{error}");
+
+        let wrong = summary_with_dimensions(json!([1.001, 0.25, 0]));
+        assert!(validate_summary_against_derive(&wrong, &derive, "verify.artifact_scene").is_err());
+    }
 }

@@ -125,9 +125,10 @@ PY
 # 1. Centimeter fixture: external texture, parent EMPTY, one closed shell.
 # ---------------------------------------------------------------------------
 log "1. Build centimeter textured single-shell live fixture"
-"$MAGICK" -size 8x8 gradient:'#ff8000-#205080' "$WORK/src/tex.png"
+"$MAGICK" -size 8x8 gradient:'#ff8000-#205080' -depth 8 PNG24:"$WORK/src/tex.png"
 printf '// user hand-edited script sentinel\n' > "$WORK/src/hand.js"
 TEX_SHA=$(sha_of "$WORK/src/tex.png")
+TEX_BYTES=$(stat -c '%s' "$WORK/src/tex.png")
 HAND_SHA=$(sha_of "$WORK/src/hand.js")
 bk_session live session reset --width 64 --height 64 >/dev/null
 bk_session live script - --params "{\"img\":\"$WORK/src/tex.png\"}" >/dev/null <<'JS'
@@ -240,7 +241,7 @@ jq -e --arg sha "$TEX_SHA" '
     (.threshold != null) and (.evidence|type)=="object" and
     (.evidence.binding == $b) and (.status=="pass") and (.severity=="required")))
 ' "$PKG/manifest.json" >/dev/null || fail "check records missing fields, binding or not passing"
-jq -e --arg sha "$TEX_SHA" --arg resolved "$WORK/src/tex.png" '
+jq -e --arg sha "$TEX_SHA" --arg resolved "$WORK/src/tex.png" --argjson tex_bytes "$TEX_BYTES" '
   (.freeze.dependencies.images | length) == 1 and
   (.freeze.dependencies.images[0] |
     .storage == "file" and .source == "FILE" and .colorspace == "sRGB" and
@@ -251,7 +252,7 @@ jq -e --arg sha "$TEX_SHA" --arg resolved "$WORK/src/tex.png" '
     .usages[0].slot == 0 and .usages[0].channel == "Base Color") and
   (.freeze.dependencies.files | length) == 1 and
   .freeze.dependencies.files[0].sha256 == $sha and
-  .freeze.dependencies.files[0].bytes == 344
+  .freeze.dependencies.files[0].bytes == $tex_bytes
 ' "$PKG/manifest.json" >/dev/null || fail "dependency freeze manifest wrong"
 jq -e '
   .outputs.glb.raw.bounds_zup_meters.min == [-0.009999999776482582,-0.009999999776482582,0] and
@@ -294,9 +295,9 @@ jq -e --arg p "$PKG/print/asset.stl" '.outputs.stl.readback.import.path == $p' "
   || fail "manifest readback path was not normalized to final output"
 
 # Independent raw parsing of the actual delivered files.
-python3 - "$PKG/web/asset.glb" "$PKG/print/asset.stl" "$TEX_SHA" <<'PY'
+python3 - "$PKG/web/asset.glb" "$PKG/print/asset.stl" "$TEX_SHA" "$TEX_BYTES" <<'PY'
 import hashlib, json, struct, sys
-glb_path, stl_path, tex_sha = sys.argv[1:]
+glb_path, stl_path, tex_sha, tex_bytes = sys.argv[1:]
 blob = open(glb_path, "rb").read()
 magic, version, total = struct.unpack_from("<III", blob, 0)
 assert magic == 0x46546c67 and version == 2 and total == len(blob)
@@ -313,7 +314,7 @@ img = doc["images"][0]
 bv = doc["bufferViews"][img["bufferView"]]
 data = blob[bin_start + bv.get("byteOffset", 0): bin_start + bv.get("byteOffset", 0) + bv["byteLength"]]
 assert hashlib.sha256(data).hexdigest() == tex_sha
-assert len(data) == 344
+assert len(data) == int(tex_bytes)
 extras = {n["name"]: n.get("extras", {}) for n in doc["nodes"]}
 assert extras["Shell"] == {"bk_id": "shell", "bk_label": "Shell"}
 assert extras["AssetRoot"] == {"bk_id": "asset-root", "bk_label": "Asset Root"}
@@ -1188,7 +1189,8 @@ jq -e '
   .profile.config.collision_scope == "static_simplified_triangle_mesh" and
   .profile.config.preserve_boundaries == true and
   .profile.config.preserve_sharp == false and
-  .profile.config.preserve_uv_seams == false and
+  .profile.config.preserve_uv_seams == true and
+  .profile.config.collision_preserve_uv_seams == false and
   .profile.config.weld_duplicate_vertices == true and
   (.outputs | has("glb") and (has("stl") | not)) and
   (.binding.outputs | keys) == ["glb"] and
@@ -1360,7 +1362,7 @@ expected_params = {
     "action": "derive", "method": "ba.mesh.decimate", "decimate_type": "COLLAPSE",
     "device": "CPU", "units": "meters", "axes": {"up": "Z", "width": "X", "front": "-Y"},
     "min_part_triangles": 16, "preserve_boundaries": True, "preserve_sharp": False,
-    "preserve_uv_seams": False, "weld_duplicate_vertices": True,
+    "weld_duplicate_vertices": True,
     "max_bounds_error_ratio": 0.02, "max_surface_error_ratio": 0.05,
     "max_collision_hit_mismatch_ratio": 0.05,
 }
@@ -1371,7 +1373,8 @@ for role, ratio, level in [("lod", 0.5, 1), ("collision", 0.2, None)]:
     assert d["independent"] is True and d["parent_sha256"] == base_sha
     assert d["parent_path"] == "web/asset.glb" and d["parent_lod"] == 0
     assert d["level"] == level
-    assert d["parameters"] == {**expected_params, "kind": role, "ratio": ratio, "level": level}
+    assert d["parameters"] == {**expected_params, "kind": role, "ratio": ratio, "level": level,
+                               "preserve_uv_seams": role == "lod"}
     assert d["source_triangles"] == base_tri
     assert out["raw_triangles"] == d["artifact_triangles"] == d["budget"]["actual_triangles"]
     assert d["artifact_triangles"] < d["source_triangles"]
@@ -1392,9 +1395,12 @@ for role, ratio, level in [("lod", 0.5, 1), ("collision", 0.2, None)]:
     assert len(links) == 1 and links[0]["material"] == "ShellPaint" and links[0]["channel"] == "baseColorTexture"
     pixels = d["image_pixels"]
     assert pixels["decoded"] is True and pixels["method"] == "decoded_rgba8_pixel_equality"
+    assert pixels["bit_depth_policy"] == "require_original_8_bit_source_and_artifact"
+    assert pixels["supported_bit_depths"] == [8] and pixels["original_bit_depth_required"] is True
     assert pixels["byte_exact_required"] is False and pixels["all_pixels_equal"] is True
     assert len(pixels["images"]) == 1 and pixels["images"][0]["channels"] == 4
     image = pixels["images"][0]
+    assert image["source_bit_depth"] == 8 and image["artifact_bit_depth"] == 8
     assert image["decoded_pixels_checked"] is True and image["pixels_equal"] is True
     assert image["source_rgba_sha256"] == image["artifact_rgba_sha256"]
     assert image["name"] in [x["name"] for x in d["materials"]["source_image_inventory"]]

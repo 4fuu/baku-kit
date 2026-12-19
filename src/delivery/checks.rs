@@ -5,11 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::runtime::protocol::EXPECTED_BA_VERSION;
 
 use super::profiles::{
-    GAME_COLLISION_RATIO, GAME_LOD1_RATIO, GAME_MAX_BOUNDS_ERROR_RATIO,
+    game_preserve_uv_seams, GAME_COLLISION_RATIO, GAME_LOD1_RATIO, GAME_MAX_BOUNDS_ERROR_RATIO,
     GAME_MAX_COLLISION_HIT_MISMATCH_RATIO, GAME_MAX_SURFACE_ERROR_RATIO, GAME_MAX_TEXTURE_PX,
     GAME_MAX_TRIANGLES, GAME_MIN_PART_TRIANGLES, GAME_PRESERVE_BOUNDARIES, GAME_PRESERVE_SHARP,
-    GAME_PRESERVE_UV_SEAMS, GAME_WELD_DUPLICATE_VERTICES, PINNED_BAKU_COMMIT,
-    PINNED_BLENDER_VERSION,
+    GAME_WELD_DUPLICATE_VERTICES, PINNED_BAKU_COMMIT, PINNED_BLENDER_VERSION,
 };
 use super::render::{
     validate_render_output, validate_render_transform, RENDER_FORMAT, RENDER_PNG_COUNT,
@@ -975,12 +974,22 @@ fn validate_derived_materials(
     )?;
     if pixels.get("decoded").and_then(Value::as_bool) != Some(true)
         || pixels.get("method").and_then(Value::as_str) != Some("decoded_rgba8_pixel_equality")
+        || pixels.get("bit_depth_policy").and_then(Value::as_str)
+            != Some("require_original_8_bit_source_and_artifact")
+        || pixels
+            .get("original_bit_depth_required")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || pixels
+            .get("supported_bit_depths")
+            .and_then(Value::as_array)
+            .is_none_or(|depths| depths.len() != 1 || depths[0].as_u64() != Some(8))
         || pixels.get("byte_exact_required").and_then(Value::as_bool) != Some(false)
         || pixels.get("all_pixels_equal").and_then(Value::as_bool) != Some(true)
         || pixels.get("image_count").and_then(Value::as_u64) != Some(raw_texture_count)
     {
         return Err(err(
-            "decoded pixel fidelity requires decoded_rgba8_pixel_equality with byte_exact_required=false"
+            "decoded pixel fidelity requires original 8-bit images and decoded_rgba8_pixel_equality with byte_exact_required=false"
                 .into(),
         ));
     }
@@ -1001,6 +1010,10 @@ fn validate_derived_materials(
         let width = required_u64(image, "width", status, "image_pixels.images[]")?;
         let height = required_u64(image, "height", status, "image_pixels.images[]")?;
         let channels = required_u64(image, "channels", status, "image_pixels.images[]")?;
+        let source_bit_depth =
+            required_u64(image, "source_bit_depth", status, "image_pixels.images[]")?;
+        let artifact_bit_depth =
+            required_u64(image, "artifact_bit_depth", status, "image_pixels.images[]")?;
         let source_bytes = required_u64(image, "source_bytes", status, "image_pixels.images[]")?;
         let artifact_bytes =
             required_u64(image, "artifact_bytes", status, "image_pixels.images[]")?;
@@ -1021,6 +1034,8 @@ fn validate_derived_materials(
         if width == 0
             || height == 0
             || channels != 4
+            || source_bit_depth != 8
+            || artifact_bit_depth != 8
             || source_bytes == 0
             || artifact_bytes == 0
             || !sha_ok(&Value::String(source_sha.to_string()))
@@ -1338,7 +1353,7 @@ fn validate_derived_output(
             != Some(GAME_PRESERVE_BOUNDARIES)
         || parameters.get("preserve_sharp").and_then(Value::as_bool) != Some(GAME_PRESERVE_SHARP)
         || parameters.get("preserve_uv_seams").and_then(Value::as_bool)
-            != Some(GAME_PRESERVE_UV_SEAMS)
+            != Some(game_preserve_uv_seams(role))
         || parameters
             .get("weld_duplicate_vertices")
             .and_then(Value::as_bool)
@@ -4858,7 +4873,7 @@ mod tests {
             "min_part_triangles": 16,
             "preserve_boundaries": true,
             "preserve_sharp": false,
-            "preserve_uv_seams": false,
+            "preserve_uv_seams": kind == "lod",
             "weld_duplicate_vertices": true,
             "max_bounds_error_ratio": bounds_ratio,
             "max_surface_error_ratio": surface_ratio,
@@ -5037,6 +5052,9 @@ mod tests {
         let image_pixels = json!({
             "decoded": true,
             "method": "decoded_rgba8_pixel_equality",
+            "bit_depth_policy": "require_original_8_bit_source_and_artifact",
+            "supported_bit_depths": [8],
+            "original_bit_depth_required": true,
             "byte_exact_required": false,
             "all_pixels_equal": true,
             "image_count": 1,
@@ -5045,6 +5063,8 @@ mod tests {
                 "width": 8,
                 "height": 8,
                 "channels": 4,
+                "source_bit_depth": 8,
+                "artifact_bit_depth": 8,
                 "source_format": "Png",
                 "artifact_format": "Png",
                 "source_bytes": 254,
@@ -5838,6 +5858,28 @@ mod tests {
         byte_exact_claim["outputs"]["collision"]["derivation"]["image_pixels"]
             ["byte_exact_required"] = json!(true);
         assert_game_gate_rejects(&byte_exact_claim, "invalid_derived_binding");
+
+        let mut lost_bit_depth = game_binding();
+        lost_bit_depth["outputs"]["lod"]["derivation"]["image_pixels"]["images"][0]
+            ["artifact_bit_depth"] = json!(16);
+        assert_game_gate_rejects(&lost_bit_depth, "invalid_derived_binding");
+
+        let mut downconverted_source = game_binding();
+        downconverted_source["outputs"]["collision"]["derivation"]["image_pixels"]["images"][0]
+            ["source_bit_depth"] = json!(10);
+        assert_game_gate_rejects(&downconverted_source, "invalid_derived_binding");
+
+        let mut widened_low_bit = game_binding();
+        widened_low_bit["outputs"]["lod"]["derivation"]["image_pixels"]["images"][0]
+            ["artifact_rgba_sha256"] = json!("e".repeat(64));
+        widened_low_bit["outputs"]["lod"]["derivation"]["image_pixels"]["images"][0]
+            ["pixels_equal"] = json!(false);
+        assert_game_gate_rejects(&widened_low_bit, "invalid_derived_binding");
+
+        let mut allowed_16_bit = game_binding();
+        allowed_16_bit["outputs"]["lod"]["derivation"]["image_pixels"]["supported_bit_depths"] =
+            json!([8, 16]);
+        assert_game_gate_rejects(&allowed_16_bit, "invalid_derived_binding");
 
         let mut missing_uv = game_binding();
         missing_uv["outputs"]["lod"]["derivation"]["materials"]["part_bindings"][1]

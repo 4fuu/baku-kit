@@ -13,7 +13,8 @@ pub const GAME_COLLISION_RATIO: f64 = 0.2;
 pub const GAME_MIN_PART_TRIANGLES: u64 = 16;
 pub const GAME_PRESERVE_BOUNDARIES: bool = true;
 pub const GAME_PRESERVE_SHARP: bool = false;
-pub const GAME_PRESERVE_UV_SEAMS: bool = false;
+pub const GAME_PRESERVE_UV_SEAMS: bool = true;
+pub const GAME_COLLISION_PRESERVE_UV_SEAMS: bool = false;
 pub const GAME_WELD_DUPLICATE_VERTICES: bool = true;
 pub const GAME_MAX_BOUNDS_ERROR_RATIO: f64 = 0.02;
 pub const GAME_MAX_SURFACE_ERROR_RATIO: f64 = 0.05;
@@ -28,6 +29,14 @@ pub const PRINT_WALL_EFFECTIVE_MIN_MM: f64 = 0.9999;
 
 pub fn print_wall_effective_threshold_mm() -> f64 {
     PRINT_WALL_NOMINAL_MIN_MM - PRINT_WALL_NUMERIC_TOLERANCE_MM
+}
+
+pub fn game_preserve_uv_seams(role: &str) -> bool {
+    if role == "collision" {
+        GAME_COLLISION_PRESERVE_UV_SEAMS
+    } else {
+        GAME_PRESERVE_UV_SEAMS
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -87,6 +96,7 @@ impl DeliveryProfile {
                 "preserve_boundaries": GAME_PRESERVE_BOUNDARIES,
                 "preserve_sharp": GAME_PRESERVE_SHARP,
                 "preserve_uv_seams": GAME_PRESERVE_UV_SEAMS,
+                "collision_preserve_uv_seams": GAME_COLLISION_PRESERVE_UV_SEAMS,
                 "weld_duplicate_vertices": GAME_WELD_DUPLICATE_VERTICES,
                 "max_bounds_error_ratio": GAME_MAX_BOUNDS_ERROR_RATIO,
                 "max_surface_error_ratio": GAME_MAX_SURFACE_ERROR_RATIO,
