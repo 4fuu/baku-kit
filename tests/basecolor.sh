@@ -1236,7 +1236,16 @@ assert samp["max_samples_per_group"] == 4 and samp["selected_samples"] == 4
 assert samp["faces_with_strict_centers"] == 2 and samp["faces_covered"] == [0, 1]
 assert samp["all_faces_with_strict_centers_covered"] is True
 assert samp["candidate_bounds"] == {"min_pixel": [16, 32], "max_pixel": [111, 95]}, samp["candidate_bounds"]
-assert "strict interior" in samp["candidate_range"]
+assert "all strict interior" in samp["strict_center_range"]
+assert "candidate_range" not in samp
+assert samp["candidate_pool"]["per_triangle_max_rows"] == 12
+assert samp["candidate_pool"]["per_row_max_points"] == 5
+assert samp["candidate_pool"]["max_points_per_triangle"] == 60
+assert samp["candidate_pool"]["deduplicated"] is True
+assert 0 < samp["candidate_pool"]["generated_candidate_points"] < 6144, samp["candidate_pool"]
+assert "not all strict interior" in samp["candidate_pool"]["description"]
+assert cov["verification_sample_policy"]["candidate_pool"]["max_points_per_triangle"] == 60
+assert "candidate_range" not in cov["verification_sample_policy"]
 assert "not full-group color proof" in samp["color_proof_scope"]
 assert cov["verification_sample_policy"]["global_display_cap_applies_to_group_verification_samples"] is False
 raw_two = decode_rgb(two_png)

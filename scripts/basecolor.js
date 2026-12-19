@@ -510,7 +510,21 @@ function bkValidateModifiers(target, partId) {
 
 function bkValidateNoShapeKeys(target, partId) {
   let shapeKeys = null;
-  try { shapeKeys = target.data.shape_keys; } catch (err) { shapeKeys = null; }
+  try {
+    shapeKeys = target.data.shape_keys;
+  } catch (err) {
+    throw bkFail("UNSUPPORTED_SHAPE_KEYS",
+      "target '" + partId + "' shape-key state could not be read; the first base-color sample requires an inspectable static mesh without shape keys",
+      "Remove shape-key data or apply/freeze a clean evaluated static mesh before base-color baking",
+      {
+        part: partId,
+        count: null,
+        key_blocks: [],
+        shape_keys_present: null,
+        reason: "shape_keys_read_failed",
+        read_error: String(err && err.message ? err.message : err)
+      });
+  }
   if (shapeKeys === null || shapeKeys === undefined) {
     return { count: 0, key_blocks: [] };
   }
@@ -522,12 +536,30 @@ function bkValidateNoShapeKeys(target, partId) {
         value: typeof block.value === "number" && bkIsFiniteNumber(block.value) ? bkClean(block.value) : null
       });
     }
-  } catch (err) {}
+  } catch (err) {
+    throw bkFail("UNSUPPORTED_SHAPE_KEYS",
+      "target '" + partId + "' shape-key blocks could not be read; the first base-color sample requires an inspectable static mesh without shape keys",
+      "Remove shape-key data or apply/freeze a clean evaluated static mesh before base-color baking",
+      {
+        part: partId,
+        count: blocks.length,
+        key_blocks: blocks,
+        shape_keys_present: true,
+        reason: "shape_key_blocks_read_failed",
+        read_error: String(err && err.message ? err.message : err)
+      });
+  }
   throw bkFail("UNSUPPORTED_SHAPE_KEYS",
     "target '" + partId + "' has " + (blocks.length > 0 ? blocks.length : 1) +
       " shape key(s); the first base-color sample bakes only static base meshes without shape keys",
     "Remove shape keys or apply/freeze an evaluated static mesh before base-color baking",
-    { part: partId, count: blocks.length, key_blocks: blocks, shape_keys_present: true });
+    {
+      part: partId,
+      count: blocks.length,
+      key_blocks: blocks,
+      shape_keys_present: true,
+      reason: "shape_keys_present"
+    });
 }
 
 function bkValidateLiveLinkState(link, spec, context) {
@@ -1503,8 +1535,17 @@ function bkBuildCoverageReport(plan, actual) {
       max_samples_per_group: BK_MAX_ISLAND_SAMPLES,
       global_display_cap_applies_to_group_verification_samples: false,
       global_display_cap_only_for: "coverage.reference_samples",
-      candidate_range: "all strict interior canvas pixel centers belonging to the island/slot group",
-      selection: "distinct faces selected first (spatial farthest when more than the per-group cap), samples allocated round-robin across selected faces, then farthest-point spatial selection over strict pixel candidates",
+      strict_center_range: "full strict-interior canvas pixel center range of the island/slot group; its count is reported exactly and full coverage/hit verdicts separately check every canvas pixel",
+      candidate_pool: {
+        description: "bounded representative pool generated from selected faces; not all strict interior pixel centers",
+        per_triangle_max_rows: 12,
+        row_selection: "up to 12 evenly spaced strict interior rows per triangle",
+        per_row_max_points: 5,
+        row_points: "leftmost, rightmost, middle, and left/right quarter positions from each triangle's exact strict interior row range",
+        max_points_per_triangle: 60,
+        deduplicated: true
+      },
+      selection: "distinct faces selected first (spatial farthest when more than the per-group cap), samples allocated round-robin across selected faces, then farthest-point spatial selection inside each selected face's bounded candidate_pool",
       color_proof_scope: "a stratified verification subset per group; not a claim that all pixels were externally decoded; full hit/coverage verdict separately checks every pixel"
     },
     resolution: plan.resolution,
@@ -1996,6 +2037,10 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
   }
 
   for (let gi = 0; gi < groups.length; gi++) {
+    groups[gi]._selectedFaceCount = 0;
+    groups[gi]._candidatePoolPoints = 0;
+  }
+  for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
     if (g.strict_center_pixels === 0) continue;
     const faceCandidates = g._faces.filter((fi) => strictFacePixels[fi] > 0);
@@ -2014,9 +2059,14 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
       if (!progressed) break;
     }
     const pools = new Map();
+    let poolPoints = 0;
     for (let k = 0; k < selectedFaces.length; k++) {
-      pools.set(selectedFaces[k], faceSamplePool(selectedFaces[k]));
+      const facePool = faceSamplePool(selectedFaces[k]);
+      pools.set(selectedFaces[k], facePool);
+      poolPoints += facePool.length;
     }
+    g._selectedFaceCount = selectedFaces.length;
+    g._candidatePoolPoints = poolPoints;
     const selectedKeys = new Set();
     for (let k = 0; k < selectedFaces.length; k++) {
       pickGroupSamplesFromPool(pools.get(selectedFaces[k]), quotas[k], g, selectedKeys);
@@ -2112,8 +2162,19 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
       max_pixel: [g._strictMaxI, g._strictMaxJ]
     } : null;
     g.verification_sampling = {
-      policy: "per island-slot group; strict interior canvas pixel centers only; distinct faces selected first (spatially farthest when more than max), samples allocated round-robin across selected faces, then farthest-point spatial selection within the group",
-      candidate_range: "all strict interior canvas pixel centers belonging to this island/slot group",
+      policy: "per island-slot group; strict interior canvas pixel centers only; distinct faces selected first (spatially farthest when more than max), samples allocated round-robin across selected faces, then farthest-point spatial selection within each selected face's bounded candidate_pool",
+      strict_center_range: "all strict interior canvas pixel centers belonging to this island/slot group (full range counted for emptiness and display/reference coverage; not enumerated as the selection pool)",
+      candidate_pool: {
+        description: "bounded representative pool generated for the selected faces; not all strict interior pixel centers",
+        per_triangle_max_rows: 12,
+        row_selection: "up to 12 evenly spaced strict interior rows per triangle",
+        per_row_max_points: 5,
+        row_points: "leftmost, rightmost, middle, and left/right quarter positions from each triangle's exact strict interior row range",
+        max_points_per_triangle: 60,
+        deduplicated: true,
+        selected_face_count: g._selectedFaceCount,
+        generated_candidate_points: g._candidatePoolPoints
+      },
       candidate_bounds: candidateBounds,
       max_samples_per_group: BK_MAX_ISLAND_SAMPLES,
       selected_samples: out.length,
