@@ -124,6 +124,15 @@ expect_error() {
   fi
 }
 
+run_edit_failure() {
+  local session="$1" params="$2" out="$3"
+  if "$BA" --runtime-dir "$RT" --session "$session" script.run --path "$EDIT" --params "$params" > "$out" 2>&1; then
+    echo "FAIL: expected script.run to fail and roll back" >&2
+    cat "$out" >&2
+    exit 1
+  fi
+}
+
 cat > "$WORK/setup.js" <<'JS'
 C.scene.unit_settings.system = "METRIC";
 C.scene.unit_settings.scale_length = 0.01;
@@ -676,6 +685,7 @@ const cubeVerts = [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.
 const cubeFaces = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
 
 addMesh("BendRibbon", "core/bend", [[-1,0,-0.1],[-1,0,0.1],[0,0,-0.1],[0,0,0.1],[1,0,-0.1],[1,0,0.1]], [[0,2,3,1],[2,4,5,3]]);
+addMesh("BendSkewRibbon", "core/bend-skew", [[-1,0,-0.1],[-1,0,0.1],[0,0,-0.1],[0,0,0.1],[1,0,-0.1],[1,0,0.1]], [[0,2,3,1],[2,4,5,3]]);
 const ringVerts = [[-0.2,-0.2,-1],[0.2,-0.2,-1],[0.2,0.2,-1],[-0.2,0.2,-1],[-0.2,-0.2,1],[0.2,-0.2,1],[0.2,0.2,1],[-0.2,0.2,1]];
 const ringFaces = [[3,2,1,0],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
 addMesh("TwistBar", "core/twist", ringVerts, ringFaces);
@@ -708,6 +718,27 @@ const loopMats = [0, 0, 1, 1, 1, 1];
 for (let i = 0; i < loopOb.data.polygons.length; i++) loopOb.data.polygons[i].material_index = loopMats[i];
 const uv = loopOb.data.uv_layers.new({name: "UVMap"});
 for (let i = 0; i < uv.data.length; i++) { uv.data[i].uv.x = i * 0.125; uv.data[i].uv.y = i * 0.0625; }
+
+function addLoopPlate(name, id, edges) {
+  const me = D.meshes.new(name + "Data");
+  me.from_pydata([[0,0,0],[100,0,0],[100,100,0],[0,100,0]], edges, [[0,1,2,3]]);
+  me.update();
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  const layer = me.uv_layers.new({name: "UVMap"});
+  const corners = [[0,0],[1,0],[1,1],[0,1]];
+  for (let li = 0; li < me.loops.length; li++) {
+    const vi = me.loops[li].vertex_index;
+    layer.data[li].uv.x = corners[vi][0];
+    layer.data[li].uv.y = corners[vi][1];
+  }
+  return ob;
+}
+addLoopPlate("LoopPlate", "core/loopplate", []);
+addLoopPlate("LoopPlateExplicit", "core/loopplate-explicit", [[0,1],[1,2],[2,3],[3,0]]);
+addLoopPlate("LoopPlateRev", "core/loopplate-rev", [[1,0],[2,1],[3,2],[0,3]]);
+addLoopPlate("LoopPlateMulti", "core/loopplate-multi", [[1,0],[2,1],[3,2],[0,3]]);
 
 addMesh("ConformSurface", "core/surface", [[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], [[0,1,2,3]]);
 addMesh("ConformTarget", "core/conform", [[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0,0.5,0.7]], [[0,1,2]]);
@@ -751,6 +782,15 @@ check "bend keeps center section and arc radius in world metres" "$WORK/core1.js
   (.BendRibbon.points) as $p |
   expect(vnear($p[2]; [0,0,-0.1]; 1e-5) and vnear($p[3]; [0,0,0.1]; 1e-5); "center unchanged") |
   expect(all($p[]; near((((.[0] * .[0]) + ((.[1] - 1.2732395) * (.[1] - 1.2732395))) | sqrt); 1.2732395; 1e-4)); "arc radius")
+'
+run_edit core-test '{"action":"bend","target":"core/bend-skew","selection":{"by":"part"},"axis":[1,0,1],"around":[0,0,1],"angle_deg":90}' "$WORK/core-bend-skew.json"
+check "bend projects non-orthogonal axis before measuring span" "$WORK/core-bend-skew.json.res" '
+  expect(.ok == true and .result.moved_vertices == 4; "envelope") |
+  expect(vnear(.result.axis; [1,0,0]; 1e-5); "projected axis") |
+  expect(near(.result.radius; 1.2732395; 1e-5); "projected span radius") |
+  expect(near(.result.after.bounds.min[0]; -0.9003163; 1e-4) and near(.result.after.bounds.max[0]; 0.9003163; 1e-4); "x bounds") |
+  expect(near(.result.after.bounds.min[1]; 0; 1e-5) and near(.result.after.bounds.max[1]; 0.3729232; 1e-4); "y bounds") |
+  expect(near(.result.after.bounds.min[2]; -0.1; 1e-5) and near(.result.after.bounds.max[2]; 0.1; 1e-5); "z bounds")
 '
 
 run_edit core-test '{"action":"twist","target":"core/twist","selection":{"by":"part"},"axis":[0,0,1],"angle_deg":90}' "$WORK/core-twist.json"
@@ -851,6 +891,57 @@ check "loop-cut mesh remains closed and manifold" "$WORK/core-loopcut-inspect.js
   expect($p.issues | zeroIssues; "loop_cut issues")
 '
 
+run_edit core-test '{"action":"loop_cut","target":"core/loopplate","selection":{"by":"edge_ring","seed":[0.5,0,0]},"cuts":1,"slide":0.4}' "$WORK/core-loopplate.json"
+check "loop_cut aligns the single cut across the quad ring" "$WORK/core-loopplate.json.res" '
+  expect(.ok == true and .result.after.vertices == 6 and .result.after.faces == 2; "envelope") |
+  expect(.result.after.edges == 7; "edges")
+'
+run_edit core-test '{"action":"loop_cut","target":"core/loopplate-explicit","selection":{"by":"edge_ring","seed":[0.5,0,0]},"cuts":1,"slide":0.4}' "$WORK/core-loopplate-explicit.json"
+check "loop_cut aligns explicitly face-ordered edges" "$WORK/core-loopplate-explicit.json.res" '
+  expect(.ok == true and .result.after.vertices == 6 and .result.after.faces == 2; "envelope")
+'
+run_edit core-test '{"action":"loop_cut","target":"core/loopplate-rev","selection":{"by":"edge_ring","seed":[0.5,0,0]},"cuts":1,"slide":0.4}' "$WORK/core-loopplate-rev.json"
+check "loop_cut aligns reversed edge orientations" "$WORK/core-loopplate-rev.json.res" '
+  expect(.ok == true and .result.after.vertices == 6 and .result.after.faces == 2; "envelope")
+'
+run_edit core-test '{"action":"loop_cut","target":"core/loopplate-multi","selection":{"by":"edge_ring","seed":[0.5,0,0]},"cuts":2,"slide":0.1}' "$WORK/core-loopplate-multi.json"
+check "loop_cut inserts multiple aligned cuts on reversed edges" "$WORK/core-loopplate-multi.json.res" '
+  expect(.ok == true and .result.cuts == 2 and .result.inserted_vertices == 4; "envelope") |
+  expect(.result.after.vertices == 8 and .result.after.edges == 10 and .result.after.faces == 3; "topology")
+'
+cat > "$WORK/core-loopcut-state.js" <<'JS'
+const out = {};
+for (const name of ["LoopPlate", "LoopPlateExplicit", "LoopPlateRev", "LoopPlateMulti"]) {
+  const me = D.objects.get(name).data;
+  const layer = me.uv_layers[0];
+  const points = Array.from(me.vertices, (v) => [v.co.x * 0.01, v.co.y * 0.01, v.co.z * 0.01]);
+  const corners = [];
+  for (const poly of me.polygons) {
+    for (let k = 0; k < poly.loop_total; k++) {
+      const li = poly.loop_start + k;
+      const vi = me.loops[li].vertex_index;
+      corners.push({ v: vi, x: points[vi][0], y: points[vi][1], u: layer.data[li].uv.x, w: layer.data[li].uv.y });
+    }
+  }
+  out[name] = { points: points, corners: corners };
+}
+return out;
+JS
+run_script core-test "$WORK/core-loopcut-state.js" '{}' "$WORK/core-loopcut-state.json"
+check "loop_cut cuts stay aligned and interpolate UVs along the ring" "$WORK/core-loopcut-state.json.res" '
+  (.LoopPlate.points) as $p |
+  expect(any($p[]; vnear(.; [0.7,0,0]; 1e-5)) and any($p[]; vnear(.; [0.7,1,0]; 1e-5)); "plate cut points") |
+  expect(all($p[]; (.[0] < 1e-4) or near(.[0]; 0.7; 1e-5) or near(.[0]; 1; 1e-5)); "plate not skewed") |
+  (.LoopPlateExplicit.points) as $pe |
+  expect(any($pe[]; vnear(.; [0.7,0,0]; 1e-5)) and any($pe[]; vnear(.; [0.7,1,0]; 1e-5)); "explicit cut points") |
+  (.LoopPlateRev.points) as $pr |
+  expect(any($pr[]; vnear(.; [0.3,0,0]; 1e-5)) and any($pr[]; vnear(.; [0.3,1,0]; 1e-5)); "reversed cut points") |
+  (.LoopPlateMulti.points) as $pm |
+  expect(any($pm[]; vnear(.; [0.6333333,0,0]; 1e-5)) and any($pm[]; vnear(.; [0.6333333,1,0]; 1e-5)); "multi cut 1") |
+  expect(any($pm[]; vnear(.; [0.3,0,0]; 1e-5)) and any($pm[]; vnear(.; [0.3,1,0]; 1e-5)); "multi cut 2") |
+  expect(all([.LoopPlate.corners[], .LoopPlateExplicit.corners[], .LoopPlateRev.corners[], .LoopPlateMulti.corners[]][]; near(.u; .x; 1e-5) and near(.w; .y; 1e-5)); "UVs match positions")
+'
+
 # ---------- core validation and no-op guards ----------
 expect_error "bend rejects parallel axis and around" INVALID_OPTION '{"action":"bend","target":"core/bend","selection":{"by":"part"},"axis":[0,0,1],"around":[0,0,2],"angle_deg":30}' core-test
 expect_error "twist rejects zero angle" INVALID_OPTION '{"action":"twist","target":"core/twist","selection":{"by":"part"},"angle_deg":0}' core-test
@@ -892,6 +983,14 @@ sculpt.location = [100, 200, 0];
 sculpt.rotation_euler = [0, 0, Math.PI / 2];
 const sculptMat = D.materials.new("SculptPaint");
 sculpt.data.materials.append(sculptMat);
+const unitCubeVerts = [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]];
+addMesh("SculptNoopCube", "adv/sculpt-noop", unitCubeVerts, cubeFaces);
+addMesh("SculptMirrorBox", "adv/sculpt-mirror-box",
+  [[-1.2,-0.2,-0.2],[-0.8,-0.2,-0.2],[-0.8,0.2,-0.2],[-1.2,0.2,-0.2],[-1.2,-0.2,0.2],[-0.8,-0.2,0.2],[-0.8,0.2,0.2],[-1.2,0.2,0.2]],
+  cubeFaces);
+const maskedSculpt = addMesh("SculptMasked", "adv/sculpt-masked", unitCubeVerts, cubeFaces);
+const lockGroup = maskedSculpt.vertex_groups.new({name: "Lock"});
+lockGroup.add([0], 0, "REPLACE");
 bpy.ops.object.select_all({action: "DESELECT"});
 C.view_layer.update();
 return { objects: Array.from(C.scene.objects).length };
@@ -958,5 +1057,25 @@ expect_error "sculpt grab requires delta" INVALID_OPTION '{"action":"sculpt","ta
 expect_error "sculpt rejects delta on inflate" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.6],"radius":0.4,"strength":0.1,"delta":[0,0,0.1]}]}' adv-test
 expect_error "sculpt rejects missing brush contact" SELECTION_NOT_APPLICABLE '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[10,10,10],"radius":0.1,"strength":0.1}]}' adv-test
 expect_error "sculpt rejects zero-strength no-op" INVALID_OPTION '{"action":"sculpt","target":"adv/sculpt","strokes":[{"op":"inflate","at":[1,2,0.6],"radius":0.4,"strength":0}]}' adv-test
+
+snapshot_save adv-test sculpt-preflight
+expect_error "sculpt rejects effect and contact split across different strokes" SELECTION_NOT_APPLICABLE '{"action":"sculpt","target":"adv/sculpt-noop","strokes":[{"op":"inflate","at":[0.5,0.5,0.5],"radius":0.2,"strength":0},{"op":"inflate","at":[5,5,5],"radius":0.2,"strength":0.2}]}' adv-test
+snapshot_unchanged adv-test sculpt-preflight "sculpt preflight mismatch leaves the scene unchanged"
+
+run_edit adv-test '{"action":"sculpt","target":"adv/sculpt-mirror-box","strokes":[{"op":"inflate","at":[0.8,0.2,0.2],"radius":0.05,"strength":0.05,"mirror":"x"}]}' "$WORK/adv-sculpt-mirror.json"
+check "sculpt preflight counts a mirrored stroke that touches the mesh" "$WORK/adv-sculpt-mirror.json.res" '
+  expect(.ok == true and .result.vertices_affected == 1; "envelope") |
+  expect(near(.result.max_move_metres; 0.05; 1e-4); "displacement") |
+  expect(boundsNear(.result.after.bounds; [-1.2,-0.2,-0.2]; [-0.7711325,0.2288675,0.2288675]; 1e-4); "mirrored vertex bounds")
+'
+
+snapshot_save adv-test sculpt-rollback
+run_edit_failure adv-test '{"action":"sculpt","target":"adv/sculpt-masked","strokes":[{"op":"inflate","at":[0.5,0.5,0.5],"radius":0.2,"strength":0.05,"mask_group":"Lock"}]}' "$WORK/adv-sculpt-masked.json"
+check "sculpt post-write zero displacement throws and rolls back" "$WORK/adv-sculpt-masked.json" '
+  expect(.ok == false and .error.code == "SCRIPT_ERROR"; "script error") |
+  expect(.error.details.rolled_back == true; "rolled back") |
+  expect(.error.message | test("sculpt produced no vertex displacement"); "message")
+'
+snapshot_unchanged adv-test sculpt-rollback "sculpt post-write no-op leaves the scene unchanged"
 
 echo "ok: mesh Phase 2 checks passed"

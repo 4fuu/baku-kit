@@ -2151,18 +2151,23 @@ function sculptStrokeHasEffect(stroke) {
   return stroke.strength > (SCULPT_METER_STRENGTH.indexOf(stroke.op) === -1 ? 0 : 1e-12);
 }
 
-function sculptStrokeTouchesMesh(stroke, pts) {
+function sculptStrokeTouchesMesh(stroke, pts, mirrored) {
   const r2 = stroke.radius * stroke.radius;
+  const sx = mirrored && stroke.mirror === "x" ? -1 : 1;
+  const sy = mirrored && stroke.mirror === "y" ? -1 : 1;
+  const sz = mirrored && stroke.mirror === "z" ? -1 : 1;
   if (stroke.at) {
-    const p = stroke.at;
+    const px = stroke.at[0] * sx, py = stroke.at[1] * sy, pz = stroke.at[2] * sz;
     for (let i = 0; i < pts.length; i += 3) {
-      const dx = pts[i] - p[0], dy = pts[i + 1] - p[1], dz = pts[i + 2] - p[2];
+      const dx = pts[i] - px, dy = pts[i + 1] - py, dz = pts[i + 2] - pz;
       if (dx * dx + dy * dy + dz * dz <= r2) return true;
     }
     return false;
   }
   for (let k = 1; k < stroke.curve.length; k++) {
-    const a = stroke.curve[k - 1], b = stroke.curve[k];
+    const rawA = stroke.curve[k - 1], rawB = stroke.curve[k];
+    const a = [rawA[0] * sx, rawA[1] * sy, rawA[2] * sz];
+    const b = [rawB[0] * sx, rawB[1] * sy, rawB[2] * sz];
     for (let i = 0; i < pts.length; i += 3) {
       if (pointSegmentDistance2([pts[i], pts[i + 1], pts[i + 2]], a, b) <= r2) return true;
     }
@@ -2589,7 +2594,14 @@ async function run() {
 
   if (action === "bend" || action === "twist" || action === "taper") {
     const origin = options.origin !== null ? options.origin : selectedCentroidWorld(pts, resolved.verts);
-    const axis = options.axis;
+    let axis = options.axis;
+    if (action === "bend") {
+      const around = options.around;
+      const ad = axis[0] * around[0] + axis[1] * around[1] + axis[2] * around[2];
+      let dx = axis[0] - around[0] * ad, dy = axis[1] - around[1] * ad, dz = axis[2] - around[2] * ad;
+      const dlen = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      axis = [dx / dlen, dy / dlen, dz / dlen];
+    }
     let minT = Infinity, maxT = -Infinity;
     for (const vi of resolved.verts) {
       const t = (pts[3 * vi] - origin[0]) * axis[0] + (pts[3 * vi + 1] - origin[1]) * axis[1] + (pts[3 * vi + 2] - origin[2]) * axis[2];
@@ -2603,10 +2615,7 @@ async function run() {
     let mapper, resultExtra;
     if (action === "bend") {
       const around = options.around;
-      const ad = axis[0] * around[0] + axis[1] * around[1] + axis[2] * around[2];
-      let dx = axis[0] - around[0] * ad, dy = axis[1] - around[1] * ad, dz = axis[2] - around[2] * ad;
-      const dlen = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      dx /= dlen; dy /= dlen; dz /= dlen;
+      const dx = axis[0], dy = axis[1], dz = axis[2];
       const mx = around[1] * dz - around[2] * dy;
       const my = around[2] * dx - around[0] * dz;
       const mz = around[0] * dy - around[1] * dx;
@@ -2973,6 +2982,7 @@ async function run() {
     for (const ei of resolved.edges) selected[ei] = 1;
     const covered = new Uint8Array(g.ne);
     const cutFaces = new Map();
+    const ringPairs = [];
     for (let fi = 0; fi < g.nf; fi++) {
       const total = g.polyTotal[fi];
       const start = g.polyStart[fi];
@@ -2992,16 +3002,48 @@ async function run() {
       }
       const pA = edgePositions[0];
       const pB = edgePositions[1];
-      for (const p of [pA, pB]) {
-        const a = g.loopVert[start + p], b = g.loopVert[start + ((p + 1) % 4)];
-        const ei = adj.edgeMap.get(edgeKey(a, b));
-        covered[ei] = 1;
-      }
+      const faceA = g.loopVert[start + pA];
+      const faceB = g.loopVert[start + ((pA + 1) % 4)];
+      const faceC = g.loopVert[start + pB];
+      const faceD = g.loopVert[start + ((pB + 1) % 4)];
+      const eiA = adj.edgeMap.get(edgeKey(faceA, faceB));
+      const eiB = adj.edgeMap.get(edgeKey(faceC, faceD));
+      const signA = g.edgeVerts[2 * eiA] === faceA ? 1 : -1;
+      const signB = g.edgeVerts[2 * eiB] === faceC ? 1 : -1;
+      ringPairs.push({ a: eiA, b: eiB, mult: -signA * signB });
+      covered[eiA] = 1;
+      covered[eiB] = 1;
       cutFaces.set(fi, pA);
     }
     for (const ei of resolved.edges) {
       if (!covered[ei]) {
         return fail(action, "SELECTION_NOT_APPLICABLE", "loop_cut selected edge " + ei + " does not lie in any cuttable quad face", "Select a complete edge ring on quad faces", undefined, meta);
+      }
+    }
+    const edgeChoices = new Int8Array(g.ne);
+    const ringLinks = new Map();
+    for (const pair of ringPairs) {
+      if (!ringLinks.has(pair.a)) ringLinks.set(pair.a, []);
+      if (!ringLinks.has(pair.b)) ringLinks.set(pair.b, []);
+      ringLinks.get(pair.a).push({ other: pair.b, mult: pair.mult });
+      ringLinks.get(pair.b).push({ other: pair.a, mult: pair.mult });
+    }
+    const selectedEdges = resolved.edges.slice().sort((a, b) => a - b);
+    for (const seed of selectedEdges) {
+      if (edgeChoices[seed] !== 0) continue;
+      edgeChoices[seed] = 1;
+      const queue = [seed];
+      for (let qi = 0; qi < queue.length; qi++) {
+        const cur = queue[qi];
+        for (const link of ringLinks.get(cur) || []) {
+          const want = edgeChoices[cur] * link.mult;
+          if (edgeChoices[link.other] === 0) {
+            edgeChoices[link.other] = want;
+            queue.push(link.other);
+          } else if (edgeChoices[link.other] !== want) {
+            return fail(action, "SELECTION_NOT_APPLICABLE", "loop_cut selected edge ring cannot be oriented consistently across quad faces", "Select a complete manifold edge ring on consistently oriented quad faces", undefined, meta);
+          }
+        }
       }
     }
     const dataLoss = meshRebuildDataLoss(target, target.data, "loop_cut");
@@ -3017,8 +3059,12 @@ async function run() {
     const verts = [];
     for (let i = 0; i < g.nv; i++) verts.push([g.co[3 * i], g.co[3 * i + 1], g.co[3 * i + 2]]);
     const edgeCutIds = new Array(g.ne);
+    const edgeCutStart = new Array(g.ne);
     for (const ei of resolved.edges) {
-      const a = g.edgeVerts[2 * ei], b = g.edgeVerts[2 * ei + 1];
+      const v0 = g.edgeVerts[2 * ei], v1 = g.edgeVerts[2 * ei + 1];
+      const forward = edgeChoices[ei] !== -1;
+      const a = forward ? v0 : v1;
+      const b = forward ? v1 : v0;
       const ax = g.co[3 * a], ay = g.co[3 * a + 1], az = g.co[3 * a + 2];
       const bx = g.co[3 * b], by = g.co[3 * b + 1], bz = g.co[3 * b + 2];
       const ids = [];
@@ -3026,11 +3072,18 @@ async function run() {
         ids.push(verts.length);
         verts.push([ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t]);
       }
+      edgeCutStart[ei] = a;
       edgeCutIds[ei] = ids;
     }
     const orderedCuts = (ei, startVertex) => {
       const arr = edgeCutIds[ei];
-      return g.edgeVerts[2 * ei] === startVertex ? arr.slice() : arr.slice().reverse();
+      if (edgeCutStart[ei] === startVertex) {
+        return { ids: arr.slice(), fractions: positions.slice() };
+      }
+      return {
+        ids: arr.slice().reverse(),
+        fractions: positions.map((t) => 1 - t).reverse(),
+      };
     };
     const faces = [], faceMat = [], faceSmooth = [], faceUv = [];
     for (let fi = 0; fi < g.nf; fi++) {
@@ -3051,17 +3104,21 @@ async function run() {
       const A = lv[pA], B = lv[(pA + 1) % 4], C = lv[(pA + 2) % 4], D = lv[(pA + 3) % 4];
       const eiAB = adj.edgeMap.get(edgeKey(A, B));
       const eiCD = adj.edgeMap.get(edgeKey(C, D));
-      const P = [A].concat(orderedCuts(eiAB, A), [B]);
-      const Q = [D].concat(orderedCuts(eiCD, D), [C]);
+      const cutsAB = orderedCuts(eiAB, A);
+      const cutsCD = orderedCuts(eiCD, D);
+      const P = [A].concat(cutsAB.ids, [B]);
+      const Q = [D].concat(cutsCD.ids, [C]);
+      const fracP = [0].concat(cutsAB.fractions, [1]);
+      const fracQ = [0].concat(cutsCD.fractions, [1]);
       const oldFaceUv = faceUvFromOld(g, oldUv, fi);
       const uv0 = oldFaceUv[pA], uv1 = oldFaceUv[(pA + 1) % 4], uv2 = oldFaceUv[(pA + 2) % 4], uv3 = oldFaceUv[(pA + 3) % 4];
-      const tvals = [0].concat(positions, [1]);
       const uvP = [], uvQ = [];
       for (let li = 0; li < oldUv.length; li++) {
         const pLayer = [], qLayer = [];
-        for (const t of tvals) {
-          pLayer.push([uv0[li][0] + (uv1[li][0] - uv0[li][0]) * t, uv0[li][1] + (uv1[li][1] - uv0[li][1]) * t]);
-          qLayer.push([uv3[li][0] + (uv2[li][0] - uv3[li][0]) * t, uv3[li][1] + (uv2[li][1] - uv3[li][1]) * t]);
+        for (let k = 0; k < fracP.length; k++) {
+          const tp = fracP[k], tq = fracQ[k];
+          pLayer.push([uv0[li][0] + (uv1[li][0] - uv0[li][0]) * tp, uv0[li][1] + (uv1[li][1] - uv0[li][1]) * tp]);
+          qLayer.push([uv3[li][0] + (uv2[li][0] - uv3[li][0]) * tq, uv3[li][1] + (uv2[li][1] - uv3[li][1]) * tq]);
         }
         uvP.push(pLayer); uvQ.push(qLayer);
       }
@@ -3134,16 +3191,23 @@ async function run() {
   }
 
   if (action === "sculpt") {
-    let anyEffect = false, anyTouch = false;
+    let anyEffect = false, anyTouch = false, anyEffectiveTouch = false;
     for (const stroke of options.strokes) {
-      if (sculptStrokeHasEffect(stroke)) anyEffect = true;
-      if (sculptStrokeTouchesMesh(stroke, pts)) anyTouch = true;
+      const hasEffect = sculptStrokeHasEffect(stroke);
+      const touches = sculptStrokeTouchesMesh(stroke, pts, false) ||
+        (stroke.mirror !== "none" && sculptStrokeTouchesMesh(stroke, pts, true));
+      if (hasEffect) anyEffect = true;
+      if (touches) anyTouch = true;
+      if (hasEffect && touches) anyEffectiveTouch = true;
     }
     if (!anyEffect) {
       return fail(action, "INVALID_OPTION", "sculpt strokes would not produce any displacement", "Use nonzero strength or a nonzero grab delta; the target was not modified", undefined, meta);
     }
     if (!anyTouch) {
       return fail(action, "SELECTION_NOT_APPLICABLE", "sculpt brush radius does not touch any target vertex", "Increase radius or move stroke points nearer the mesh; the target was not modified", undefined, meta);
+    }
+    if (!anyEffectiveTouch) {
+      return fail(action, "SELECTION_NOT_APPLICABLE", "no sculpt stroke both has nonzero displacement and touches any target vertex, including mirrored strokes", "Use a nonzero strength or grab delta on a stroke whose brush radius touches the mesh; the target was not modified", undefined, meta);
     }
     const flags = captureFlags(target.data);
     ensureSingleUser(target);
@@ -3156,6 +3220,9 @@ async function run() {
     restoreFlags(target.data, flags);
     C.view_layer.update();
     const maxMove = maxWorldVertexDisplacement(target, rawM, scale, pts);
+    if (!(applied.vertices_affected > 0) || !(maxMove > 0)) {
+      throw new Error("sculpt produced no vertex displacement (vertices_affected=" + applied.vertices_affected + ", max_move_metres=" + maxMove + "); the script transaction was rolled back");
+    }
     return success(action, target, selDesc, summary, samples, {
       strokes: options.strokes.length,
       strokes_applied: applied.strokes_applied,
