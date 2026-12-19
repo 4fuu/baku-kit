@@ -138,7 +138,7 @@ Verified through the built `bk` binary on an ID-bearing chair cushion (`baku-kit
 - `material`: faces grouped by material index, ordered by slot index. At least two used material indices are required; group 0 stays on source and each other used material group becomes a new part. Every resulting mesh keeps all original slots.
 - `selection`: the same selector schema as `scripts/edit.js` (`part`, `region`, `normal`, `edge_angle`, `connectivity`). Selected faces become one new part; unselected faces stay on source. A face-producing selection is required, `edge_angle` selects no faces, and selecting all or no faces is rejected before writing.
 - Generated part `k` (1-based) has ID `<id_prefix>.<k>`, mesh ID `<id_prefix>.<k>/mesh`, object name `<name_prefix>_<k>`, mesh name `<name_prefix>_<k>_Mesh`, label `<label_prefix> <k>`. Defaults are `<source-id>/split`, `<source-name>_Split`, and `<source-label> Split`. Explicit prefixes that would collide with existing objects, meshes or IDs fail in preflight; automatic prefixes choose a free suffix.
-- Rebuilding a mesh whose datablock is shared with another object (an instance) detaches the source and new meshes; the old shared mesh is kept for the other users. The detached source mesh gets a unique name and, when it had a `bk_id`, a unique `<mesh-id>__detached` ID.
+- Rebuilding a mesh whose datablock is shared with another object detaches the target onto its own mesh while preserving custom mesh properties. Non-owner instances get a unique `<target-bk_id>/mesh` ID (with `-2`, `-3`, ... on collision) and `bk_object_id` set to the target; the old mesh keeps its owner's identity. When the target owns the shared mesh, the rebuilt target keeps its original `bk_id` and `bk_object_id`, while the old mesh stays with the remaining users under a deterministic owner (sorted by object name, preferring objects with a `bk_id`) with a unique `<remaining-bk_id>/mesh` ID and updated `bk_object_id`. Without an owner ID, `<old-id>__detached` is used and stale `bk_object_id` is removed. `merge` and `replace` use the same rules.
 
 Measured examples:
 
@@ -148,7 +148,7 @@ Measured examples:
 | Same cushion, `by:"material"` | Same split: 600 faces in slot-0 group, 288 faces in slot-1 group; full slot list preserved on both; `UVMap` values copied exactly |
 | Custom 3-island mesh with 2 materials, UVs, alternating smooth flags and custom props | Three parts with `6` faces each; face materials `[0,...]`, `[1,...]`, `[0,...]`; smooth flags and UV floats preserved per face; parent matrix identical; `inspect` issues all zero |
 | Default chair cushion, `by:"selection", {"by":"normal","normal":[0,0,1],"min_dot":0.9}` | Selected `172` faces (`229` vertices, `400` edges) moved to new part; source kept `716` faces; union of source/new bounds equals original cushion bounds |
-| Split an instance of the cushion with explicit `cust-split`/`CustomSplit`/`Custom Part` prefixes | New part `cust-split.1`, `CustomSplit_1`, mesh `CustomSplit_1_Mesh`, ID `cust-split.1/mesh`; instance became `600` faces with detached mesh ID `.../seat.cushion__detached`; original stayed `888` faces and shared by none |
+| Split an instance of the cushion with explicit `cust-split`/`CustomSplit`/`Custom Part` prefixes | New part `cust-split.1`, `CustomSplit_1`, mesh `CustomSplit_1_Mesh`, ID `cust-split.1/mesh`; instance became `600` faces with mesh ID `split-inst/mesh` and `bk_object_id: "split-inst"`; original stayed `888` faces with original mesh ID and owner association |
 
 Preflight rejects one-island `loose` or single-material splits (`SPLIT_NOT_APPLICABLE`), face-less or full-face selections, invalid selectors, and colliding prefixes without modifying the scene.
 
@@ -165,7 +165,7 @@ Preflight rejects one-island `loose` or single-material splits (`SPLIT_NOT_APPLI
 - Smooth flags are preserved per face. UV layers are the union of target layers first and donor-only layers afterward; missing donor layers get zero UVs and target faces get zero values in donor-only layers.
 - Base meshes are rebuilt with face geometry, material slots, smooth flags, UV layers and custom properties. Meshes carrying vertex groups, shape keys, custom attributes/normals or loose vertices are rejected with `UNSUPPORTED_MESH_DATA`/`UNSUPPORTED_LOOSE_GEOMETRY`. Wire-only edges not carried by faces are not preserved by rebuilt meshes.
 - When `remove_sources: true`, donors must have no child objects (`PART_HAS_CHILDREN`); donor objects are removed and their mesh datablocks are removed only if no other users remain and no fake user is set. With `remove_sources: false`, donors are untouched and their geometry is also merged into the target.
-- If the target mesh datablock is shared with another object, the target is detached onto a new unique mesh (name suffixed and mesh `bk_id` `<old-id>__detached` when present); the other user keeps the old mesh.
+- Shared target and donor meshes follow the same identity rules as split. A non-owner target gets `<target-bk_id>/mesh` and `bk_object_id` target; an owner target keeps its original identity while the old shared mesh moves to the remaining deterministic owner. When `remove_sources: true` removes a donor owner whose mesh is still used by surviving objects, the mesh is reassigned to a deterministic surviving owner with a unique `<remaining-bk_id>/mesh` ID and `bk_object_id` updated; meshes with no users and no fake user are removed.
 
 Measured fixture (`FixtureTarget`: 16 vertices, 12 faces, materials `FixtureMat1, FixtureMat2`, `UVMap`; `FixtureDonor` under a rotated/scaled parent: 8 vertices, 6 faces, materials `FixtureMat3, FixtureMat1`, `UVMap, UV2`; `FixtureDonor` world bounds unioned with target):
 
@@ -179,7 +179,7 @@ Measured fixture (`FixtureTarget`: 16 vertices, 12 faces, materials `FixtureMat1
 | No-material target + donor | 12 faces, 16 vertices, `material_slots: []` |
 | Donor with a child | `PART_HAS_CHILDREN`, scene unchanged |
 | `remove_sources: false` on chair cushion + apron | Cushion grew to `1488` faces; apron stayed bit-identical in probe; `removed: []` |
-| Merge into a cushion instance | Instance detached to `1488` faces and mesh ID `.../seat.cushion__detached`; original cushion stayed `888` faces with original mesh ID |
+| Merge into a cushion instance | Instance detached to `1488` faces and mesh ID `merge-inst/mesh` with `bk_object_id: "merge-inst"`; original cushion stayed `888` faces with original mesh ID and owner association |
 
 ## replace
 
@@ -196,7 +196,7 @@ The target must be a MESH part. It keeps its ID, name, label, parent, world tran
 
 - `with`: copies the source mesh's local geometry, face material assignments, smooth flags and UV layers into the target local frame. The source object transform is not applied; the target transform places the new shape. Material assignments map by material name into the target slot list, appending source materials only when needed. The source object stays untouched. Replacing with the target itself is rejected.
 - `component`: runs the same local component builders as `library`. Component geometry is in metres and is divided by the target's physical world scale per local axis, so rendered dimensions in metres remain the component's physical dimensions even in `METRIC` scenes (`scale_length = 0.01`) or under scaled parents. Component faces use target material slot `0` unless `material` names an existing material; that material is found in or appended to the target slots and assigned to all component faces. `component` may be a kind string with optional `component_params`, or an object with `kind` and optional `params`.
-- Rebuilt target meshes preserve target mesh custom properties; the old mesh datablock is removed if unused, otherwise a new unique mesh name and `<mesh-id>__detached` ID are used. Unsafe mesh data (vertex groups, shape keys, custom attributes/normals) and loose source geometry are rejected in preflight.
+- Rebuilt target meshes preserve target mesh custom properties and follow the split/merge shared identity rules: non-owner instances get `<target-bk_id>/mesh` and `bk_object_id` target, owners keep original identity while the old shared mesh moves to the remaining deterministic owner, unique targets keep their props, and meshes whose owner disappears get target-associated identity. The old mesh datablock is removed if unused. Unsafe mesh data (vertex groups, shape keys, custom attributes/normals) and loose source geometry are rejected in preflight.
 
 Measured examples:
 
@@ -208,6 +208,7 @@ Measured examples:
 | `fixture-single-box` (slot `FixtureMat1`) replaced with screw + `material:"FixtureMat2"` | Slots appended to `[FixtureMat1, FixtureMat2]`; 60 vertices/90 edges/36 faces; every face material index `1` |
 | No-material target replaced with cable | Slots stay `[]`; 200 vertices, 194 faces, no UV layers, issues zero |
 | Metric-scene box replaced with gear (`outer_radius 0.05`) | Target matrix stayed identity; physical bounds spans `0.0998 × 0.0998 × 0.012 m`; target slot `MetricMat` preserved; 256 faces/vertices; issues zero |
+| Library gear `g` + instance `i`, then replace `i` with `component:"screw"` | `g` stays 256 faces/512 edges/256 vertices with `g/mesh` and `bk_object_id: "g"`; independent `i` has 60/90/36 vertices/edges/faces with `i/mesh`, `bk_object_id: "i"` and preserved `Gear Mesh` label; `inspect` duplicate IDs `[]` |
 
 ## Local component library
 
@@ -249,9 +250,9 @@ The suite exercises the merged params contract directly through `ba script`, plu
 
 - 6 library components build locally, are closed/manifold, carry metadata, work in metric scenes and reject bad params/names/IDs/materials/parts without mutation.
 - `duplicate`/`instance` independence/sharing, pivot subtree hierarchy and world transforms, save/reopen IDs/geometry/sharing, direct shared-mesh mutation, and `bk edit` copy-on-write detachment with unique associated mesh IDs on instances, owners, duplicates, mirror, boolean and bridge paths, including real-chair save/reopen/re-copy.
-- `split` loose/material/selection groups, UV/smooth/material/property preservation, prefix preflight, shared-target detachment and errors.
-- `merge` across transformed/mirrored parents, material remapping/appending, UV union, bounds union, donor removal/retention, child-donor refusal and shared-target detachment.
-- `replace` with parts and components, material override, no-material targets, metric sizing and target identity/transform/property preservation.
+- `split` loose/material/selection groups, UV/smooth/material/property preservation, prefix preflight, shared-target detachment with owner separation and errors.
+- `merge` across transformed/mirrored parents, material remapping/appending, UV union, bounds union, donor removal/retention, child-donor refusal, shared-target detachment, owner separation and surviving references after donor owner removal.
+- `replace` with parts and components, material override, no-material targets, metric sizing, target identity/transform/property preservation and shared instance/owner separation.
 - Structured pre-write errors leave the scene unchanged; a post-write matrix failure throws and Baku rolls back the whole scene.
 
 Current limitations and gaps:

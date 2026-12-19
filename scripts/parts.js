@@ -2141,20 +2141,195 @@ function plannedSplitOutputs(target, idPrefixOpt, namePrefixOpt, labelPrefixOpt,
   return { planned: planned, id_prefix: idPrefix, name_prefix: namePrefix, label_prefix: labelPrefix };
 }
 
-function planDetachedMeshNaming(oldMesh, used) {
-  const shared = oldMesh.users > 1;
-  let finalName = oldMesh.name;
-  let meshIdOverride = undefined;
-  if (shared) {
-    finalName = uniqueName(oldMesh.name, used.meshes);
-    const props = {};
-    const keys = oldMesh.keys();
-    for (let i = 0; i < keys.length; i++) props[keys[i]] = oldMesh[keys[i]];
-    if (typeof props.bk_id === "string" && props.bk_id.length > 0) {
-      meshIdOverride = uniqueId(props.bk_id + "__detached", used.ids);
+function customPropInfo(datablock, key) {
+  if (datablock === null || datablock === undefined || typeof datablock.keys !== "function") {
+    return { present: false, value: null };
+  }
+  let keys;
+  try {
+    keys = datablock.keys();
+  } catch (error) {
+    return { present: false, value: null };
+  }
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key) return { present: true, value: datablock[key] };
+  }
+  return { present: false, value: null };
+}
+
+function customStringValue(value) {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  return null;
+}
+
+function meshIdentityInfo(mesh) {
+  const idInfo = customPropInfo(mesh, "bk_id");
+  const objectInfo = customPropInfo(mesh, "bk_object_id");
+  return {
+    hasId: idInfo.present,
+    id: customStringValue(idInfo.value),
+    hasObjectId: objectInfo.present,
+    objectId: customStringValue(objectInfo.value),
+  };
+}
+
+function meshUsersAfterExclusions(mesh, excludedNames) {
+  const users = [];
+  for (const ob of D.objects) {
+    if (ob === null || ob === undefined || ob.type !== "MESH") continue;
+    if (excludedNames && excludedNames.has(ob.name)) continue;
+    if (ob.data === mesh) users.push(ob);
+  }
+  users.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return users;
+}
+
+function pickMeshOwner(users) {
+  if (users.length === 0) return null;
+  for (let i = 0; i < users.length; i++) {
+    if (customStringValue(customPropInfo(users[i], "bk_id").value) !== null) return users[i];
+  }
+  return users[0];
+}
+
+function excludedOwnerIds(excludedNames) {
+  const ids = new Set();
+  for (const ob of D.objects) {
+    if (ob === null || ob === undefined || !excludedNames.has(ob.name)) continue;
+    const id = customStringValue(customPropInfo(ob, "bk_id").value);
+    if (id !== null) ids.add(id);
+  }
+  return ids;
+}
+
+function planMeshOwnerReassignment(identity, remainingUsers, removedIds, usedIds, force) {
+  if (!identity.hasId && !identity.hasObjectId) return null;
+  let needsReassign = force;
+  if (!needsReassign) {
+    if (identity.hasObjectId) {
+      if (identity.objectId === null) {
+        needsReassign = true;
+      } else {
+        let ownerRemains = false;
+        for (let i = 0; i < remainingUsers.length; i++) {
+          if (customStringValue(customPropInfo(remainingUsers[i], "bk_id").value) === identity.objectId) {
+            ownerRemains = true;
+            break;
+          }
+        }
+        needsReassign = !ownerRemains;
+      }
+    } else if (identity.hasId && identity.id !== null) {
+      for (const removedId of removedIds) {
+        if (identity.id === removedId + "/mesh" || identity.id.indexOf(removedId + "/") === 0) {
+          needsReassign = true;
+          break;
+        }
+      }
     }
   }
-  return { finalName: finalName, meshIdOverride: meshIdOverride, was_shared: shared };
+  if (!needsReassign) return null;
+  const chosen = pickMeshOwner(remainingUsers);
+  const chosenId = chosen !== null ? customStringValue(customPropInfo(chosen, "bk_id").value) : null;
+  const change = { hasId: identity.hasId, hasObjectId: identity.hasObjectId, deleteObjectId: false };
+  if (identity.hasId) {
+    const base = chosenId !== null ? chosenId + "/mesh" : (identity.id !== null ? identity.id + "__detached" : "bk-mesh");
+    change.id = uniqueId(base, usedIds);
+  }
+  if (identity.hasObjectId) {
+    if (chosenId !== null) change.objectId = chosenId;
+    else change.deleteObjectId = true;
+  }
+  return change;
+}
+
+function planDetachedMeshIdentity(target, oldMesh, used, excludedNames) {
+  const targetId = customStringValue(customPropInfo(target, "bk_id").value);
+  const identity = meshIdentityInfo(oldMesh);
+  const remaining = meshUsersAfterExclusions(oldMesh, excludedNames);
+  const oldRemains = remaining.length > 0 || !!oldMesh.use_fake_user;
+  const targetOwnsOld =
+    targetId !== null &&
+    (identity.objectId === targetId || (identity.objectId === null && identity.id === targetId + "/mesh"));
+  const plan = {
+    finalName: oldRemains ? uniqueName(oldMesh.name, used.meshes) : oldMesh.name,
+    was_shared: oldRemains,
+    meshIdOverride: undefined,
+    meshObjectIdOverride: undefined,
+    deleteMeshObjectId: false,
+    oldIdentityChange: null,
+  };
+  if (!identity.hasId && !identity.hasObjectId) return plan;
+  const removedIds = excludedOwnerIds(excludedNames);
+  if (oldRemains) {
+    if (targetOwnsOld) {
+      plan.oldIdentityChange = planMeshOwnerReassignment(identity, remaining, removedIds, used.ids, true);
+    } else {
+      if (identity.hasId) {
+        const base = targetId !== null ? targetId + "/mesh" : (identity.id !== null ? identity.id + "__detached" : "bk-mesh");
+        plan.meshIdOverride = uniqueId(base, used.ids);
+      }
+      if (identity.hasObjectId) {
+        if (targetId !== null) plan.meshObjectIdOverride = targetId;
+        else plan.deleteMeshObjectId = true;
+      }
+      plan.oldIdentityChange = planMeshOwnerReassignment(identity, remaining, removedIds, used.ids, false);
+    }
+  } else if (identity.hasObjectId && identity.objectId !== targetId) {
+    if (identity.hasId) {
+      const base = targetId !== null ? targetId + "/mesh" : (identity.id !== null ? identity.id + "__detached" : "bk-mesh");
+      plan.meshIdOverride = uniqueId(base, used.ids);
+    }
+    if (targetId !== null) plan.meshObjectIdOverride = targetId;
+    else plan.deleteMeshObjectId = true;
+  }
+  return plan;
+}
+
+function applyMeshIdentityChange(mesh, change) {
+  if (!change) return;
+  if (change.hasId && change.id !== undefined) mesh["bk_id"] = change.id;
+  if (change.hasObjectId) {
+    if (change.deleteObjectId) delete mesh["bk_object_id"];
+    else if (change.objectId !== undefined) mesh["bk_object_id"] = change.objectId;
+  }
+}
+
+function verifyMeshIdentityChange(mesh, change, label) {
+  if (!change) return;
+  if (change.hasId && change.id !== undefined && idValue(mesh["bk_id"]) !== change.id) {
+    throw new Error("parts: post-write " + label + " bk_id mismatch");
+  }
+  if (change.hasObjectId) {
+    if (change.deleteObjectId) {
+      if (customPropInfo(mesh, "bk_object_id").present) {
+        throw new Error("parts: post-write " + label + " kept stale bk_object_id");
+      }
+    } else if (change.objectId !== undefined && idValue(mesh["bk_object_id"]) !== change.objectId) {
+      throw new Error("parts: post-write " + label + " bk_object_id mismatch");
+    }
+  }
+}
+
+function applyTargetMeshIdentityOverrides(props, plan) {
+  if (plan.meshIdOverride !== undefined) props.bk_id = plan.meshIdOverride;
+  if (plan.deleteMeshObjectId) delete props.bk_object_id;
+  else if (plan.meshObjectIdOverride !== undefined) props.bk_object_id = plan.meshObjectIdOverride;
+  return props;
+}
+
+function verifyTargetMeshIdentity(mesh, plan, label) {
+  if (plan.meshIdOverride !== undefined && idValue(mesh["bk_id"]) !== plan.meshIdOverride) {
+    throw new Error("parts: post-write " + label + " bk_id mismatch");
+  }
+  if (plan.deleteMeshObjectId && customPropInfo(mesh, "bk_object_id").present) {
+    throw new Error("parts: post-write " + label + " kept stale bk_object_id");
+  }
+  if (plan.meshObjectIdOverride !== undefined && idValue(mesh["bk_object_id"]) !== plan.meshObjectIdOverride) {
+    throw new Error("parts: post-write " + label + " bk_object_id mismatch");
+  }
 }
 
 function applyDuplicate(op, input, scene, keys) {
@@ -2447,9 +2622,8 @@ function applySplit(op, input, scene, keys) {
 
   const oldMesh = target.data;
   const oldMeshName = oldMesh.name;
-  const oldMeshInfo = planDetachedMeshNaming(oldMesh, used);
+  const oldMeshInfo = planDetachedMeshIdentity(target, oldMesh, used, new Set([target.name]));
   const sourceMeshFinalName = oldMeshInfo.finalName;
-  const sourceMeshIdOverride = oldMeshInfo.meshIdOverride;
   const tempMeshName = uniqueName(oldMeshName + "__bk_split", new Set(used.meshes));
   used.meshes.add(tempMeshName);
   const sourceWorld = flatMatrix(target);
@@ -2461,6 +2635,7 @@ function applySplit(op, input, scene, keys) {
   const sourceProps = {};
   const sourcePropKeys = Object.keys(src.props);
   for (let i = 0; i < sourcePropKeys.length; i++) sourceProps[sourcePropKeys[i]] = src.props[sourcePropKeys[i]];
+  applyTargetMeshIdentityOverrides(sourceProps, oldMeshInfo);
 
   const geos = groups.map((group) => buildGroupGeometry(src, group));
   let totalFaces = 0;
@@ -2479,13 +2654,6 @@ function applySplit(op, input, scene, keys) {
     materials: src.materials.slice(),
     props: sourceProps,
   };
-  if (sourceMeshIdOverride !== undefined) {
-    sourceSpec.props = {};
-    for (let i = 0; i < sourcePropKeys.length; i++) {
-      const key = sourcePropKeys[i];
-      sourceSpec.props[key] = key === "bk_id" ? sourceMeshIdOverride : src.props[key];
-    }
-  }
   const newSourceMesh = createMeshFromSpec(sourceSpec);
   const newObjects = [];
   for (let i = 0; i < planned.length; i++) {
@@ -2531,6 +2699,7 @@ function applySplit(op, input, scene, keys) {
 
   target.data = newSourceMesh;
   removeMeshIfUnused(oldMesh);
+  applyMeshIdentityChange(oldMesh, oldMeshInfo.oldIdentityChange);
   if (D.meshes.get(sourceMeshFinalName) === null) {
     newSourceMesh.name = sourceMeshFinalName;
   } else if (newSourceMesh.name !== sourceMeshFinalName) {
@@ -2543,6 +2712,8 @@ function applySplit(op, input, scene, keys) {
       parentName(target) !== sourceParentNameBefore) {
     throw new Error("parts: post-write split changed source identity or hierarchy");
   }
+  verifyTargetMeshIdentity(target.data, oldMeshInfo, "split source mesh");
+  verifyMeshIdentityChange(oldMesh, oldMeshInfo.oldIdentityChange, "split old mesh");
   if (!matricesNear(flatMatrix(target), sourceWorld)) {
     throw new Error("parts: post-write split changed source world transform");
   }
@@ -2790,19 +2961,44 @@ function applyMerge(op, input, scene, keys) {
   };
   const oldMesh = target.data;
   const oldMeshName = oldMesh.name;
-  const naming = planDetachedMeshNaming(oldMesh, used);
+  const donorNames = donors.map((d) => d.name);
+  const targetExcludedNames = new Set([target.name]);
+  if (removeSources) {
+    for (let i = 0; i < donorNames.length; i++) targetExcludedNames.add(donorNames[i]);
+  }
+  const naming = planDetachedMeshIdentity(target, oldMesh, used, targetExcludedNames);
+  const donorMeshChanges = [];
+  if (removeSources) {
+    const removedDonorNames = new Set(donorNames);
+    const removedDonorIds = excludedOwnerIds(removedDonorNames);
+    const seenDonorMeshes = new Set([oldMesh.name]);
+    const donorMeshes = [];
+    for (let i = 0; i < donors.length; i++) {
+      const donorMesh = donors[i].data;
+      if (seenDonorMeshes.has(donorMesh.name)) continue;
+      seenDonorMeshes.add(donorMesh.name);
+      donorMeshes.push(donorMesh);
+    }
+    donorMeshes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (let i = 0; i < donorMeshes.length; i++) {
+      const donorMesh = donorMeshes[i];
+      const remaining = meshUsersAfterExclusions(donorMesh, removedDonorNames);
+      if (remaining.length === 0 && !donorMesh.use_fake_user) continue;
+      const identity = meshIdentityInfo(donorMesh);
+      if (!identity.hasId && !identity.hasObjectId) continue;
+      const change = planMeshOwnerReassignment(identity, remaining, removedDonorIds, used.ids, false);
+      if (change) donorMeshChanges.push({ meshName: donorMesh.name, change: change });
+    }
+  }
   const tempMeshName = uniqueName(oldMeshName + "__bk_merge", new Set(used.meshes));
   used.meshes.add(tempMeshName);
   const targetProps = {};
   const targetPropKeys = Object.keys(targetSrc.props);
   for (let i = 0; i < targetPropKeys.length; i++) targetProps[targetPropKeys[i]] = targetSrc.props[targetPropKeys[i]];
-  if (naming.meshIdOverride !== undefined && Object.prototype.hasOwnProperty.call(targetProps, "bk_id")) {
-    targetProps.bk_id = naming.meshIdOverride;
-  }
+  applyTargetMeshIdentityOverrides(targetProps, naming);
   const targetWorld = flatMatrix(target);
   const targetInfoBefore = partInfo(target);
   const targetParentBefore = parentName(target);
-  const donorNames = donors.map((d) => d.name);
 
   const newMesh = createMeshFromSpec({
     name: tempMeshName,
@@ -2816,6 +3012,7 @@ function applyMerge(op, input, scene, keys) {
   });
   target.data = newMesh;
   removeMeshIfUnused(oldMesh);
+  applyMeshIdentityChange(oldMesh, naming.oldIdentityChange);
   if (D.meshes.get(naming.finalName) === null) {
     newMesh.name = naming.finalName;
   } else if (newMesh.name !== naming.finalName) {
@@ -2829,6 +3026,14 @@ function applyMerge(op, input, scene, keys) {
       D.objects.remove(donor, { do_unlink: true });
       removeMeshIfUnused(donorMesh);
     }
+    for (let i = 0; i < donorMeshChanges.length; i++) {
+      const entry = donorMeshChanges[i];
+      const liveMesh = D.meshes.get(entry.meshName);
+      if (liveMesh === null) {
+        throw new Error("parts: post-write merge removed retained donor mesh '" + entry.meshName + "'");
+      }
+      applyMeshIdentityChange(liveMesh, entry.change);
+    }
     C.view_layer.update();
   }
 
@@ -2836,6 +3041,16 @@ function applyMerge(op, input, scene, keys) {
   if (partInfo(target).id !== targetInfoBefore.id || target.name !== targetInfoBefore.name ||
       parentName(target) !== targetParentBefore) {
     throw new Error("parts: post-write merge changed target identity or hierarchy");
+  }
+  verifyTargetMeshIdentity(target.data, naming, "merge target mesh");
+  verifyMeshIdentityChange(oldMesh, naming.oldIdentityChange, "merge old target mesh");
+  for (let i = 0; i < donorMeshChanges.length; i++) {
+    const entry = donorMeshChanges[i];
+    const liveMesh = D.meshes.get(entry.meshName);
+    if (liveMesh === null) {
+      throw new Error("parts: post-write merge lost retained donor mesh '" + entry.meshName + "'");
+    }
+    verifyMeshIdentityChange(liveMesh, entry.change, "merge retained donor mesh '" + entry.meshName + "'");
   }
   if (!matricesNear(flatMatrix(target), targetWorld)) {
     throw new Error("parts: post-write merge changed target world transform");
@@ -3040,13 +3255,11 @@ function applyReplace(op, input, scene, keys) {
   };
   const oldMesh = target.data;
   const oldMeshName = oldMesh.name;
-  const naming = planDetachedMeshNaming(oldMesh, used);
+  const naming = planDetachedMeshIdentity(target, oldMesh, used, new Set([target.name]));
   const tempMeshName = uniqueName(oldMeshName + "__bk_replace", new Set(used.meshes));
   used.meshes.add(tempMeshName);
   const targetProps = copyMeshProps(oldMesh);
-  if (naming.meshIdOverride !== undefined && Object.prototype.hasOwnProperty.call(targetProps, "bk_id")) {
-    targetProps.bk_id = naming.meshIdOverride;
-  }
+  applyTargetMeshIdentityOverrides(targetProps, naming);
   const targetWorld = flatMatrix(target);
   const targetInfoBefore = partInfo(target);
   const targetParentBefore = parentName(target);
@@ -3064,6 +3277,7 @@ function applyReplace(op, input, scene, keys) {
   });
   target.data = newMesh;
   removeMeshIfUnused(oldMesh);
+  applyMeshIdentityChange(oldMesh, naming.oldIdentityChange);
   if (D.meshes.get(naming.finalName) === null) {
     newMesh.name = naming.finalName;
   } else if (newMesh.name !== naming.finalName) {
@@ -3076,6 +3290,8 @@ function applyReplace(op, input, scene, keys) {
       parentName(target) !== targetParentBefore) {
     throw new Error("parts: post-write replace changed target identity or hierarchy");
   }
+  verifyTargetMeshIdentity(target.data, naming, "replace target mesh");
+  verifyMeshIdentityChange(oldMesh, naming.oldIdentityChange, "replace old mesh");
   if (!matricesNear(flatMatrix(target), targetWorld)) {
     throw new Error("parts: post-write replace changed target world transform");
   }
@@ -3373,5 +3589,3 @@ async function runParts() {
 }
 
 return await runParts();
-
-

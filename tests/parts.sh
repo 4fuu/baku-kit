@@ -55,7 +55,7 @@ BKHOME="$WORK/bkhome"
 mkdir -p "$RT" "$BKHOME"
 export BAKU_GPU=0 BK_BA="$BA" BK_HOME="$BKHOME"
 
-SESSIONS="lib metric dup reopen mut cow fixture split splitmat splitsel split-shared merge merge-keep merge-shared replace metric-replace err errdup rollback"
+SESSIONS="lib metric dup reopen mut cow fixture split splitmat splitsel split-shared merge merge-keep merge-shared replace metric-replace sharedid err errdup rollback"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -505,6 +505,42 @@ for (const store of [D.objects, D.meshes, D.materials, D.collections]) {
 const counts = {};
 for (const entry of entries) counts[entry.id] = (counts[entry.id] || 0) + 1;
 return { objects: objects, meshes: meshes, duplicates: entries.filter((entry) => counts[entry.id] > 1) };
+JS
+
+cat > "$WORK/setup-shared-split.js" <<'JS'
+function box(min, max) {
+  const v = [
+    [min[0], min[1], min[2]], [max[0], min[1], min[2]], [max[0], max[1], min[2]], [min[0], max[1], min[2]],
+    [min[0], min[1], max[2]], [max[0], min[1], max[2]], [max[0], max[1], max[2]], [min[0], max[1], max[2]],
+  ];
+  const f = [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+  return { v: v, f: f };
+}
+const verts = [];
+const faces = [];
+for (const [x0, x1] of [[0, 0.2], [0.5, 0.7]]) {
+  const b = box([x0, 0, 0], [x1, 0.2, 0.2]);
+  const off = verts.length;
+  for (const p of b.v) verts.push(p);
+  for (const f of b.f) faces.push(f.map((i) => i + off));
+}
+const me = D.meshes.new("SharedSplitMesh");
+me.from_pydata(verts, [], faces);
+me.update();
+me["bk_id"] = "shared-split/mesh";
+me["bk_label"] = "Shared Split Mesh";
+me["bk_object_id"] = "shared-split";
+const mat = D.materials.new("SharedSplitMat");
+mat.use_nodes = true;
+mat["bk_id"] = "shared-split/material";
+mat["bk_label"] = "Shared Split Mat";
+me.materials.append(mat);
+const ob = D.objects.new("SharedSplit", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "shared-split";
+ob["bk_label"] = "Shared Split";
+C.view_layer.update();
+return true;
 JS
 
 # ---------------------------------------------------------------------------
@@ -1327,7 +1363,9 @@ assert sp["pairs"][0]["users"] == [1, 1]
 assert sp["names"]["BK_Chair_Seat_Cushion"]["mesh"]["counts"]["faces"] == 888
 assert sp["names"]["BK_Chair_Seat_Cushion"]["meshId"] == "baku-kit/chair/v1/mesh/seat.cushion"
 assert sp["names"]["CushionSplitInst"]["mesh"]["counts"]["faces"] == 600
-assert sp["names"]["CushionSplitInst"]["meshId"] == "baku-kit/chair/v1/mesh/seat.cushion__detached"
+assert sp["names"]["CushionSplitInst"]["meshId"] == "split-inst/mesh"
+assert sp["names"]["CushionSplitInst"]["mesh"]["props"]["bk_object_id"] == "split-inst"
+assert sp["names"]["BK_Chair_Seat_Cushion"]["mesh"]["props"]["bk_object_id"] == "baku-kit/chair/v1/object/seat.cushion"
 assert sp["names"]["CustomSplit_1"]["mesh"]["counts"]["faces"] == 288
 assert sp["names"]["CustomSplit_1"]["mesh"]["materials"] == ["BK_Chair_Wood_Upholstery", "BK_Chair_Wood_Hardware"]
 sh_insp = by_name(env("split-shared-inspect.json"))
@@ -1496,7 +1534,9 @@ assert mp["pairs"][0]["shared"] is False and mp["pairs"][0]["users"] == [1, 1]
 mn = mp["names"]
 assert mn["BK_Chair_Seat_Cushion"]["meshId"] == "baku-kit/chair/v1/mesh/seat.cushion"
 assert mn["BK_Chair_Seat_Cushion"]["mesh"]["counts"]["faces"] == 888
-assert mn["MergeInst"]["meshId"] == "baku-kit/chair/v1/mesh/seat.cushion__detached"
+assert mn["MergeInst"]["meshId"] == "merge-inst/mesh"
+assert mn["MergeInst"]["mesh"]["props"]["bk_object_id"] == "merge-inst"
+assert mn["BK_Chair_Seat_Cushion"]["mesh"]["props"]["bk_object_id"] == "baku-kit/chair/v1/object/seat.cushion"
 assert mn["MergeInst"]["mesh"]["counts"]["faces"] == 1488
 assert mn["BK_Chair_Seat_Apron"] is None
 msi = by_name(env("merge-shared-inspect.json"))
@@ -1630,6 +1670,212 @@ print("ok: replace preserves target identity/hierarchy/world/materials/mesh prop
 PY
 
 # ---------------------------------------------------------------------------
+# 5b. Shared mesh identity for replace, split and merge
+# ---------------------------------------------------------------------------
+log "5b. replace/split/merge shared mesh identity: owner separation, donor removal and unique associations"
+
+reset sharedid
+run_parts sharedid '{"op":"library","part":"gear","id":"g"}' > "$WORK/shared-replace-lib.json"
+run_parts sharedid '{"op":"instance","part":"g","id":"i"}' > "$WORK/shared-replace-inst-i.json"
+run_parts sharedid '{"op":"replace","part":"i","component":"screw"}' > "$WORK/shared-replace-i.json"
+run_inspect sharedid > "$WORK/shared-replace-a-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["BK_Library_Gear","BK_Library_Gear_Instance"],"pairs":[["BK_Library_Gear","BK_Library_Gear_Instance"]]}' > "$WORK/shared-replace-a-probe.json"
+run_parts sharedid '{"op":"instance","part":"g","id":"j"}' > "$WORK/shared-replace-inst-j.json"
+run_parts sharedid '{"op":"replace","part":"g","component":"hinge"}' > "$WORK/shared-replace-g.json"
+run_inspect sharedid > "$WORK/shared-replace-b-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["BK_Library_Gear","BK_Library_Gear_Instance","BK_Library_Gear_Instance_2"],"pairs":[["BK_Library_Gear","BK_Library_Gear_Instance"],["BK_Library_Gear","BK_Library_Gear_Instance_2"]]}' > "$WORK/shared-replace-b-probe.json"
+
+reset sharedid
+ba sharedid script "$WORK/setup-shared-split.js" > /dev/null
+run_parts sharedid '{"op":"instance","part":"shared-split","id":"split-inst"}' > "$WORK/shared-split-inst.json"
+run_parts sharedid '{"op":"split","part":"split-inst","by":"loose"}' > "$WORK/shared-split-inst-result.json"
+run_inspect sharedid > "$WORK/shared-split-a-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["SharedSplit","SharedSplit_Instance","SharedSplit_Instance_Split_1"],"pairs":[["SharedSplit","SharedSplit_Instance"]]}' > "$WORK/shared-split-a-probe.json"
+run_parts sharedid '{"op":"instance","part":"shared-split","id":"split-owner-inst"}' > "$WORK/shared-split-owner-inst.json"
+run_parts sharedid '{"op":"split","part":"shared-split","by":"loose"}' > "$WORK/shared-split-owner-result.json"
+run_inspect sharedid > "$WORK/shared-split-b-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["SharedSplit","SharedSplit_Instance","SharedSplit_Instance_Split_1","SharedSplit_Instance_2","SharedSplit_Split_1"],"pairs":[["SharedSplit","SharedSplit_Instance_2"]]}' > "$WORK/shared-split-b-probe.json"
+
+reset sharedid
+run_parts sharedid '{"op":"library","part":"gear","id":"mg"}' > "$WORK/shared-merge-mg.json"
+run_parts sharedid '{"op":"instance","part":"mg","id":"mi"}' > "$WORK/shared-merge-mi.json"
+run_parts sharedid '{"op":"merge","part":"mi","parts":["mg"]}' > "$WORK/shared-merge-target-inst-result.json"
+run_inspect sharedid > "$WORK/shared-merge-target-inst-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["BK_Library_Gear","BK_Library_Gear_Instance"]}' > "$WORK/shared-merge-target-inst-probe.json"
+
+reset sharedid
+run_parts sharedid '{"op":"library","part":"gear","id":"og"}' > "$WORK/shared-merge-og.json"
+run_parts sharedid '{"op":"instance","part":"og","id":"oi"}' > "$WORK/shared-merge-oi.json"
+run_parts sharedid '{"op":"library","part":"gear","id":"od"}' > "$WORK/shared-merge-od.json"
+run_parts sharedid '{"op":"merge","part":"og","parts":["od"]}' > "$WORK/shared-merge-owner-result.json"
+run_inspect sharedid > "$WORK/shared-merge-owner-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["BK_Library_Gear","BK_Library_Gear_Instance","BK_Library_Gear_2"],"pairs":[["BK_Library_Gear","BK_Library_Gear_Instance"]]}' > "$WORK/shared-merge-owner-probe.json"
+
+reset sharedid
+run_parts sharedid '{"op":"library","part":"gear","id":"dg"}' > "$WORK/shared-merge-dg.json"
+run_parts sharedid '{"op":"instance","part":"dg","id":"di"}' > "$WORK/shared-merge-di.json"
+run_parts sharedid '{"op":"library","part":"hinge","id":"dt"}' > "$WORK/shared-merge-dt.json"
+run_parts sharedid '{"op":"merge","part":"dt","parts":["dg"]}' > "$WORK/shared-merge-donor-result.json"
+run_inspect sharedid > "$WORK/shared-merge-donor-inspect.json"
+ba sharedid script "$WORK/probe.js" --params '{"names":["BK_Library_Gear","BK_Library_Gear_Instance","BK_Library_Hinge"]}' > "$WORK/shared-merge-donor-probe.json"
+
+normalize_all
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+def load(name):
+    with open(os.path.join(w, name)) as f:
+        d = json.load(f)
+    if d.get("result") is None and isinstance(d.get("result_file"), str):
+        with open(d["result_file"]) as f:
+            d["result"] = json.load(f)
+    return d
+def env(name):
+    d = load(name)
+    assert "result" in d, (name, d)
+    return d["result"]
+def by_name(insp):
+    return {p["name"]: p for p in insp["parts"]}
+def no_dupes(insp):
+    assert insp["duplicate_ids"] == [], insp["duplicate_ids"]
+def zero_issues(insp, name):
+    for key in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+        assert insp[name]["issues"][key]["count"] == 0, (name, key, insp[name]["issues"][key])
+
+# Replace on an instance: target gets its own object-associated identity; owner stays untouched.
+ri = env("shared-replace-i.json")
+assert ri["ok"] is True and ri["result"]["source"]["component"] == "screw"
+ra = env("shared-replace-a-probe.json")
+g, i = ra["names"]["BK_Library_Gear"], ra["names"]["BK_Library_Gear_Instance"]
+assert ra["pairs"][0]["shared"] is False and ra["pairs"][0]["users"] == [1, 1]
+assert g["meshId"] == "g/mesh" and g["mesh"]["props"]["bk_object_id"] == "g"
+assert i["meshId"] == "i/mesh" and i["mesh"]["props"]["bk_object_id"] == "i"
+assert i["mesh"]["props"]["bk_id"] == "i/mesh" and i["mesh"]["props"]["bk_label"] == "Gear Mesh"
+assert g["mesh"]["counts"] == {"vertices": 256, "edges": 512, "faces": 256}
+assert i["mesh"]["counts"] == {"vertices": 60, "edges": 90, "faces": 36}
+assert i["mesh"]["materials"] == ["BK_Library_Gear_Material"]
+rai = env("shared-replace-a-inspect.json")
+no_dupes(rai)
+zero_issues(by_name(rai), "BK_Library_Gear")
+zero_issues(by_name(rai), "BK_Library_Gear_Instance")
+
+# Replace on the owner while an instance remains: owner keeps its original identity; the old shared mesh moves to the instance.
+rgo = env("shared-replace-g.json")
+assert rgo["ok"] is True and rgo["result"]["source"]["component"] == "hinge"
+rb = env("shared-replace-b-probe.json")
+g, i, j = rb["names"]["BK_Library_Gear"], rb["names"]["BK_Library_Gear_Instance"], rb["names"]["BK_Library_Gear_Instance_2"]
+assert rb["pairs"][0]["shared"] is False and rb["pairs"][1]["shared"] is False
+assert g["meshId"] == "g/mesh" and g["mesh"]["props"]["bk_object_id"] == "g"
+assert g["mesh"]["counts"] == {"vertices": 76, "edges": 114, "faces": 46}
+assert i["meshId"] == "i/mesh" and i["mesh"]["props"]["bk_object_id"] == "i"
+assert i["mesh"]["counts"] == {"vertices": 60, "edges": 90, "faces": 36}
+assert j["meshId"] == "j/mesh" and j["mesh"]["props"]["bk_object_id"] == "j"
+assert j["mesh"]["props"]["bk_id"] == "j/mesh" and j["mesh"]["props"]["bk_label"] == "Gear Mesh"
+assert j["mesh"]["counts"] == {"vertices": 256, "edges": 512, "faces": 256}
+rbi = env("shared-replace-b-inspect.json")
+no_dupes(rbi)
+zero_issues(by_name(rbi), "BK_Library_Gear")
+zero_issues(by_name(rbi), "BK_Library_Gear_Instance")
+zero_issues(by_name(rbi), "BK_Library_Gear_Instance_2")
+
+# Split an instance: new source mesh is associated with the instance; original owner keeps its identity.
+si = env("shared-split-inst-result.json")
+assert si["ok"] is True and si["result"]["created_count"] == 1
+assert si["result"]["created"][0]["id"] == "split-inst/split.1"
+assert si["result"]["created"][0]["mesh_id"] == "split-inst/split.1/mesh"
+sa = env("shared-split-a-probe.json")
+src, inst, part1 = sa["names"]["SharedSplit"], sa["names"]["SharedSplit_Instance"], sa["names"]["SharedSplit_Instance_Split_1"]
+assert sa["pairs"][0]["shared"] is False and sa["pairs"][0]["users"] == [1, 1]
+assert src["meshId"] == "shared-split/mesh" and src["mesh"]["props"]["bk_object_id"] == "shared-split"
+assert src["mesh"]["counts"]["faces"] == 12
+assert inst["meshId"] == "split-inst/mesh" and inst["mesh"]["props"]["bk_object_id"] == "split-inst"
+assert inst["mesh"]["props"]["bk_id"] == "split-inst/mesh" and inst["mesh"]["props"]["bk_label"] == "Shared Split Mesh"
+assert inst["mesh"]["counts"]["faces"] == 6
+assert part1["meshId"] == "split-inst/split.1/mesh" and part1["mesh"]["props"]["bk_object_id"] == "split-inst/split.1"
+assert part1["mesh"]["counts"]["faces"] == 6
+sai = env("shared-split-a-inspect.json")
+no_dupes(sai)
+for name in ("SharedSplit", "SharedSplit_Instance", "SharedSplit_Instance_Split_1"):
+    zero_issues(by_name(sai), name)
+
+# Split the owner while another instance remains: owner keeps the original mesh identity; old shared mesh is reassigned to the instance.
+so = env("shared-split-owner-result.json")
+assert so["ok"] is True and so["result"]["created_count"] == 1
+assert so["result"]["created"][0]["id"] == "shared-split/split.1"
+assert so["result"]["created"][0]["mesh_id"] == "shared-split/split.1/mesh"
+sb = env("shared-split-b-probe.json")
+src, inst, part1 = sb["names"]["SharedSplit"], sb["names"]["SharedSplit_Instance"], sb["names"]["SharedSplit_Instance_Split_1"]
+inst2, part2 = sb["names"]["SharedSplit_Instance_2"], sb["names"]["SharedSplit_Split_1"]
+assert sb["pairs"][0]["shared"] is False and sb["pairs"][0]["users"] == [1, 1]
+assert src["meshId"] == "shared-split/mesh" and src["mesh"]["props"]["bk_object_id"] == "shared-split"
+assert src["mesh"]["counts"]["faces"] == 6
+assert part2["meshId"] == "shared-split/split.1/mesh" and part2["mesh"]["props"]["bk_object_id"] == "shared-split/split.1"
+assert part2["mesh"]["counts"]["faces"] == 6
+assert inst2["meshId"] == "split-owner-inst/mesh" and inst2["mesh"]["props"]["bk_object_id"] == "split-owner-inst"
+assert inst2["mesh"]["props"]["bk_id"] == "split-owner-inst/mesh" and inst2["mesh"]["props"]["bk_label"] == "Shared Split Mesh"
+assert inst2["mesh"]["counts"]["faces"] == 12
+assert inst["meshId"] == "split-inst/mesh" and inst["mesh"]["props"]["bk_object_id"] == "split-inst"
+assert part1["meshId"] == "split-inst/split.1/mesh" and part1["mesh"]["props"]["bk_object_id"] == "split-inst/split.1"
+sbi = env("shared-split-b-inspect.json")
+no_dupes(sbi)
+for name in ("SharedSplit", "SharedSplit_Instance", "SharedSplit_Instance_Split_1", "SharedSplit_Instance_2", "SharedSplit_Split_1"):
+    zero_issues(by_name(sbi), name)
+
+# Merge an instance target with its owner as donor and remove the donor: target keeps a stale-free identity, old mesh removed.
+mt = env("shared-merge-target-inst-result.json")
+assert mt["ok"] is True and mt["result"]["removed"] == ["mg"] and mt["result"]["faces"] == 512
+mtp = env("shared-merge-target-inst-probe.json")["names"]
+assert mtp["BK_Library_Gear"] is None
+assert mtp["BK_Library_Gear_Instance"]["meshId"] == "mi/mesh"
+assert mtp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_object_id"] == "mi"
+assert mtp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_id"] == "mi/mesh"
+assert mtp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_label"] == "Gear Mesh"
+assert mtp["BK_Library_Gear_Instance"]["mesh"]["counts"] == {"vertices": 512, "edges": 1024, "faces": 512}
+mti = env("shared-merge-target-inst-inspect.json")
+no_dupes(mti)
+assert "BK_Library_Gear" not in by_name(mti)
+zero_issues(by_name(mti), "BK_Library_Gear_Instance")
+
+# Merge the owner with a separate donor while an instance remains: owner keeps identity; old shared mesh moves to instance.
+mo = env("shared-merge-owner-result.json")
+assert mo["ok"] is True and mo["result"]["removed"] == ["od"] and mo["result"]["faces"] == 512
+mop = env("shared-merge-owner-probe.json")
+owner, inst, donor = mop["names"]["BK_Library_Gear"], mop["names"]["BK_Library_Gear_Instance"], mop["names"]["BK_Library_Gear_2"]
+assert mop["pairs"][0]["shared"] is False and mop["pairs"][0]["users"] == [1, 1]
+assert donor is None
+assert owner["meshId"] == "og/mesh" and owner["mesh"]["props"]["bk_object_id"] == "og"
+assert owner["mesh"]["counts"] == {"vertices": 512, "edges": 1024, "faces": 512}
+assert inst["meshId"] == "oi/mesh" and inst["mesh"]["props"]["bk_object_id"] == "oi"
+assert inst["mesh"]["props"]["bk_id"] == "oi/mesh" and inst["mesh"]["props"]["bk_label"] == "Gear Mesh"
+assert inst["mesh"]["counts"] == {"vertices": 256, "edges": 512, "faces": 256}
+moi = env("shared-merge-owner-inspect.json")
+no_dupes(moi)
+zero_issues(by_name(moi), "BK_Library_Gear")
+zero_issues(by_name(moi), "BK_Library_Gear_Instance")
+assert "BK_Library_Gear_2" not in by_name(moi)
+
+# Remove a donor owner: remaining mesh reference moves to the surviving instance with a unique associated identity.
+md = env("shared-merge-donor-result.json")
+assert md["ok"] is True and md["result"]["removed"] == ["dg"] and md["result"]["faces"] == 302
+mdp = env("shared-merge-donor-probe.json")["names"]
+assert mdp["BK_Library_Gear"] is None
+assert mdp["BK_Library_Gear_Instance"]["meshId"] == "di/mesh"
+assert mdp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_object_id"] == "di"
+assert mdp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_id"] == "di/mesh"
+assert mdp["BK_Library_Gear_Instance"]["mesh"]["props"]["bk_label"] == "Gear Mesh"
+assert mdp["BK_Library_Gear_Instance"]["mesh"]["counts"] == {"vertices": 256, "edges": 512, "faces": 256}
+assert mdp["BK_Library_Hinge"]["meshId"] == "dt/mesh"
+assert mdp["BK_Library_Hinge"]["mesh"]["props"]["bk_object_id"] == "dt"
+assert mdp["BK_Library_Hinge"]["mesh"]["counts"] == {"vertices": 332, "edges": 626, "faces": 302}
+mdi = env("shared-merge-donor-inspect.json")
+no_dupes(mdi)
+assert "BK_Library_Gear" not in by_name(mdi)
+zero_issues(by_name(mdi), "BK_Library_Gear_Instance")
+zero_issues(by_name(mdi), "BK_Library_Hinge")
+print("ok: replace/split/merge keep unique object-associated mesh identities across instance detach, owner separation and donor removal")
+PY
+
+# ---------------------------------------------------------------------------
 # 6. Preflight error contract and post-write throw rollback
 # ---------------------------------------------------------------------------
 log "6. Structured pre-write errors and post-write throw rollback"
@@ -1745,6 +1991,3 @@ print("ok: all pre-write failures return structured ok:false without mutations; 
 PY
 
 log "PASS: parts operation and local library tests passed"
-
-
-
