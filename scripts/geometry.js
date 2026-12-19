@@ -589,6 +589,27 @@ function bkValidatePath3D(raw, closed, code, label) {
         { segment: i });
     }
   }
+  const firstTurn = closed ? 0 : 1;
+  const lastTurn = closed ? n - 1 : n - 2;
+  for (let i = firstTurn; i <= lastTurn; i++) {
+    const prev = points[closed ? (i - 1 + n) % n : i - 1];
+    const cur = points[i];
+    const next = points[closed ? (i + 1) % n : i + 1];
+    const ax = cur[0] - prev[0], ay = cur[1] - prev[1], az = cur[2] - prev[2];
+    const bx = next[0] - cur[0], by = next[1] - cur[1], bz = next[2] - cur[2];
+    const la = Math.sqrt(ax * ax + ay * ay + az * az);
+    const lb = Math.sqrt(bx * bx + by * by + bz * bz);
+    const cx = ay * bz - az * by;
+    const cy = az * bx - ax * bz;
+    const cz = ax * by - ay * bx;
+    const crossLen = Math.sqrt(cx * cx + cy * cy + cz * cz);
+    const dot = ax * bx + ay * by + az * bz;
+    if (dot < 0 && crossLen <= 1e-9 * la * lb) {
+      throw bkFail(code, label + " reverses direction at point " + i + " (180-degree turn)",
+        "Keep path turns below 180 degrees; split or reorder the path so it does not fold back onto itself",
+        { index: i });
+    }
+  }
   return points;
 }
 
@@ -847,6 +868,26 @@ function bkPrepareRoundedBox(rawSize, options) {
   return { size: size, radius: radius, segments: rawSegments };
 }
 
+function bkRoundedBoxAxisCoordinates(half, radius, segments) {
+  const a = half - radius;
+  const values = [];
+  for (let k = 0; k <= segments; k++) {
+    let offset;
+    if (k === 0) offset = a;
+    else if (k === segments) offset = half;
+    else offset = a + radius * Math.tan(k * Math.PI / (4 * segments));
+    values.push(bkClean(-offset));
+    values.push(bkClean(offset));
+  }
+  values.push(0);
+  values.sort((p, q) => p - q);
+  const out = [];
+  for (let i = 0; i < values.length; i++) {
+    if (out.length === 0 || values[i] !== out[out.length - 1]) out.push(values[i]);
+  }
+  return out;
+}
+
 function bkRoundedBoxGeometry(rawSize, options) {
   const spec = bkPrepareRoundedBox(rawSize, options);
   const hx = spec.size[0] / 2;
@@ -855,6 +896,12 @@ function bkRoundedBoxGeometry(rawSize, options) {
   const r = spec.radius;
   const ax = hx - r, ay = hy - r, az = hz - r;
   const seg = spec.segments;
+  const xs = bkRoundedBoxAxisCoordinates(hx, r, seg);
+  const ys = bkRoundedBoxAxisCoordinates(hy, r, seg);
+  const zs = bkRoundedBoxAxisCoordinates(hz, r, seg);
+  const ix = xs.length - 1;
+  const iy = ys.length - 1;
+  const iz = zs.length - 1;
   const geo = bkNewGeo();
   const points = [];
   const lookup = new Map();
@@ -863,7 +910,7 @@ function bkRoundedBoxGeometry(rawSize, options) {
     const key = i + "," + j + "," + k;
     const hit = lookup.get(key);
     if (hit !== undefined) return hit;
-    const raw = [(2 * i / seg - 1) * hx, (2 * j / seg - 1) * hy, (2 * k / seg - 1) * hz];
+    const raw = [xs[i], ys[j], zs[k]];
     const core = [clamp(raw[0], -ax, ax), clamp(raw[1], -ay, ay), clamp(raw[2], -az, az)];
     const dx = raw[0] - core[0], dy = raw[1] - core[1], dz = raw[2] - core[2];
     const len = Math.hypot(dx, dy, dz);
@@ -883,13 +930,21 @@ function bkRoundedBoxGeometry(rawSize, options) {
     geo.faces.push([a, b, c, d]);
     geo.faceMaterials.push(0);
   }
-  for (let a = 0; a < seg; a++) {
-    for (let b = 0; b < seg; b++) {
-      quad(vert(seg, a, b), vert(seg, a + 1, b), vert(seg, a + 1, b + 1), vert(seg, a, b + 1));
+  for (let a = 0; a < iy; a++) {
+    for (let b = 0; b < iz; b++) {
+      quad(vert(ix, a, b), vert(ix, a + 1, b), vert(ix, a + 1, b + 1), vert(ix, a, b + 1));
       quad(vert(0, a, b), vert(0, a, b + 1), vert(0, a + 1, b + 1), vert(0, a + 1, b));
-      quad(vert(a, seg, b), vert(a, seg, b + 1), vert(a + 1, seg, b + 1), vert(a + 1, seg, b));
+    }
+  }
+  for (let a = 0; a < ix; a++) {
+    for (let b = 0; b < iz; b++) {
+      quad(vert(a, iy, b), vert(a, iy, b + 1), vert(a + 1, iy, b + 1), vert(a + 1, iy, b));
       quad(vert(a, 0, b), vert(a + 1, 0, b), vert(a + 1, 0, b + 1), vert(a, 0, b + 1));
-      quad(vert(a, b, seg), vert(a + 1, b, seg), vert(a + 1, b + 1, seg), vert(a, b + 1, seg));
+    }
+  }
+  for (let a = 0; a < ix; a++) {
+    for (let b = 0; b < iy; b++) {
+      quad(vert(a, b, iz), vert(a + 1, b, iz), vert(a + 1, b + 1, iz), vert(a, b + 1, iz));
       quad(vert(a, b, 0), vert(a, b + 1, 0), vert(a + 1, b + 1, 0), vert(a + 1, b, 0));
     }
   }

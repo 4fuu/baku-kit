@@ -51,7 +51,7 @@ The profile is normalized counter-clockwise in `(r,z)`. Open profiles merge one 
 | `radius` | Non-negative corner/edge radius in metres, at most `min(size)/2`, default `0`. |
 | `segments` | Integer 2 to 32, default `8`; subdivisions per cube face used to build the rounded surface. |
 
-The mesh is the Minkowski sum of an inner box and a sphere of `radius`, with flat face regions and rounded edges/corners.
+The mesh is the Minkowski sum of an inner box and a sphere of `radius`, with flat face regions and rounded edges/corners. Sampling bands include the flat-to-round tangent planes and exact extents, so odd or even `segments`, `radius = min(size)/2` and non-cubic sizes keep the full `size` bounds; small radii keep a flat face up to the tangent before the sampled round.
 
 ### `extrude`
 
@@ -75,7 +75,7 @@ The solid spans local `z = 0` to `height`, with triangulated planar caps and qua
 | Field | Rules |
 | --- | --- |
 | `profile` | Closed simple 2D cross-section polygon `[[u,v], ...]` in metres, 3 to 512 points, no holes; normalized counter-clockwise. |
-| `path` | `[[x,y,z], ...]` in metres, 2 to 512 points; 3 or more points when `closed:true`. Consecutive points must differ. |
+| `path` | `[[x,y,z], ...]` in metres, 2 to 512 points; 3 or more points when `closed:true`. Consecutive points must differ. 180-degree reversals, including across a closed seam, are rejected before writing. |
 | `closed` | Boolean, default `false`; `true` joins the last path point back to the first without end caps. |
 
 A rotation-minimizing parallel-transport frame carries the cross-section along the path. Open paths are capped at both ends. The profile is placed in the plane perpendicular to the path tangent.
@@ -108,7 +108,7 @@ Sections must advance along a consistent direction. Each loop is auto-oriented s
 
 | Field | Rules |
 | --- | --- |
-| `curves` | Array of 1 to 64 3D polylines, each 2 to 512 points (3+ when `closed:true`). |
+| `curves` | Array of 1 to 64 3D polylines, each 2 to 512 points (3+ when `closed:true`). Paths with 180-degree reversals, including across a closed seam, are rejected before writing. |
 | `radius` | Positive tube radius in metres. |
 | `sides` | Integer 3 to 64, default `12`; radial sides of each tube. |
 | `closed` | Boolean, default `false`; applies to all curves. Open curves get end caps; closed curves form rings. |

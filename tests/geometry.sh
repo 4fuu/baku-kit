@@ -768,7 +768,7 @@ assert box["params"]["size"] == [0.4,0.3,0.2] and near(box["params"]["radius"], 
 assert box["params"]["location"] == [0,0,0.1]
 bd = box["derived"]
 assert boundsNear(bd["bounds"], {"min": [-0.2,-0.15,0], "max": [0.2,0.15,0.2], "size": [0.4,0.3,0.2]}, 5e-4), bd["bounds"]
-assert bd["vertices"] == 386 and bd["faces"] == 384 and bd["triangles"] == 768
+assert bd["vertices"] == 1946 and bd["faces"] == 1944 and bd["triangles"] == 3888
 assert bd["size"] == [0.4,0.3,0.2] and near(bd["radius"], 0.03) and bd["segments"] == 8
 assert box["objects"][1]["role"] == "geometry.rounded_box"
 plate = res("t5_plate.json")
@@ -1010,8 +1010,8 @@ expected_ids = {
 for name in expected_ids:
     assert mesh(scene, name)["badEdges"] == 0 and mesh(scene, name)["finite"] is True
     assert mesh(scene, name)["signedVolume"] > 0
-assert mesh(scene, "BK_Geometry_enclosure.body")["vertices"] == 386
-assert mesh(scene, "BK_Geometry_enclosure.body")["polygons"] == 384
+assert mesh(scene, "BK_Geometry_enclosure.body")["vertices"] == 1946
+assert mesh(scene, "BK_Geometry_enclosure.body")["polygons"] == 1944
 assert mesh(scene, "BK_Geometry_enclosure.panel")["vertices"] == 8
 assert mesh(scene, "BK_Geometry_enclosure.panel")["polygons"] == 8
 insp = res("t6_batch_inspect.json")
@@ -1043,6 +1043,109 @@ assert uncaught.get("ok") is False and uncaught["error"]["code"] == "SCRIPT_ERRO
 assert uncaught["error"]["details"]["rolled_back"] is True
 assert res("t6_after_uncaught.json") == res("t6_before_uncaught.json"), "uncaught batch failure was not rolled back"
 print("ok: preflight detects cross-plan name collisions, batch commits atomically, post-write commit throws and rolls back")
+PY
+
+# 7. Rounded box sampling accuracy and path reversal rejection.
+log "7. Rounded box sampling accuracy and path reversal rejection"
+reset "$S_MAIN"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"odd3","size":[0.2,0.2,0.2],"radius":0.1,"segments":3}' "$WORK/t7_odd3.json"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"even4","size":[0.2,0.2,0.2],"radius":0.1,"segments":4}' "$WORK/t7_even4.json"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"noncube","size":[0.4,0.25,0.15],"radius":0.075,"segments":5}' "$WORK/t7_noncube.json"
+run_geometry "$S_MAIN" '{"op":"rounded_box","part":"small","size":[0.2,0.2,0.2],"radius":0.005,"segments":4}' "$WORK/t7_small.json"
+probe "$S_MAIN" "$WORK/t7_box_scene.json"
+run_script "$S_MAIN" "$INSPECT" '{}' "$WORK/t7_box_inspect.json"
+cat > "$WORK/t7_tangent.js" <<'JS'
+C.view_layer.update();
+const ob = D.objects.get("BK_Geometry_small");
+const me = ob.data;
+let tangent = false;
+let flatExtent = 0;
+let roundSamples = 0;
+let badFlat = false;
+const a = 0.095;
+for (const v of me.vertices.values()) {
+  const x = v.co[0], y = v.co[1], z = v.co[2];
+  if (Math.abs(x - 0.1) < 1e-6 && Math.abs(y - a) < 1e-6 && Math.abs(z) < 1e-6) tangent = true;
+  if (Math.abs(x - 0.1) < 1e-6) {
+    if (Math.abs(y) > flatExtent) flatExtent = Math.abs(y);
+    if (Math.abs(z) > flatExtent) flatExtent = Math.abs(z);
+    if (Math.abs(y) > a + 1e-5 || Math.abs(z) > a + 1e-5) badFlat = true;
+  }
+  if (y > a && y < 0.0995 && x > 0.0998 && x < 0.1 - 1e-7) roundSamples++;
+}
+return { tangent: tangent, flatExtent: flatExtent, roundSamples: roundSamples, badFlat: badFlat };
+JS
+run_script "$S_MAIN" "$WORK/t7_tangent.js" '{}' "$WORK/t7_tangent_out.json"
+
+reset "$S_MAIN"
+add_cube "$S_MAIN" '{"name":"Path_Sentinel","location":[1.5,0.25,0.1],"owner":"keep"}' "$WORK/t7_cube.json"
+probe "$S_MAIN" "$WORK/t7_path_before.json"
+T7_SQUARE='[[-0.05,-0.05],[0.05,-0.05],[0.05,0.05],[-0.05,0.05]]'
+T7_OPEN_PATH='[[0,0,0],[1,0,0],[0.5,0,0]]'
+T7_SEAM_PATH='[[0,0,0],[1,0,0],[1,1,0],[0.5,0,0]]'
+T7_SWEEP_OPEN=$(printf '{"op":"sweep","part":"bad_sweep","profile":%s,"path":%s}' "$T7_SQUARE" "$T7_OPEN_PATH")
+T7_SWEEP_SEAM=$(printf '{"op":"sweep","part":"bad_sweep_seam","profile":%s,"path":%s,"closed":true}' "$T7_SQUARE" "$T7_SEAM_PATH")
+T7_CURVE_OPEN=$(printf '{"op":"curve_mesh","part":"bad_curve","curves":[%s],"radius":0.05,"sides":8}' "$T7_OPEN_PATH")
+T7_CURVE_SEAM=$(printf '{"op":"curve_mesh","part":"bad_curve_seam","curves":[%s],"radius":0.05,"sides":8,"closed":true}' "$T7_SEAM_PATH")
+run_geometry "$S_MAIN" "$T7_SWEEP_OPEN" "$WORK/t7_bad_sweep.json"
+run_geometry "$S_MAIN" "$T7_SWEEP_SEAM" "$WORK/t7_bad_sweep_seam.json"
+run_geometry "$S_MAIN" "$T7_CURVE_OPEN" "$WORK/t7_bad_curve.json"
+run_geometry "$S_MAIN" "$T7_CURVE_SEAM" "$WORK/t7_bad_curve_seam.json"
+probe "$S_MAIN" "$WORK/t7_path_after.json"
+run_geometry "$S_MAIN" '{"op":"curve_mesh","part":"straight","curves":[[[0,0,0],[0.5,0,0],[1,0,0]]],"radius":0.02,"sides":8}' "$WORK/t7_straight.json"
+run_script "$S_MAIN" "$INSPECT" '{}' "$WORK/t7_path_inspect.json"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+def load(n):
+    with open(os.path.join(w, n)) as f: return json.load(f)
+def res(n):
+    d = load(n); assert "result" in d, (n, d); return d["result"]
+def near(a, b, tol=5e-4):
+    return abs(float(a) - float(b)) <= tol
+def vnear(a, b, tol=5e-4):
+    return len(a) == len(b) and all(near(x, y, tol) for x, y in zip(a, b))
+def boundsNear(a, b, tol=5e-4):
+    return all(near(a["min"][i], b["min"][i], tol) and near(a["max"][i], b["max"][i], tol) for i in range(3))
+def issuesZero(part):
+    for key in ("suspect_normals", "degenerate_faces", "non_manifold_edges"):
+        assert part["issues"][key]["count"] == 0, (part["name"], key, part["issues"][key])
+
+for name, dims in (("odd3", [0.2,0.2,0.2]), ("even4", [0.2,0.2,0.2]), ("noncube", [0.4,0.25,0.15]), ("small", [0.2,0.2,0.2])):
+    build = res("t7_%s.json" % name)
+    assert build["ok"] is True, (name, build)
+    d = build["derived"]
+    expected = {"min": [-dims[i] / 2 for i in range(3)], "max": [dims[i] / 2 for i in range(3)], "size": dims}
+    assert boundsNear(d["bounds"], expected, 5e-4), (name, d["bounds"])
+    assert vnear(d["dimensions"], dims, 5e-4), (name, d["dimensions"])
+scene = res("t7_box_scene.json")
+insp = res("t7_box_inspect.json")
+parts = {p["name"]: p for p in insp["parts"]}
+for name in ("BK_Geometry_odd3", "BK_Geometry_even4", "BK_Geometry_noncube", "BK_Geometry_small"):
+    issuesZero(parts[name])
+    m = next(x for x in scene["meshes"] if x["object"] == name)
+    assert m["badEdges"] == 0 and m["finite"] is True and m["signedVolume"] > 0
+tangent = res("t7_tangent_out.json")
+assert tangent["tangent"] is True, tangent
+assert tangent["badFlat"] is False and tangent["flatExtent"] <= 0.095 + 1e-5, tangent
+assert tangent["roundSamples"] > 0, tangent
+
+path_before = res("t7_path_before.json")
+for name in ("t7_bad_sweep.json", "t7_bad_sweep_seam.json", "t7_bad_curve.json", "t7_bad_curve_seam.json"):
+    d = res(name)
+    assert d["ok"] is False and d["changed"] is False, (name, d)
+    assert d["error"]["code"] == "INVALID_PATH", (name, d["error"])
+    assert "reverses direction at point" in d["error"]["message"], d["error"]["message"]
+    assert "180-degree turn" in d["error"]["message"]
+    assert d["error"]["hint"]
+assert res("t7_path_after.json") == path_before, "reversal failures wrote scene data"
+straight = res("t7_straight.json")
+assert straight["ok"] is True and straight["derived"]["vertices"] == 24 and straight["derived"]["faces"] == 28
+path_insp = res("t7_path_inspect.json")
+straight_part = next(p for p in path_insp["parts"] if p["name"] == "BK_Geometry_straight")
+issuesZero(straight_part)
+print("ok: rounded_box exact bounds, odd segments, max radius, tangent sampling, and path reversal rejection")
 PY
 
 log "all geometry checks passed"
