@@ -32,21 +32,29 @@
 //             ba.mesh.decimate. Triangle count is unchanged and the source mesh
 //             stays untouched until commit.
 //     max_bounds_error_ratio?: finite number in (0, 1], default 0.02
-//             maximum world-bounds deviation, as a fraction of the source
-//             bounding-box diagonal, for global and per-part bounds.
+//             maximum world-bounds deviation, expressed against the scene
+//             diagonal globally and each mesh part's own diagonal per part.
 //     max_surface_error_ratio?: finite number in (0, 1], default 0.05
-//             maximum source-vertex-to-artifact-surface distance, as a fraction
-//             of the source bounding-box diagonal.
+//             maximum bidirectional sampled surface distance (vertices plus four
+//             interior barycentric points per triangle on each side), expressed
+//             against the scene diagonal globally and each part's own diagonal.
+//     max_collision_hit_mismatch_ratio?: finite number in [0, 1], default 0.05
+//             maximum per-part ray hit/miss mismatch category ratio for static
+//             simplified collision triangle-mesh candidates.
 //
 //   Result: schema "bk.optimize.derive/1" with parent digest/bytes, normalized
-//   parameters, tool_versions, source and artifact scene measurements (parts,
-//   triangle/vertex counts, bounds, dimensions, area, degenerate triangles,
-//   materials, images, canonical geometry fingerprints), complete part_mapping,
-//   bounds/surface errors and checks. Every failure before commit returns
-//   {ok:false, changed:false, error:{code,message,hint,details?}} and leaves the
-//   scene unchanged. Commit/post-check failures throw so script.run rolls back.
-//   A scene with no reducible part returns NO_REDUCTION (minimal assets are
-//   explicitly rejected, never reported as reduced).
+//   parameters, tool versions, source and artifact scene measurements (parts,
+//   triangle/vertex counts, per-part diagonal and own tolerance inputs, bounds,
+//   area, degenerate triangles, materials/PBR/assignment/UV readback, image
+//   inventory, canonical geometry fingerprint), complete part_mapping, per-part
+//   and global bounds/surface errors, collision hit checks separate from
+//   part_coverage, collision_scope (static_simplified_triangle_mesh only),
+//   image_fidelity (inventory only; decoded pixels are not verified here), and
+//   checks. Every failure before commit returns {ok:false, changed:false,
+//   error:{code,message,hint,details?}} and leaves the scene unchanged.
+//   Commit/post-check failures throw so script.run rolls back. A scene with no
+//   reducible part returns NO_REDUCTION (minimal assets are explicitly
+//   rejected, never reported as reduced).
 //
 // verify
 //   Read-only check of a freshly imported artifact GLB in a fresh isolated
@@ -56,13 +64,16 @@
 //     expected: the derive result object (schema bk.optimize.derive/1)
 //     artifact: { sha256: 64 lowercase hex, bytes?: positive int, path?: string }
 //               caller/delivery supplied digest identity of the staged artifact
-//     previous_triangles?: positive int for kind "lod" chain checks; actual
-//               total triangles must be strictly below it.
+//     previous_triangles?: positive int for kind "lod" chain checks. Required
+//               for LOD level 2+ (delivery reads the real previous artifact);
+//               optional for LOD 1, where the LOD 0 source baseline is used.
 //   It rejects unsupported content, empty/degenerate shells, missing or extra
-//   parts, hierarchy/label/ID changes, material/image loss, unchanged or
-//   increased triangle budgets, parent duplicates, bounds outside tolerance,
-//   geometry that differs from the derived artifact (including an alien shape
-//   with the same bounds and triangle count), and non-decreasing LOD chains.
+//   parts, hierarchy/label/ID changes, material/PBR/assignment/UV/image-link
+//   loss or drift, unchanged or increased triangle budgets, parent duplicates,
+//   global or own-part bounds outside tolerance, geometry that differs from the
+//   derived artifact (including an alien shape with the same bounds and
+//   triangle count), collision occupancy changes, missing/non-decreasing LOD
+//   chains, and forged/incomplete expected evidence.
 //   Result: schema "bk.optimize.verify/1". Failures return the structured
 //   failure envelope with details.failures.
 
@@ -77,6 +88,9 @@ const DEFAULT_SURFACE_ERROR_RATIO = 0.05;
 const DEFAULT_PRESERVE_BOUNDARIES = true;
 const DEFAULT_PRESERVE_SHARP = true;
 const DEFAULT_PRESERVE_UV_SEAMS = true;
+const DEFAULT_COLLISION_HIT_MISMATCH_RATIO = 0.05;
+const COLLISION_RAY_GRID = 20;
+const COLLISION_PROMISE = "static_simplified_triangle_mesh";
 const DEGENERATE_AREA_M2 = 1e-14;
 const FINGERPRINT_QUANTUM_PER_M = 100000; // 10 micrometres in metres
 const READBACK_BOUNDS_EPS_M = 1e-6;
@@ -155,6 +169,17 @@ function boundedRatioOption(raw, key, fallback, hint) {
   return clean(value);
 }
 
+function unitIntervalOption(raw, key, fallback, hint) {
+  if (raw[key] === undefined || raw[key] === null) return fallback;
+  const value = raw[key];
+  if (!finiteNumber(value) || value < 0 || value > 1) {
+    throw optError("INVALID_OPTION", key + " must be a finite number in [0, 1]",
+      hint || ("Pass a ratio such as 0.05 for " + key),
+      { option: key, value: typeof value === "number" ? clean(value) : String(value) });
+  }
+  return clean(value);
+}
+
 function parseDigestObject(raw, name) {
   if (!isObject(raw)) {
     throw optError("INVALID_OPTION", name + " must be an object with sha256",
@@ -196,6 +221,7 @@ function parseDeriveParams(raw) {
     "action", "kind", "ratio", "level", "parent", "min_part_triangles",
     "preserve_boundaries", "preserve_sharp", "preserve_uv_seams",
     "weld_duplicate_vertices", "max_bounds_error_ratio", "max_surface_error_ratio",
+    "max_collision_hit_mismatch_ratio",
   ];
   assertObjectKeys(raw, allowed, "derive params");
   if (raw.kind !== "lod" && raw.kind !== "collision") {
@@ -251,6 +277,9 @@ function parseDeriveParams(raw) {
     max_surface_error_ratio: boundedRatioOption(
       raw, "max_surface_error_ratio", DEFAULT_SURFACE_ERROR_RATIO,
       "Pass the maximum surface deviation as a fraction of the source diagonal"),
+    max_collision_hit_mismatch_ratio: unitIntervalOption(
+      raw, "max_collision_hit_mismatch_ratio", DEFAULT_COLLISION_HIT_MISMATCH_RATIO,
+      "Pass the maximum sampled collision hit/miss mismatch ratio per part"),
     units: "meters",
     axes: { up: "Z", width: "X", front: "-Y" },
     method: "ba.mesh.decimate",
@@ -536,7 +565,7 @@ function partIdentities(parts) {
   return out;
 }
 
-function canonicalTriangleKey(world, triVerts, offset) {
+function canonicalTriangleInfo(world, triVerts, offset) {
   const p = [];
   for (let c = 0; c < 3; c++) {
     const vi = triVerts[offset + c];
@@ -554,7 +583,14 @@ function canonicalTriangleKey(world, triVerts, offset) {
   let start = 0;
   for (let i = 1; i < 3; i++) if (cmp(p[i], p[start]) < 0) start = i;
   const ordered = [p[start], p[(start + 1) % 3], p[(start + 2) % 3]];
-  return ordered[0].join(",") + "|" + ordered[1].join(",") + "|" + ordered[2].join(",");
+  return {
+    key: ordered[0].join(",") + "|" + ordered[1].join(",") + "|" + ordered[2].join(","),
+    start: start,
+  };
+}
+
+function canonicalTriangleKey(world, triVerts, offset) {
+  return canonicalTriangleInfo(world, triVerts, offset).key;
 }
 
 function hashStrings(strings) {
@@ -595,7 +631,34 @@ function readMeshGeometry(mesh) {
   const triCount = mesh.loop_triangles.length;
   const triVerts = new Int32Array(triCount * 3);
   if (triCount > 0) mesh.loop_triangles.foreach_get("vertices", triVerts);
-  return { coords: coords, vertexCount: vertexCount, triVerts: triVerts, triCount: triCount };
+  const triLoops = new Int32Array(triCount * 3);
+  if (triCount > 0) mesh.loop_triangles.foreach_get("loops", triLoops);
+  const triPoly = new Int32Array(triCount);
+  if (triCount > 0) mesh.loop_triangles.foreach_get("polygon_index", triPoly);
+  const polyCount = mesh.polygons.length;
+  const polyMat = new Int32Array(polyCount);
+  if (polyCount > 0) mesh.polygons.foreach_get("material_index", polyMat);
+  const uvLayers = [];
+  const loopCount = mesh.loops.length;
+  try {
+    for (const layer of mesh.uv_layers) {
+      const data = new Float32Array(loopCount * 2);
+      if (loopCount > 0) layer.data.foreach_get("uv", data);
+      uvLayers.push({ name: String(layer.name), data: data });
+    }
+  } catch (err) {
+    // Blender API access to UV layers may be unavailable on exotic meshes.
+  }
+  return {
+    coords: coords,
+    vertexCount: vertexCount,
+    triVerts: triVerts,
+    triCount: triCount,
+    triLoops: triLoops,
+    triPoly: triPoly,
+    polyMat: polyMat,
+    uvLayers: uvLayers,
+  };
 }
 
 function matrixWorldArray(ob) {
@@ -637,6 +700,24 @@ function uvLayerNames(mesh) {
     // No UV layers.
   }
   return names;
+}
+
+function meshMaterialSlots(mesh) {
+  const slots = [];
+  try {
+    const mats = mesh && mesh.materials ? Array.from(mesh.materials) : [];
+    for (let i = 0; i < mats.length; i++) {
+      const mat = mats[i];
+      slots.push(mat && typeof mat.name === "string" ? String(mat.name) : null);
+    }
+  } catch (err) {
+    // Keep empty slots.
+  }
+  return slots;
+}
+
+function cleanQuantized(value) {
+  return value === 0 ? 0 : value;
 }
 
 function measureMeshGeometry(ob, worldScale, meshOverride) {
@@ -704,17 +785,89 @@ function measureMeshGeometry(ob, worldScale, meshOverride) {
   const dimensions = bounds
     ? [clean(maxX - minX), clean(maxY - minY), clean(maxZ - minZ)]
     : null;
-  const fingerprint = geo.triCount > 0 ? meshGeometryFingerprint(world, geo.triVerts, geo.triCount) : null;
+  const diagonal = dimensions
+    ? Math.sqrt(dimensions[0] * dimensions[0] + dimensions[1] * dimensions[1] + dimensions[2] * dimensions[2])
+    : 0;
+  const triGeomKeys = new Array(geo.triCount);
+  const triStarts = new Int32Array(geo.triCount);
+  for (let t = 0; t < geo.triCount; t++) {
+    const info = canonicalTriangleInfo(world, geo.triVerts, 3 * t);
+    triGeomKeys[t] = info.key;
+    triStarts[t] = info.start;
+  }
+  const sortedGeomKeys = triGeomKeys.slice().sort();
+  const fingerprint = geo.triCount > 0 ? hashStrings(sortedGeomKeys) : null;
+  const materialSlots = meshMaterialSlots(mesh);
+  const slotName = (idx) => {
+    if (idx >= 0 && idx < materialSlots.length && materialSlots[idx] !== null) return materialSlots[idx];
+    return "<slot_" + idx + ">";
+  };
+  const faceCountMap = new Map();
+  for (let p = 0; p < geo.polyMat.length; p++) {
+    const idx = geo.polyMat[p];
+    faceCountMap.set(idx, (faceCountMap.get(idx) || 0) + 1);
+  }
+  const materialFaceCounts = Array.from(faceCountMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map((entry) => ({ slot: entry[0], material: slotName(entry[0]), faces: entry[1] }));
+  const assignmentKeys = new Array(geo.triCount);
+  for (let t = 0; t < geo.triCount; t++) {
+    const polyIdx = geo.triPoly[t];
+    const matIdx = polyIdx >= 0 && polyIdx < geo.polyMat.length ? geo.polyMat[polyIdx] : 0;
+    assignmentKeys[t] = triGeomKeys[t] + "|mat:" + slotName(matIdx);
+  }
+  const materialAssignmentFingerprint = geo.triCount > 0 ? hashStrings(assignmentKeys.sort()) : null;
+  const uvBindings = [];
+  for (const layer of geo.uvLayers) {
+    const keys = new Array(geo.triCount);
+    for (let t = 0; t < geo.triCount; t++) {
+      const start = triStarts[t];
+      const uvParts = [];
+      for (let c = 0; c < 3; c++) {
+        const corner = (start + c) % 3;
+        const loopIdx = geo.triLoops[3 * t + corner];
+        const u = layer.data[2 * loopIdx];
+        const v = layer.data[2 * loopIdx + 1];
+        if (!finiteNumber(u) || !finiteNumber(v)) {
+          throw optError("INVALID_GEOMETRY",
+            "part " + JSON.stringify(ob.name) + " has non-finite UV coordinates",
+            "Repair UV data before optimizing",
+            { part: ob.name, uv_layer: layer.name, triangle: t });
+        }
+        // glTF export/import performs a float32 V flip (1 - v) rounded on each side;
+        // normalize V through that idempotent roundtrip so workMesh bindings match readback.
+        const vNormalized = Math.fround(1 - Math.fround(1 - v));
+        const qu = cleanQuantized(Math.round(u * 100000));
+        const qv = cleanQuantized(Math.round(vNormalized * 100000));
+        uvParts.push(qu + "," + qv);
+      }
+      keys[t] = triGeomKeys[t] + "|uv:" + uvParts.join(";");
+    }
+    keys.sort();
+    uvBindings.push({
+      name: layer.name,
+      fingerprint: hashStrings(keys),
+      quantization_uv: 1e-5,
+      loops: geo.triCount * 3,
+    });
+  }
+  const uvBindingFingerprint = hashStrings(uvBindings.map((layer) => layer.name + ":" + layer.fingerprint));
   return {
     stats: {
       triangles: geo.triCount,
       vertices: geo.vertexCount,
       bounds: bounds,
       dimensions: dimensions,
+      diagonal_m: clean(diagonal),
       surface_area_m2: clean(area),
       degenerate_triangles: degenerate,
       materials: materialNames(ob, mesh),
+      material_slots: materialSlots,
+      material_face_counts: materialFaceCounts,
+      material_assignment_fingerprint: materialAssignmentFingerprint,
       uv_layers: uvLayerNames(mesh),
+      uv_bindings: uvBindings,
+      uv_binding_fingerprint: uvBindingFingerprint,
       fingerprint: fingerprint,
     },
     rawWorld: rawWorld,
@@ -736,10 +889,16 @@ function emptyPartStats(ob) {
     vertices: 0,
     bounds: null,
     dimensions: null,
+    diagonal_m: 0,
     surface_area_m2: 0,
     degenerate_triangles: 0,
     materials: [],
+    material_slots: [],
+    material_face_counts: [],
+    material_assignment_fingerprint: null,
     uv_layers: [],
+    uv_bindings: [],
+    uv_binding_fingerprint: null,
     fingerprint: null,
   };
 }
@@ -756,10 +915,16 @@ function meshPartStats(ob, measured) {
     vertices: measured.stats.vertices,
     bounds: measured.stats.bounds,
     dimensions: measured.stats.dimensions,
+    diagonal_m: measured.stats.diagonal_m,
     surface_area_m2: measured.stats.surface_area_m2,
     degenerate_triangles: measured.stats.degenerate_triangles,
     materials: measured.stats.materials,
+    material_slots: measured.stats.material_slots,
+    material_face_counts: measured.stats.material_face_counts,
+    material_assignment_fingerprint: measured.stats.material_assignment_fingerprint,
     uv_layers: measured.stats.uv_layers,
+    uv_bindings: measured.stats.uv_bindings,
+    uv_binding_fingerprint: measured.stats.uv_binding_fingerprint,
     fingerprint: measured.stats.fingerprint,
   };
 }
@@ -801,6 +966,254 @@ function boundsDelta(a, b) {
   return clean(delta);
 }
 
+function partDiagonalFromBounds(bounds) {
+  if (!bounds || !Array.isArray(bounds.min) || !Array.isArray(bounds.max)) return 0;
+  let sum = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = bounds.max[i] - bounds.min[i];
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+function collisionRayDefs(bounds, gridN) {
+  const axes = [0, 1, 2];
+  const axisNames = ["X", "Y", "Z"];
+  const margin = Math.max(1e-4, partDiagonalFromBounds(bounds) * 0.01);
+  const rays = [];
+  for (const axis of axes) {
+    const u = (axis + 1) % 3;
+    const v = (axis + 2) % 3;
+    const du = bounds.max[u] - bounds.min[u];
+    const dv = bounds.max[v] - bounds.min[v];
+    for (let i = 0; i < gridN; i++) {
+      const cu = du > 0 ? bounds.min[u] + du * ((i + 0.5) / gridN) : bounds.min[u];
+      for (let j = 0; j < gridN; j++) {
+        const cv = dv > 0 ? bounds.min[v] + dv * ((j + 0.5) / gridN) : bounds.min[v];
+        const origin = [0, 0, 0];
+        origin[u] = cu;
+        origin[v] = cv;
+        origin[axis] = bounds.max[axis] + margin;
+        rays.push({ axis: axis, origin: origin, label: axisNames[axis] + ":" + i + ":" + j });
+      }
+    }
+  }
+  return rays;
+}
+
+function buildTriangleCoords(world, triVerts, triCount) {
+  const coords = new Float64Array(triCount * 9);
+  for (let t = 0; t < triCount; t++) {
+    for (let c = 0; c < 3; c++) {
+      const vi = triVerts[3 * t + c];
+      const out = 9 * t + 3 * c;
+      coords[out] = world[3 * vi];
+      coords[out + 1] = world[3 * vi + 1];
+      coords[out + 2] = world[3 * vi + 2];
+    }
+  }
+  return coords;
+}
+
+function rayNearestHit(triCoords, triCount, ox, oy, oz, axis) {
+  const dx = axis === 0 ? -1 : 0;
+  const dy = axis === 1 ? -1 : 0;
+  const dz = axis === 2 ? -1 : 0;
+  let best = Infinity;
+  const eps = 1e-9;
+  for (let t = 0; t < triCount; t++) {
+    const off = 9 * t;
+    const ax = triCoords[off], ay = triCoords[off + 1], az = triCoords[off + 2];
+    const bx = triCoords[off + 3], by = triCoords[off + 4], bz = triCoords[off + 5];
+    const cx = triCoords[off + 6], cy = triCoords[off + 7], cz = triCoords[off + 8];
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const hx = dy * e2z - dz * e2y;
+    const hy = dz * e2x - dx * e2z;
+    const hz = dx * e2y - dy * e2x;
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    if (Math.abs(det) < 1e-14) continue;
+    const inv = 1 / det;
+    const sx = ox - ax, sy = oy - ay, sz = oz - az;
+    const u = inv * (sx * hx + sy * hy + sz * hz);
+    if (u < -eps || u > 1 + eps) continue;
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
+    const v = inv * (dx * qx + dy * qy + dz * qz);
+    if (v < -eps || u + v > 1 + eps) continue;
+    const tt = inv * (e2x * qx + e2y * qy + e2z * qz);
+    if (tt > 1e-8 && tt < best) best = tt;
+  }
+  return best;
+}
+
+function collisionOccupancy(bounds, measured, gridN) {
+  const rays = collisionRayDefs(bounds, gridN);
+  const triCoords = buildTriangleCoords(measured.world, measured.geo.triVerts, measured.geo.triCount);
+  const hits = new Uint8Array(rays.length);
+  const distances = new Float64Array(rays.length);
+  const keys = new Array(rays.length);
+  for (let i = 0; i < rays.length; i++) {
+    const ray = rays[i];
+    const t = rayNearestHit(triCoords, measured.geo.triCount,
+      ray.origin[0], ray.origin[1], ray.origin[2], ray.axis);
+    if (t < Infinity) {
+      hits[i] = 1;
+      distances[i] = t;
+      keys[i] = ray.label + ":1:" + Math.round(t * 10000);
+    } else {
+      distances[i] = Infinity;
+      keys[i] = ray.label + ":0";
+    }
+  }
+  return { rays: rays, hits: hits, distances: distances, fingerprint: hashStrings(keys) };
+}
+
+function compareCollisionOccupancy(sourcePart, artifactPart, sourceOcc, artifactOcc, threshold, depthToleranceM) {
+  const total = sourceOcc.rays.length;
+  let sourceHits = 0;
+  let artifactHits = 0;
+  let solidMisses = 0;
+  let holeFalseHits = 0;
+  let depthMismatches = 0;
+  for (let i = 0; i < total; i++) {
+    const sh = sourceOcc.hits[i] === 1;
+    const ah = artifactOcc.hits[i] === 1;
+    if (sh) sourceHits++;
+    if (ah) artifactHits++;
+    if (sh && !ah) solidMisses++;
+    else if (!sh && ah) holeFalseHits++;
+    else if (sh && ah && Math.abs(sourceOcc.distances[i] - artifactOcc.distances[i]) > depthToleranceM) {
+      depthMismatches++;
+    }
+  }
+  const holeRays = total - sourceHits;
+  const mismatchRatio = total > 0 ? (solidMisses + holeFalseHits) / total : 0;
+  const holeFalseHitRatio = total > 0 ? holeFalseHits / total : 0;
+  const solidMissRatio = total > 0 ? solidMisses / total : 0;
+  const depthMismatchRatio = total > 0 ? depthMismatches / total : 0;
+  const passed = mismatchRatio <= threshold && holeFalseHitRatio <= threshold &&
+    solidMissRatio <= threshold && depthMismatchRatio <= threshold;
+  return {
+    source_id: sourcePart.id,
+    output_id: artifactPart.id,
+    source_name: sourcePart.name,
+    output_name: artifactPart.name,
+    type: sourcePart.type,
+    ray_grid: COLLISION_RAY_GRID,
+    axes: ["X", "Y", "Z"],
+    rays: total,
+    source_hits: sourceHits,
+    artifact_hits: artifactHits,
+    solid_rays: sourceHits,
+    hole_rays: holeRays,
+    solid_misses: solidMisses,
+    hole_false_hits: holeFalseHits,
+    depth_mismatches: depthMismatches,
+    depth_tolerance_m: clean(depthToleranceM),
+    mismatch_ratio: clean(mismatchRatio),
+    hole_false_hit_ratio: clean(holeFalseHitRatio),
+    solid_miss_ratio: clean(solidMissRatio),
+    depth_mismatch_ratio: clean(depthMismatchRatio),
+    tolerance_ratio: threshold,
+    source_occupancy_fingerprint: sourceOcc.fingerprint,
+    artifact_occupancy_fingerprint: artifactOcc.fingerprint,
+    passed: passed,
+  };
+}
+
+function surfaceSamplePoints(measured) {
+  const vertexSamples = measured.geo.vertexCount;
+  const triSamples = measured.geo.triCount;
+  const interiorPerTriangle = 4;
+  const interiorSamples = triSamples * interiorPerTriangle;
+  const total = vertexSamples + interiorSamples;
+  const positions = new Float32Array(total * 3);
+  positions.set(measured.rawWorld.subarray(0, vertexSamples * 3), 0);
+  const raw = measured.rawWorld;
+  const triVerts = measured.geo.triVerts;
+  const bary = [
+    [1 / 3, 1 / 3, 1 / 3],
+    [0.5, 0.25, 0.25],
+    [0.25, 0.5, 0.25],
+    [0.25, 0.25, 0.5],
+  ];
+  let outVertex = vertexSamples;
+  for (let t = 0; t < triSamples; t++) {
+    const ia = triVerts[3 * t];
+    const ib = triVerts[3 * t + 1];
+    const ic = triVerts[3 * t + 2];
+    const ax = raw[3 * ia], ay = raw[3 * ia + 1], az = raw[3 * ia + 2];
+    const bx = raw[3 * ib], by = raw[3 * ib + 1], bz = raw[3 * ib + 2];
+    const cx = raw[3 * ic], cy = raw[3 * ic + 1], cz = raw[3 * ic + 2];
+    for (let s = 0; s < bary.length; s++) {
+      const w = bary[s];
+      const out = 3 * outVertex++;
+      positions[out] = w[0] * ax + w[1] * bx + w[2] * cx;
+      positions[out + 1] = w[0] * ay + w[1] * by + w[2] * cy;
+      positions[out + 2] = w[0] * az + w[1] * bz + w[2] * cz;
+    }
+  }
+  return {
+    positions: positions,
+    vertex_samples: vertexSamples,
+    interior_samples: interiorSamples,
+    interior_samples_per_triangle: interiorPerTriangle,
+    total_samples: total,
+  };
+}
+
+function surfaceSampleCounts(measured) {
+  const vertexSamples = measured.geo.vertexCount;
+  const interiorSamples = measured.geo.triCount * 4;
+  return {
+    vertex_samples: vertexSamples,
+    interior_samples: interiorSamples,
+    interior_samples_per_triangle: 4,
+    total_samples: vertexSamples + interiorSamples,
+  };
+}
+
+function distanceStats(distances, label) {
+  let maxError = 0;
+  let sumSq = 0;
+  const n = distances.length;
+  for (let i = 0; i < n; i++) {
+    const d = Math.abs(Number(distances[i]));
+    if (!Number.isFinite(d)) {
+      throw optError("MEASUREMENT_FAILED",
+        "surface distance measurement returned a non-finite value for part " + JSON.stringify(label),
+        "Verify the decimated mesh has valid finite triangles", { part: label, sample: i });
+    }
+    if (d > maxError) maxError = d;
+    sumSq += d * d;
+  }
+  const rms = n > 0 ? Math.sqrt(sumSq / n) : 0;
+  return { maxError: clean(maxError), rms: clean(rms), samples: n, sumSq: sumSq };
+}
+
+function zeroSurfaceDirection(samples) {
+  return {
+    max_error_m: 0,
+    rms_error_m: 0,
+    samples: samples.total_samples,
+    vertex_samples: samples.vertex_samples,
+    interior_samples: samples.interior_samples,
+  };
+}
+
+function collisionScope() {
+  return {
+    promise: COLLISION_PROMISE,
+    solid_body: false,
+    watertight_required: false,
+    convex_required: false,
+    rigid_body_physics: false,
+    note: "Collision artifacts are reduced static triangle mesh candidates only; the script does not promise a solid, watertight, convex or rigid-body-ready proxy. Part coverage and ray hit/miss checks are reported separately.",
+  };
+}
+
 function sceneImages() {
   const out = [];
   let images = [];
@@ -822,10 +1235,234 @@ function sceneImages() {
     } catch (err) {
       packed = false;
     }
-    out.push({ name: String(img.name), size: [size[0], size[1]], packed: packed });
+    let colorspace = null;
+    try {
+      colorspace = img.colorspace_settings && img.colorspace_settings.name
+        ? String(img.colorspace_settings.name) : null;
+    } catch (err) {
+      colorspace = null;
+    }
+    out.push({ name: String(img.name), size: [size[0], size[1]], packed: packed, colorspace: colorspace });
   }
   out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return out;
+}
+
+function normalizeMaterialInputValue(value) {
+  if (typeof value === "number") return finiteNumber(value) ? clean(value) : null;
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  try {
+    if (value !== null && value !== undefined && typeof value.length === "number") {
+      const arr = [];
+      for (let i = 0; i < value.length; i++) {
+        const n = Number(value[i]);
+        if (!finiteNumber(n)) return null;
+        arr.push(clean(n));
+      }
+      return arr;
+    }
+  } catch (err) {
+    return null;
+  }
+  return null;
+}
+
+function materialPrincipledInput(node, inputName) {
+  try {
+    const input = node.inputs[inputName];
+    if (!input) return null;
+    return normalizeMaterialInputValue(input.default_value);
+  } catch (err) {
+    return null;
+  }
+}
+
+function materialDetailsForScene() {
+  const used = new Set();
+  try {
+    for (const ob of C.scene.objects) {
+      if (ob.type !== "MESH") continue;
+      for (const name of materialNames(ob, ob.data)) used.add(name);
+    }
+  } catch (err) {
+    // Fall back to all datablock materials if scene access fails.
+  }
+  let materials = [];
+  try {
+    materials = Array.from(D.materials || []);
+  } catch (err) {
+    materials = [];
+  }
+  const out = [];
+  for (const mat of materials) {
+    const name = mat && typeof mat.name === "string" ? mat.name : null;
+    if (!name || !used.has(name)) continue;
+    let useNodes = false;
+    let pbr = null;
+    const imageLinks = [];
+    try {
+      useNodes = !!mat.use_nodes;
+      const nodeTree = mat.node_tree;
+      if (nodeTree && nodeTree.nodes) {
+        const nodes = Array.from(nodeTree.nodes);
+        let principled = null;
+        for (const node of nodes) {
+          let nodeType = null;
+          try { nodeType = String(node.type); } catch (err) { nodeType = null; }
+          if (nodeType === "BSDF_PRINCIPLED") {
+            principled = node;
+            break;
+          }
+        }
+        if (principled) {
+          pbr = {
+            base_color: materialPrincipledInput(principled, "Base Color"),
+            metallic: materialPrincipledInput(principled, "Metallic"),
+            roughness: materialPrincipledInput(principled, "Roughness"),
+            ior: materialPrincipledInput(principled, "IOR"),
+            alpha: materialPrincipledInput(principled, "Alpha"),
+            emission_color: materialPrincipledInput(principled, "Emission Color"),
+            emission_strength: materialPrincipledInput(principled, "Emission Strength"),
+            specular_ior_level: materialPrincipledInput(principled, "Specular IOR Level"),
+          };
+        }
+        let links = [];
+        try { links = Array.from(nodeTree.links || []); } catch (err) { links = []; }
+        const principledName = principled ? String(principled.name) : null;
+        for (const node of nodes) {
+          let nodeType = null;
+          try { nodeType = String(node.type); } catch (err) { nodeType = null; }
+          if (nodeType !== "TEX_IMAGE" || !node.image) continue;
+          const imageName = String(node.image.name);
+          const startName = String(node.name);
+          const queue = [{ name: startName, depth: 0 }];
+          const visited = new Set();
+          const channels = new Set();
+          while (queue.length > 0) {
+            const current = queue.shift();
+            if (visited.has(current.name)) continue;
+            visited.add(current.name);
+            for (const link of links) {
+              let fromName = null;
+              let toName = null;
+              let toSocketName = null;
+              try {
+                fromName = link.from_node ? String(link.from_node.name) : null;
+                toName = link.to_node ? String(link.to_node.name) : null;
+                toSocketName = link.to_socket ? String(link.to_socket.name) : null;
+              } catch (err) {
+                fromName = null;
+              }
+              if (fromName !== current.name) continue;
+              if (principledName !== null && toName === principledName) {
+                channels.add(toSocketName || "unknown");
+              } else if (toName && current.depth < 8) {
+                queue.push({ name: toName, depth: current.depth + 1 });
+              }
+            }
+          }
+          for (const channel of Array.from(channels).sort()) {
+            imageLinks.push({ image: imageName, channel: channel, node: startName });
+          }
+        }
+      }
+    } catch (err) {
+      pbr = pbr || null;
+    }
+    imageLinks.sort((a, b) => {
+      if (a.image !== b.image) return a.image < b.image ? -1 : 1;
+      if (a.channel !== b.channel) return a.channel < b.channel ? -1 : 1;
+      return a.node < b.node ? -1 : a.node > b.node ? 1 : 0;
+    });
+    out.push({
+      name: name,
+      use_nodes: useNodes,
+      pbr: pbr,
+      image_links: imageLinks,
+    });
+  }
+  out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return out;
+}
+
+function materialValueEqual(a, b, tolerance) {
+  if (a === null || a === undefined || b === null || b === undefined) {
+    return (a === null || a === undefined) && (b === null || b === undefined);
+  }
+  if (typeof a === "number" && typeof b === "number") {
+    return finiteNumber(a) && finiteNumber(b) && Math.abs(a - b) <= tolerance;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (typeof a[i] === "number" && typeof b[i] === "number") {
+        if (Math.abs(a[i] - b[i]) > tolerance) return false;
+      } else if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a === b;
+}
+
+function compareMaterialDetails(expectedDetails, actualDetails) {
+  const issues = [];
+  const listA = Array.isArray(expectedDetails) ? expectedDetails : [];
+  const listB = Array.isArray(actualDetails) ? actualDetails : [];
+  const namesA = listA.map((item) => item.name);
+  const namesB = listB.map((item) => item.name);
+  const namesPreserved = sameList(namesA, namesB);
+  if (!namesPreserved) {
+    issues.push({ kind: "material_names", expected: namesA, actual: namesB });
+  }
+  const mapB = new Map(listB.map((item) => [item.name, item]));
+  let pbrPreserved = true;
+  let linksPreserved = true;
+  const fields = ["base_color", "metallic", "roughness", "ior", "alpha",
+    "emission_color", "emission_strength", "specular_ior_level"];
+  for (const matA of listA) {
+    const matB = mapB.get(matA.name);
+    if (!matB) continue;
+    const pbrA = isObject(matA.pbr) ? matA.pbr : null;
+    const pbrB = isObject(matB.pbr) ? matB.pbr : null;
+    if ((pbrA === null) !== (pbrB === null)) {
+      pbrPreserved = false;
+      issues.push({ kind: "pbr_presence", material: matA.name, expected: pbrA, actual: pbrB });
+      continue;
+    }
+    if (pbrA !== null) {
+      for (const field of fields) {
+        if (!materialValueEqual(pbrA[field], pbrB[field], 1e-5)) {
+          pbrPreserved = false;
+          issues.push({
+            kind: "pbr_value",
+            material: matA.name,
+            field: field,
+            expected: pbrA[field],
+            actual: pbrB[field],
+            tolerance: 1e-5,
+          });
+        }
+      }
+    }
+    const linkSig = (links) => (Array.isArray(links) ? links : [])
+      .map((link) => String(link.image) + "|" + String(link.channel))
+      .sort();
+    const linksA = linkSig(matA.image_links);
+    const linksB = linkSig(matB.image_links);
+    if (!sameList(linksA, linksB)) {
+      linksPreserved = false;
+      issues.push({ kind: "image_links", material: matA.name, expected: matA.image_links, actual: matB.image_links });
+    }
+  }
+  return {
+    names_preserved: namesPreserved,
+    pbr_preserved: pbrPreserved,
+    image_links_preserved: linksPreserved,
+    preserved: namesPreserved && pbrPreserved && linksPreserved,
+    issues: issues,
+  };
 }
 
 function globalFingerprint(parts) {
@@ -874,6 +1511,7 @@ function sceneSummary(parts, images) {
     surface_area_m2: clean(area),
     degenerate_triangles: degenerate,
     materials: Array.from(materials).sort(),
+    materials_detail: materialDetailsForScene(),
     images: images,
     fingerprint: globalFingerprint(parts),
   };
@@ -1162,8 +1800,32 @@ function sameImageInventory(a, b) {
     if (a[i].name !== b[i].name) return false;
     if (a[i].size[0] !== b[i].size[0] || a[i].size[1] !== b[i].size[1]) return false;
     if (a[i].packed !== b[i].packed) return false;
+    if ((a[i].colorspace || null) !== (b[i].colorspace || null)) return false;
   }
   return true;
+}
+
+function sameUvBindings(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!isObject(a[i]) || !isObject(b[i])) return false;
+    if (String(a[i].name) !== String(b[i].name)) return false;
+    if (String(a[i].fingerprint) !== String(b[i].fingerprint)) return false;
+  }
+  return true;
+}
+
+function imageFidelityReport(imagesPreserved) {
+  return {
+    inventory_checked: true,
+    inventory_matches: imagesPreserved,
+    scope: "image inventory metadata only (name, dimensions, packed state, colorspace)",
+    decoded_pixels_checked: false,
+    decoded_pixels_verified: false,
+    decoded_pixels_status: "not_verified_by_script",
+    note: "Inventory metadata is not decoded pixel fidelity. This script does not decode or compare texture pixels; Rust delivery verification must decode embedded images and compare decoded pixels or frozen image bytes/digests.",
+  };
 }
 
 async function runDerive(raw) {
@@ -1292,37 +1954,45 @@ async function runDerive(raw) {
         preservedPolicies.set(item.part.id, "preserved_constrained");
         continue;
       }
-      let distances;
+      let forwardDistances;
+      let reverseDistances;
+      const sourceSamples = surfaceSamplePoints(meshData.measured);
+      const artifactSamples = surfaceSamplePoints(measured);
       try {
-        const resultDistance = await ba.bulk.mesh_distance({
+        const forwardResult = await ba.bulk.mesh_distance({
           object: workOb.name,
-          positions: meshData.measured.rawWorld,
+          positions: sourceSamples.positions,
         });
-        distances = resultDistance.distances;
+        forwardDistances = forwardResult.distances;
+        const reverseResult = await ba.bulk.mesh_distance({
+          object: ob.name,
+          positions: artifactSamples.positions,
+        });
+        reverseDistances = reverseResult.distances;
       } catch (err) {
         removeObjectAndOwnedMesh(workOb, workMesh, false);
         throw optError("MEASUREMENT_FAILED",
-          "could not measure surface error for part " + JSON.stringify(ob.name) + ": " +
+          "could not measure bidirectional surface error for part " + JSON.stringify(ob.name) + ": " +
             String(err && err.message ? err.message : err),
           "Verify the decimated mesh is a valid non-empty surface",
           { part: item.part.id, name: ob.name });
       }
-      let maxError = 0;
-      let sumSq = 0;
-      const n = distances.length;
-      for (let i = 0; i < n; i++) {
-        const d = Math.abs(Number(distances[i]));
-        if (!Number.isFinite(d)) {
-          removeObjectAndOwnedMesh(workOb, workMesh, false);
-          throw optError("MEASUREMENT_FAILED",
-            "surface distance measurement returned a non-finite value for part " + JSON.stringify(ob.name),
-            "Verify the decimated mesh has valid finite triangles",
-            { part: item.part.id, name: ob.name, sample: i });
+      let forwardStats;
+      let reverseStats;
+      try {
+        forwardStats = distanceStats(forwardDistances, ob.name + " source_to_artifact");
+        reverseStats = distanceStats(reverseDistances, ob.name + " artifact_to_source");
+      } catch (err) {
+        removeObjectAndOwnedMesh(workOb, workMesh, false);
+        if (err && err.bkOptimize) {
+          err.details = Object.assign({}, err.details, { part: item.part.id, name: ob.name });
         }
-        if (d > maxError) maxError = d;
-        sumSq += d * d;
+        throw err;
       }
-      const rms = n > 0 ? Math.sqrt(sumSq / n) : 0;
+      const combinedMax = Math.max(forwardStats.maxError, reverseStats.maxError);
+      const combinedSamples = forwardStats.samples + reverseStats.samples;
+      const combinedRms = combinedSamples > 0
+        ? Math.sqrt((forwardStats.sumSq + reverseStats.sumSq) / combinedSamples) : 0;
       staged.push({
         item: item,
         meshData: meshData,
@@ -1334,9 +2004,27 @@ async function runDerive(raw) {
         weldAfter: weldInfo.after,
         weldedVertices: weldInfo.welded,
         resultTriangles: result && Number.isInteger(result.triangles) ? result.triangles : measured.stats.triangles,
-        surfaceMaxM: clean(maxError),
-        surfaceRmsM: clean(rms),
-        surfaceSamples: n,
+        surfaceForward: {
+          max_error_m: clean(forwardStats.maxError),
+          rms_error_m: clean(forwardStats.rms),
+          samples: forwardStats.samples,
+          vertex_samples: sourceSamples.vertex_samples,
+          interior_samples: sourceSamples.interior_samples,
+          interior_samples_per_triangle: sourceSamples.interior_samples_per_triangle,
+        },
+        surfaceReverse: {
+          max_error_m: clean(reverseStats.maxError),
+          rms_error_m: clean(reverseStats.rms),
+          samples: reverseStats.samples,
+          vertex_samples: artifactSamples.vertex_samples,
+          interior_samples: artifactSamples.interior_samples,
+          interior_samples_per_triangle: artifactSamples.interior_samples_per_triangle,
+        },
+        surfaceForwardSumSq: forwardStats.sumSq,
+        surfaceReverseSumSq: reverseStats.sumSq,
+        surfaceMaxM: clean(combinedMax),
+        surfaceRmsM: clean(combinedRms),
+        surfaceSamples: combinedSamples,
       });
       preservedPolicies.set(item.part.id, "decimated");
     }
@@ -1358,9 +2046,25 @@ async function runDerive(raw) {
     const mapping = [];
     let reducedCount = 0;
     let maxPartBoundsDelta = 0;
+    let maxPartOwnBoundsErrorRatio = 0;
+    let partsOwnBoundsOk = true;
+    const boundsFailingParts = [];
     let maxPartSurfaceError = 0;
+    let maxPartOwnSurfaceErrorRatio = 0;
+    let partsOwnSurfaceOk = true;
+    const surfaceFailingParts = [];
     let totalSurfaceSamples = 0;
     let totalSurfaceSq = 0;
+    let totalSourceToArtifactSamples = 0;
+    let totalSourceToArtifactSq = 0;
+    let totalArtifactToSourceSamples = 0;
+    let totalArtifactToSourceSq = 0;
+    let maxSourceToArtifact = 0;
+    let maxArtifactToSource = 0;
+    let totalSourceVertexSamples = 0;
+    let totalSourceInteriorSamples = 0;
+    let totalArtifactVertexSamples = 0;
+    let totalArtifactInteriorSamples = 0;
     for (const sourcePart of source.parts) {
       if (sourcePart.type !== "MESH") {
         const ob = snapshot.objects.find((item) => idValue(item["bk_id"]) === sourcePart.id);
@@ -1384,12 +2088,37 @@ async function runDerive(raw) {
           status: "preserved",
           bounds_before: null,
           bounds_after: null,
+          source_diagonal_m: 0,
           bounds_delta_m: 0,
+          bounds_tolerance_m: 0,
           bounds_error_ratio: 0,
+          bounds_within_tolerance: true,
           surface_error_m: 0,
           surface_rms_error_m: 0,
+          surface_error_ratio: 0,
+          surface_tolerance_m: 0,
+          surface_within_tolerance: true,
+          surface_samples: {
+            source_to_artifact: { max_error_m: 0, rms_error_m: 0, samples: 0, vertex_samples: 0, interior_samples: 0 },
+            artifact_to_source: { max_error_m: 0, rms_error_m: 0, samples: 0, vertex_samples: 0, interior_samples: 0 },
+            total_samples: 0,
+            includes_triangle_interiors: true,
+            barycentric_interior_samples_per_triangle: 4,
+          },
           materials_before: [],
           materials_after: [],
+          material_slots_before: [],
+          material_slots_after: [],
+          material_face_counts_before: [],
+          material_face_counts_after: [],
+          material_assignment_fingerprint_before: null,
+          material_assignment_fingerprint_after: null,
+          uv_layers_before: [],
+          uv_layers_after: [],
+          uv_bindings_before: [],
+          uv_bindings_after: [],
+          uv_binding_fingerprint_before: null,
+          uv_binding_fingerprint_after: null,
           fingerprint_before: null,
           fingerprint_after: null,
         });
@@ -1401,6 +2130,12 @@ async function runDerive(raw) {
       let policy = preservedPolicies.get(sourcePart.id) || "preserved_minimal";
       let surfaceMax = 0;
       let surfaceRms = 0;
+      let surfaceForwardDetail;
+      let surfaceReverseDetail;
+      let forwardSq = 0;
+      let reverseSq = 0;
+      let forwardSamples = 0;
+      let reverseSamples = 0;
       let weldBefore = sourcePart.vertices;
       let weldAfter = sourcePart.vertices;
       let weldedVertices = 0;
@@ -1408,22 +2143,91 @@ async function runDerive(raw) {
         outputStats = meshPartStats(entry.ob, entry.measured);
         surfaceMax = entry.surfaceMaxM;
         surfaceRms = entry.surfaceRmsM;
+        surfaceForwardDetail = entry.surfaceForward;
+        surfaceReverseDetail = entry.surfaceReverse;
+        forwardSq = entry.surfaceForwardSumSq;
+        reverseSq = entry.surfaceReverseSumSq;
+        forwardSamples = entry.surfaceForward.samples;
+        reverseSamples = entry.surfaceReverse.samples;
         weldBefore = entry.weldBefore;
         weldAfter = entry.weldAfter;
         weldedVertices = entry.weldedVertices;
         totalSurfaceSamples += entry.surfaceSamples;
-        totalSurfaceSq += entry.surfaceRmsM * entry.surfaceRmsM * entry.surfaceSamples;
+        totalSurfaceSq += entry.surfaceForwardSumSq + entry.surfaceReverseSumSq;
+        totalSourceToArtifactSamples += forwardSamples;
+        totalSourceToArtifactSq += forwardSq;
+        totalArtifactToSourceSamples += reverseSamples;
+        totalArtifactToSourceSq += reverseSq;
+        if (surfaceForwardDetail.max_error_m > maxSourceToArtifact) maxSourceToArtifact = surfaceForwardDetail.max_error_m;
+        if (surfaceReverseDetail.max_error_m > maxArtifactToSource) maxArtifactToSource = surfaceReverseDetail.max_error_m;
+        totalSourceVertexSamples += surfaceForwardDetail.vertex_samples;
+        totalSourceInteriorSamples += surfaceForwardDetail.interior_samples;
+        totalArtifactVertexSamples += surfaceReverseDetail.vertex_samples;
+        totalArtifactInteriorSamples += surfaceReverseDetail.interior_samples;
         reducedCount++;
       } else {
         outputStats = Object.assign({}, sourcePart);
         if (policy !== "preserved_constrained" && policy !== "preserved_minimal") {
           policy = "preserved_minimal";
         }
-        totalSurfaceSamples += sourcePart.vertices;
+        const counts = surfaceSampleCounts(meshData.measured);
+        const sameCounts = surfaceSampleCounts(meshData.measured);
+        surfaceForwardDetail = zeroSurfaceDirection(counts);
+        surfaceReverseDetail = zeroSurfaceDirection(sameCounts);
+        forwardSamples = surfaceForwardDetail.samples;
+        reverseSamples = surfaceReverseDetail.samples;
+        totalSurfaceSamples += forwardSamples + reverseSamples;
+        totalSourceToArtifactSamples += forwardSamples;
+        totalArtifactToSourceSamples += reverseSamples;
+        totalSourceVertexSamples += counts.vertex_samples;
+        totalSourceInteriorSamples += counts.interior_samples;
+        totalArtifactVertexSamples += sameCounts.vertex_samples;
+        totalArtifactInteriorSamples += sameCounts.interior_samples;
       }
       const partBoundsDelta = boundsDelta(sourcePart.bounds, outputStats.bounds);
       if (partBoundsDelta > maxPartBoundsDelta) maxPartBoundsDelta = partBoundsDelta;
       if (surfaceMax > maxPartSurfaceError) maxPartSurfaceError = surfaceMax;
+      const sourcePartDiagonal = finiteNumber(sourcePart.diagonal_m) && sourcePart.diagonal_m > 0
+        ? sourcePart.diagonal_m
+        : partDiagonalFromBounds(sourcePart.bounds);
+      const partBoundsTolerance = parameterValues.max_bounds_error_ratio * sourcePartDiagonal;
+      const partBoundsRatio = sourcePartDiagonal > 0 ? partBoundsDelta / sourcePartDiagonal : 0;
+      const partBoundsOk = sourcePartDiagonal > 0
+        ? partBoundsDelta <= partBoundsTolerance + 1e-12
+        : partBoundsDelta === 0;
+      if (!partBoundsOk) {
+        partsOwnBoundsOk = false;
+        boundsFailingParts.push({
+          source_id: sourcePart.id,
+          name: sourcePart.name,
+          diagonal_m: clean(sourcePartDiagonal),
+          bounds_delta_m: partBoundsDelta,
+          bounds_tolerance_m: clean(partBoundsTolerance),
+          bounds_error_ratio: clean(partBoundsRatio),
+        });
+      }
+      if (partBoundsRatio > maxPartOwnBoundsErrorRatio) maxPartOwnBoundsErrorRatio = partBoundsRatio;
+      const partSurfaceTolerance = parameterValues.max_surface_error_ratio * sourcePartDiagonal;
+      const partSurfaceRatio = sourcePartDiagonal > 0 ? surfaceMax / sourcePartDiagonal : 0;
+      const partSurfaceOk = sourcePartDiagonal > 0
+        ? surfaceMax <= partSurfaceTolerance + 1e-12
+        : surfaceMax === 0;
+      if (!partSurfaceOk) {
+        partsOwnSurfaceOk = false;
+        surfaceFailingParts.push({
+          source_id: sourcePart.id,
+          name: sourcePart.name,
+          diagonal_m: clean(sourcePartDiagonal),
+          surface_error_m: clean(surfaceMax),
+          surface_tolerance_m: clean(partSurfaceTolerance),
+          surface_error_ratio: clean(partSurfaceRatio),
+          directions: {
+            source_to_artifact_max_error_m: surfaceForwardDetail.max_error_m,
+            artifact_to_source_max_error_m: surfaceReverseDetail.max_error_m,
+          },
+        });
+      }
+      if (partSurfaceRatio > maxPartOwnSurfaceErrorRatio) maxPartOwnSurfaceErrorRatio = partSurfaceRatio;
       artifactParts.push(outputStats);
       artifactMeshData.set(sourcePart.id, {
         ob: meshData.ob,
@@ -1448,15 +2252,41 @@ async function runDerive(raw) {
         status: "preserved",
         bounds_before: sourcePart.bounds,
         bounds_after: outputStats.bounds,
+        source_diagonal_m: clean(sourcePartDiagonal),
         bounds_delta_m: partBoundsDelta,
-        bounds_error_ratio: clean(partBoundsDelta / diagonal),
+        bounds_tolerance_m: clean(partBoundsTolerance),
+        bounds_error_ratio: clean(partBoundsRatio),
+        bounds_within_tolerance: partBoundsOk,
         surface_error_m: clean(surfaceMax),
         surface_rms_error_m: clean(surfaceRms),
+        surface_error_ratio: clean(partSurfaceRatio),
+        surface_tolerance_m: clean(partSurfaceTolerance),
+        surface_within_tolerance: partSurfaceOk,
+        surface_samples: {
+          source_to_artifact: surfaceForwardDetail,
+          artifact_to_source: surfaceReverseDetail,
+          total_samples: forwardSamples + reverseSamples,
+          includes_triangle_interiors: true,
+          barycentric_interior_samples_per_triangle: 4,
+          method: "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle",
+        },
         weld_before_vertices: weldBefore,
         weld_after_vertices: weldAfter,
         welded_vertices: weldedVertices,
         materials_before: sourcePart.materials,
         materials_after: outputStats.materials,
+        material_slots_before: sourcePart.material_slots,
+        material_slots_after: outputStats.material_slots,
+        material_face_counts_before: sourcePart.material_face_counts,
+        material_face_counts_after: outputStats.material_face_counts,
+        material_assignment_fingerprint_before: sourcePart.material_assignment_fingerprint,
+        material_assignment_fingerprint_after: outputStats.material_assignment_fingerprint,
+        uv_layers_before: sourcePart.uv_layers,
+        uv_layers_after: outputStats.uv_layers,
+        uv_bindings_before: sourcePart.uv_bindings,
+        uv_bindings_after: outputStats.uv_bindings,
+        uv_binding_fingerprint_before: sourcePart.uv_binding_fingerprint,
+        uv_binding_fingerprint_after: outputStats.uv_binding_fingerprint,
         fingerprint_before: sourcePart.fingerprint,
         fingerprint_after: outputStats.fingerprint,
       });
@@ -1465,19 +2295,103 @@ async function runDerive(raw) {
     const globalBoundsDelta = boundsDelta(source.bounds, artifactBase.bounds);
     const maxBoundsDelta = Math.max(globalBoundsDelta, maxPartBoundsDelta);
     const boundsToleranceM = parameterValues.max_bounds_error_ratio * diagonal;
-    const boundsErrorRatio = clean(maxBoundsDelta / diagonal);
-    const boundsOk = maxBoundsDelta <= boundsToleranceM;
+    const sceneBoundsWithin = globalBoundsDelta <= boundsToleranceM + 1e-12;
+    const boundsErrorRatio = clean(globalBoundsDelta / diagonal);
+    const boundsOk = sceneBoundsWithin && partsOwnBoundsOk;
+    const maxPartBoundsOwnRatio = clean(maxPartOwnBoundsErrorRatio);
     const surfaceMaxM = clean(maxPartSurfaceError);
     const surfaceRmsM = totalSurfaceSamples > 0 ? clean(Math.sqrt(totalSurfaceSq / totalSurfaceSamples)) : 0;
     const surfaceToleranceM = parameterValues.max_surface_error_ratio * diagonal;
+    const sceneSurfaceWithin = surfaceMaxM <= surfaceToleranceM + 1e-12;
     const surfaceErrorRatio = clean(surfaceMaxM / diagonal);
-    const surfaceOk = surfaceMaxM <= surfaceToleranceM;
+    const surfaceOk = sceneSurfaceWithin && partsOwnSurfaceOk;
+    const maxPartSurfaceOwnRatio = clean(maxPartOwnSurfaceErrorRatio);
     const noPartIncrease = mapping.every((item) => item.output_triangles <= item.source_triangles);
     const triangleReduction = artifactBase.triangles < source.triangles && reducedCount > 0 && noPartIncrease;
     const geometryChanged = artifactBase.fingerprint !== source.fingerprint;
-    const materialsPreserved = mapping.every((item) => sameList(item.materials_before, item.materials_after)) &&
-      sameList(source.materials, artifactBase.materials);
+    const materialDetailCompare = compareMaterialDetails(source.materials_detail, artifactBase.materials_detail);
+    const materialNamesPreserved = sameList(source.materials, artifactBase.materials) &&
+      materialDetailCompare.names_preserved &&
+      mapping.every((item) => sameList(item.materials_before, item.materials_after));
+    const materialSlotsPreserved = mapping.every((item) =>
+      item.source_type !== "MESH"
+        ? item.material_slots_before.length === 0 && item.material_slots_after.length === 0
+        : sameList(item.material_slots_before, item.material_slots_after));
+    const materialAssignmentsPreserved = materialNamesPreserved && materialSlotsPreserved &&
+      mapping.filter((item) => item.source_type === "MESH").every((item) =>
+        typeof item.material_assignment_fingerprint_after === "string" &&
+        item.material_assignment_fingerprint_after.length > 0 &&
+        item.material_face_counts_after.every((fc) => {
+          const slotIdx = fc.slot;
+          const expectedName = slotIdx >= 0 && slotIdx < item.material_slots_after.length &&
+            item.material_slots_after[slotIdx] !== null
+            ? item.material_slots_after[slotIdx] : "<slot_" + slotIdx + ">";
+          return fc.material === expectedName;
+        }));
+    const uvBindingsPreserved = mapping.filter((item) => item.source_type === "MESH").every((item) =>
+      sameList(item.uv_layers_before, item.uv_layers_after) &&
+      item.uv_bindings_after.length === item.uv_layers_after.length &&
+      item.uv_bindings_after.every((layer, idx) =>
+        layer.name === item.uv_layers_after[idx] &&
+        typeof layer.fingerprint === "string" && layer.fingerprint.length > 0));
+    const materialPbrPreserved = materialDetailCompare.pbr_preserved;
+    const imageLinksPreserved = materialDetailCompare.image_links_preserved;
     const imagesPreserved = sameImageInventory(source.images, artifactBase.images);
+    const materialsPreserved = materialNamesPreserved && materialAssignmentsPreserved &&
+      uvBindingsPreserved && materialPbrPreserved && imageLinksPreserved && imagesPreserved;
+    let collisionHit = null;
+    let collisionHitOk = null;
+    if (params.kind === "collision") {
+      const hitParts = [];
+      const artifactById = new Map(artifactParts.map((part) => [part.id, part]));
+      let totalRays = 0, totalSourceHits = 0, totalArtifactHits = 0;
+      let totalSolidMisses = 0, totalHoleFalseHits = 0, totalDepthMismatches = 0;
+      let hitPassed = true;
+      for (const sourcePart of source.parts) {
+        if (sourcePart.type !== "MESH") continue;
+        const sourceMeasured = snapshot.meshData.get(sourcePart.id).measured;
+        const artifactMeasured = artifactMeshData.get(sourcePart.id).measured;
+        const sourceOcc = collisionOccupancy(sourcePart.bounds, sourceMeasured, COLLISION_RAY_GRID);
+        const artifactOcc = collisionOccupancy(sourcePart.bounds, artifactMeasured, COLLISION_RAY_GRID);
+        const depthTol = parameterValues.max_surface_error_ratio * sourcePart.diagonal_m;
+        const partCheck = compareCollisionOccupancy(sourcePart, artifactById.get(sourcePart.id),
+          sourceOcc, artifactOcc, parameterValues.max_collision_hit_mismatch_ratio, depthTol);
+        hitParts.push(partCheck);
+        totalRays += partCheck.rays;
+        totalSourceHits += partCheck.source_hits;
+        totalArtifactHits += partCheck.artifact_hits;
+        totalSolidMisses += partCheck.solid_misses;
+        totalHoleFalseHits += partCheck.hole_false_hits;
+        totalDepthMismatches += partCheck.depth_mismatches;
+        if (!partCheck.passed) hitPassed = false;
+      }
+      collisionHit = {
+        method: "axis_ray_triangle_hit_comparison",
+        promise: COLLISION_PROMISE,
+        grid_resolution: COLLISION_RAY_GRID,
+        axes: ["X", "Y", "Z"],
+        tolerance_ratio: parameterValues.max_collision_hit_mismatch_ratio,
+        depth_tolerance_basis: "max_surface_error_ratio times each part's own diagonal",
+        parts: hitParts,
+        totals: {
+          rays: totalRays,
+          source_hits: totalSourceHits,
+          artifact_hits: totalArtifactHits,
+          solid_rays: totalSourceHits,
+          hole_rays: totalRays - totalSourceHits,
+          solid_misses: totalSolidMisses,
+          hole_false_hits: totalHoleFalseHits,
+          depth_mismatches: totalDepthMismatches,
+        },
+        mismatch_ratio: totalRays > 0 ? clean((totalSolidMisses + totalHoleFalseHits) / totalRays) : 0,
+        hole_false_hit_ratio: totalRays > 0 ? clean(totalHoleFalseHits / totalRays) : 0,
+        solid_miss_ratio: totalRays > 0 ? clean(totalSolidMisses / totalRays) : 0,
+        depth_mismatch_ratio: totalRays > 0 ? clean(totalDepthMismatches / totalRays) : 0,
+        passed: hitPassed,
+        notes: "Per-part ray hit/miss comparison separate from part coverage; static simplified triangle mesh candidate only, no solid/watertight/convex/rigid-body promise.",
+      };
+      collisionHitOk = hitPassed;
+    }
     const checks = {
       supported_content: true,
       non_empty: artifactBase.triangles > 0 && artifactBase.surface_area_m2 > 0 &&
@@ -1488,6 +2402,10 @@ async function runDerive(raw) {
         item.source_parent === item.output_parent && item.source_type === item.output_type &&
         item.source_name === item.output_name && item.source_label === item.output_label),
       materials_preserved: materialsPreserved,
+      material_pbr_preserved: materialPbrPreserved,
+      material_assignments_preserved: materialAssignmentsPreserved,
+      uv_bindings_preserved: uvBindingsPreserved,
+      image_links_preserved: imageLinksPreserved,
       images_preserved: imagesPreserved,
       triangle_reduction: triangleReduction,
       no_part_increase: noPartIncrease,
@@ -1495,12 +2413,14 @@ async function runDerive(raw) {
       surface_error_within_tolerance: surfaceOk,
       geometry_changed: geometryChanged,
       alignment: boundsOk,
-      coverage: mapping.length === source.parts.length &&
+      part_coverage: mapping.length === source.parts.length &&
         mapping.every((item) => item.source_id === item.output_id && item.source_type === item.output_type),
+      collision_hit_checks: collisionHitOk,
       complexity: triangleReduction,
       not_duplicate_of_base_glb: triangleReduction && geometryChanged,
     };
-    checks.all_ok = Object.keys(checks).every((key) => checks[key] === true);
+    checks.all_ok = Object.keys(checks).every((key) =>
+      checks[key] === true || (key === "collision_hit_checks" && checks[key] === null));
 
     if (!boundsOk) {
       for (const entry of reduced) removeObjectAndOwnedMesh(entry.workOb, entry.workMesh, false);
@@ -1511,23 +2431,39 @@ async function runDerive(raw) {
           kind: params.kind,
           max_bounds_delta_m: maxBoundsDelta,
           max_part_bounds_delta_m: maxPartBoundsDelta,
+          max_global_bounds_delta_m: globalBoundsDelta,
           tolerance_m: boundsToleranceM,
           tolerance_ratio: parameterValues.max_bounds_error_ratio,
           diagonal_m: diagonal,
+          scene_within_tolerance: sceneBoundsWithin,
+          parts_within_tolerance: partsOwnBoundsOk,
+          max_part_error_ratio: maxPartBoundsOwnRatio,
+          failing_parts: boundsFailingParts,
         });
     }
     if (!surfaceOk) {
       for (const entry of reduced) removeObjectAndOwnedMesh(entry.workOb, entry.workMesh, false);
       return failure("SURFACE_ERROR_EXCEEDED",
         "derived geometry surface error exceeds the configured tolerance",
-        "Use a higher ratio or disable preservation constraints that prevent collapse; review the measured error",
+        "Use a higher ratio or disable preservation constraints that prevent collapse; review the measured error and per-part own tolerances",
         {
           kind: params.kind,
           max_surface_error_m: surfaceMaxM,
           tolerance_m: surfaceToleranceM,
           tolerance_ratio: parameterValues.max_surface_error_ratio,
           diagonal_m: diagonal,
+          scene_within_tolerance: sceneSurfaceWithin,
+          parts_within_tolerance: partsOwnSurfaceOk,
+          max_part_error_ratio: maxPartSurfaceOwnRatio,
+          failing_parts: surfaceFailingParts,
         });
+    }
+    if (params.kind === "collision" && !collisionHitOk) {
+      for (const entry of reduced) removeObjectAndOwnedMesh(entry.workOb, entry.workMesh, false);
+      return failure("COLLISION_HIT_CHECK_FAILED",
+        "collision hit/miss check failed against source ray occupancy",
+        "Use a higher ratio or review the failing part's hole/solid ray controls; never treat part coverage alone as collision hit fidelity",
+        { kind: params.kind, collision_hit: collisionHit });
     }
     if (!checks.all_ok) {
       for (const entry of reduced) removeObjectAndOwnedMesh(entry.workOb, entry.workMesh, false);
@@ -1597,6 +2533,7 @@ async function runDerive(raw) {
       surface_area_m2: artifactBase.surface_area_m2,
       degenerate_triangles: artifactBase.degenerate_triangles,
       materials: artifactBase.materials,
+      materials_detail: artifactBase.materials_detail,
       images: artifactBase.images,
       fingerprint: artifactBase.fingerprint,
     };
@@ -1610,6 +2547,7 @@ async function runDerive(raw) {
       changed: true,
       reduced: true,
       policy: "decimated",
+      collision_scope: params.kind === "collision" ? collisionScope() : null,
       parent: params.parent,
       parameters: parameterValues,
       tool_versions: tool,
@@ -1631,24 +2569,69 @@ async function runDerive(raw) {
           max_part_delta_m: maxPartBoundsDelta,
           max_delta_m: maxBoundsDelta,
           error_ratio: boundsErrorRatio,
+          max_part_error_ratio: maxPartBoundsOwnRatio,
           tolerance_ratio: parameterValues.max_bounds_error_ratio,
           tolerance_m: clean(boundsToleranceM),
-          tolerance_basis: "fraction of source bounding-box diagonal",
+          tolerance_basis: "scene diagonal for global bounds plus each mesh part's own bounding-box diagonal for per-part bounds",
+          own_part_tolerances_enforced: true,
           diagonal_m: diagonal,
+          scene_within_tolerance: sceneBoundsWithin,
+          parts_within_tolerance: partsOwnBoundsOk,
           within_tolerance: boundsOk,
         },
+        collision_hit: collisionHit,
+        image_fidelity: imageFidelityReport(imagesPreserved),
+        material_readback: {
+          checked: true,
+          material_names_preserved: materialNamesPreserved,
+          material_pbr_preserved: materialPbrPreserved,
+          material_assignments_preserved: materialAssignmentsPreserved,
+          uv_bindings_preserved: uvBindingsPreserved,
+          image_links_preserved: imageLinksPreserved,
+          issues: materialDetailCompare.issues,
+          note: "Source geometry to derived geometry changes triangle geometry keys, so UV and material assignment bindings are recorded on the artifact and verify must match the reopened artifact readback against these derived bindings.",
+        },
         surface: {
-          method: "source_world_vertices_to_artifact_surface",
+          method: "bidirectional_surface_samples_to_surface",
+          sample_method: "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle",
           distance_source: "ba.bulk.mesh_distance",
           units: "meters",
-          vertex_samples: totalSurfaceSamples,
+          includes_triangle_interiors: true,
+          barycentric_interior_samples_per_triangle: 4,
+          directions: {
+            source_to_artifact: {
+              max_error_m: clean(maxSourceToArtifact),
+              rms_error_m: totalSourceToArtifactSamples > 0
+                ? clean(Math.sqrt(totalSourceToArtifactSq / totalSourceToArtifactSamples)) : 0,
+              samples: totalSourceToArtifactSamples,
+              vertex_samples: totalSourceVertexSamples,
+              interior_samples: totalSourceInteriorSamples,
+            },
+            artifact_to_source: {
+              max_error_m: clean(maxArtifactToSource),
+              rms_error_m: totalArtifactToSourceSamples > 0
+                ? clean(Math.sqrt(totalArtifactToSourceSq / totalArtifactToSourceSamples)) : 0,
+              samples: totalArtifactToSourceSamples,
+              vertex_samples: totalArtifactVertexSamples,
+              interior_samples: totalArtifactInteriorSamples,
+            },
+          },
+          sample_count: totalSurfaceSamples,
+          vertex_samples: totalSourceVertexSamples + totalArtifactVertexSamples,
+          interior_samples: totalSourceInteriorSamples + totalArtifactInteriorSamples,
           max_error_m: surfaceMaxM,
           rms_error_m: surfaceRmsM,
           error_ratio: surfaceErrorRatio,
+          max_part_error_ratio: maxPartSurfaceOwnRatio,
           tolerance_ratio: parameterValues.max_surface_error_ratio,
           tolerance_m: clean(surfaceToleranceM),
+          tolerance_basis: "scene diagonal for global bounds plus each mesh part's own bounding-box diagonal for per-part surface error",
+          own_part_tolerances_enforced: true,
           diagonal_m: diagonal,
+          scene_within_tolerance: sceneSurfaceWithin,
+          parts_within_tolerance: partsOwnSurfaceOk,
           within_tolerance: surfaceOk,
+          sampling_note: "Deterministic vertex plus four interior barycentric samples per triangle in both directions against the opposite surface; a sampled measurement, not a continuous Hausdorff proof.",
         },
         parts: {
           total: source.parts.length,
@@ -1712,6 +2695,10 @@ function requireExpectedShape(expected, kind) {
     if (!Number.isInteger(p.min_part_triangles) || p.min_part_triangles < 1) fail("expected.parameters.min_part_triangles is invalid");
     if (!finiteNumber(p.max_bounds_error_ratio) || !(p.max_bounds_error_ratio > 0)) fail("expected.parameters.max_bounds_error_ratio is invalid");
     if (!finiteNumber(p.max_surface_error_ratio) || !(p.max_surface_error_ratio > 0)) fail("expected.parameters.max_surface_error_ratio is invalid");
+    if (!finiteNumber(p.max_collision_hit_mismatch_ratio) || p.max_collision_hit_mismatch_ratio < 0 ||
+        p.max_collision_hit_mismatch_ratio > 1) {
+      fail("expected.parameters.max_collision_hit_mismatch_ratio is invalid");
+    }
     if (p.kind !== kind) fail("expected.parameters.kind does not match");
   }
   const source = expected.source;
@@ -1737,7 +2724,23 @@ function requireExpectedShape(expected, kind) {
       fail("expected.measurements bounds/surface are missing");
     } else {
       if (expected.measurements.bounds.within_tolerance !== true) fail("expected bounds measurement is not within tolerance");
+      if (expected.measurements.bounds.own_part_tolerances_enforced !== true ||
+          expected.measurements.bounds.scene_within_tolerance !== true ||
+          expected.measurements.bounds.parts_within_tolerance !== true) {
+        fail("expected bounds measurement does not enforce own-part and scene tolerances");
+      }
       if (expected.measurements.surface.within_tolerance !== true) fail("expected surface measurement is not within tolerance");
+      if (expected.measurements.surface.method !== "bidirectional_surface_samples_to_surface" ||
+          expected.measurements.surface.includes_triangle_interiors !== true ||
+          expected.measurements.surface.barycentric_interior_samples_per_triangle !== 4 ||
+          !isObject(expected.measurements.surface.directions) ||
+          !isObject(expected.measurements.surface.directions.source_to_artifact) ||
+          !isObject(expected.measurements.surface.directions.artifact_to_source) ||
+          expected.measurements.surface.own_part_tolerances_enforced !== true ||
+          expected.measurements.surface.scene_within_tolerance !== true ||
+          expected.measurements.surface.parts_within_tolerance !== true) {
+        fail("expected surface measurement must be bidirectional with triangle-interior sampling and own-part tolerances");
+      }
       if (!finiteNumber(expected.measurements.surface.max_error_m) ||
           expected.measurements.surface.max_error_m < 0) {
         fail("expected.measurements.surface.max_error_m is invalid");
@@ -1751,19 +2754,112 @@ function requireExpectedShape(expected, kind) {
         if (expected.measurements.bounds.max_delta_m > tolB + 1e-12) {
           fail("expected bounds error exceeds expected tolerance");
         }
+        if (!finiteNumber(expected.measurements.bounds.max_part_error_ratio) ||
+            expected.measurements.bounds.max_part_error_ratio > p.max_bounds_error_ratio + 1e-12) {
+          fail("expected per-part bounds error exceeds expected tolerance");
+        }
         const tolS = p.max_surface_error_ratio * source.diagonal_m;
         if (expected.measurements.surface.max_error_m > tolS + 1e-12) {
           fail("expected surface error exceeds expected tolerance");
         }
+        if (!finiteNumber(expected.measurements.surface.max_part_error_ratio) ||
+            expected.measurements.surface.max_part_error_ratio > p.max_surface_error_ratio + 1e-12) {
+          fail("expected per-part surface error exceeds expected tolerance");
+        }
+      }
+    }
+    if (kind === "collision") {
+      if (!isObject(expected.collision_scope) || expected.collision_scope.promise !== COLLISION_PROMISE ||
+          expected.collision_scope.solid_body !== false ||
+          expected.collision_scope.watertight_required !== false ||
+          expected.collision_scope.convex_required !== false ||
+          expected.collision_scope.rigid_body_physics !== false) {
+        fail("expected.collision_scope must state the static simplified triangle mesh promise only");
+      }
+      const hit = expected.measurements && expected.measurements.collision_hit;
+      if (!isObject(hit) || hit.method !== "axis_ray_triangle_hit_comparison" ||
+          hit.promise !== COLLISION_PROMISE || hit.grid_resolution !== COLLISION_RAY_GRID ||
+          hit.passed !== true || !Array.isArray(hit.parts)) {
+        fail("expected.measurements.collision_hit is missing or not passed");
+      } else if (isObject(p)) {
+        if (hit.tolerance_ratio !== p.max_collision_hit_mismatch_ratio) {
+          fail("expected collision_hit tolerance does not match parameters");
+        }
+        for (const hitPart of hit.parts) {
+          if (!isObject(hitPart) || typeof hitPart.source_id !== "string" ||
+              typeof hitPart.source_occupancy_fingerprint !== "string" ||
+              typeof hitPart.artifact_occupancy_fingerprint !== "string" ||
+              hitPart.passed !== true || hitPart.rays !== 3 * COLLISION_RAY_GRID * COLLISION_RAY_GRID) {
+            fail("expected collision_hit part entry is invalid for " + (isObject(hitPart) ? String(hitPart.source_id) : "?"));
+            continue;
+          }
+          if (!finiteNumber(hitPart.mismatch_ratio) || hitPart.mismatch_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
+              !finiteNumber(hitPart.hole_false_hit_ratio) || hitPart.hole_false_hit_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
+              !finiteNumber(hitPart.solid_miss_ratio) || hitPart.solid_miss_ratio > p.max_collision_hit_mismatch_ratio + 1e-12 ||
+              !finiteNumber(hitPart.depth_mismatch_ratio) || hitPart.depth_mismatch_ratio > p.max_collision_hit_mismatch_ratio + 1e-12) {
+            fail("expected collision_hit part ratios exceed tolerance for " + hitPart.source_id);
+          }
+        }
+      }
+    } else {
+      if (expected.collision_scope !== null && expected.collision_scope !== undefined) {
+        fail("expected.collision_scope must be null for kind lod");
+      }
+      if (expected.measurements && expected.measurements.collision_hit !== null &&
+          expected.measurements.collision_hit !== undefined) {
+        fail("expected.measurements.collision_hit must be null for kind lod");
       }
     }
     if (!isObject(expected.checks) || expected.checks.all_ok !== true) {
       fail("expected.checks.all_ok must be true");
     } else {
       for (const key of ["supported_content", "non_empty", "part_mapping_complete", "triangle_reduction",
-        "bounds_within_tolerance", "surface_error_within_tolerance"]) {
+        "bounds_within_tolerance", "surface_error_within_tolerance", "part_coverage"]) {
         if (expected.checks[key] !== true) fail("expected.checks." + key + " must be true");
       }
+      if (kind === "collision") {
+        if (expected.checks.collision_hit_checks !== true) fail("expected.checks.collision_hit_checks must be true for collision");
+      } else if (expected.checks.collision_hit_checks !== null) {
+        fail("expected.checks.collision_hit_checks must be null for kind lod");
+      }
+      for (const key of ["hierarchy_preserved", "materials_preserved", "material_pbr_preserved",
+        "material_assignments_preserved", "uv_bindings_preserved", "image_links_preserved",
+        "images_preserved"]) {
+        if (expected.checks[key] !== true) fail("expected.checks." + key + " must be true");
+      }
+    }
+    if (!Array.isArray(source.materials_detail) || !Array.isArray(artifact.materials_detail)) {
+      fail("expected source/artifact materials_detail are missing");
+    } else {
+      for (const detail of source.materials_detail.concat(artifact.materials_detail)) {
+        if (!isObject(detail) || typeof detail.name !== "string" ||
+            !Array.isArray(detail.image_links) ||
+            (detail.pbr !== null && !isObject(detail.pbr))) {
+          fail("expected materials_detail entry is invalid");
+        }
+      }
+      if (!compareMaterialDetails(source.materials_detail, artifact.materials_detail).preserved) {
+        fail("expected artifact materials_detail differs from source");
+      }
+    }
+    if (!Array.isArray(source.images) || !Array.isArray(artifact.images) ||
+        !sameImageInventory(source.images, artifact.images)) {
+      fail("expected source/artifact image inventory must match");
+    }
+    if (!isObject(expected.measurements.image_fidelity) ||
+        expected.measurements.image_fidelity.inventory_checked !== true ||
+        expected.measurements.image_fidelity.decoded_pixels_checked !== false ||
+        expected.measurements.image_fidelity.decoded_pixels_verified !== false ||
+        expected.measurements.image_fidelity.decoded_pixels_status !== "not_verified_by_script") {
+      fail("expected.measurements.image_fidelity must distinguish inventory from unverified decoded pixels");
+    }
+    if (!isObject(expected.measurements.material_readback) ||
+        expected.measurements.material_readback.checked !== true ||
+        expected.measurements.material_readback.material_pbr_preserved !== true ||
+        expected.measurements.material_readback.material_assignments_preserved !== true ||
+        expected.measurements.material_readback.uv_bindings_preserved !== true ||
+        expected.measurements.material_readback.image_links_preserved !== true) {
+      fail("expected.measurements.material_readback must record preserved PBR, assignments, UV bindings and image links");
     }
     const sourceById = new Map();
     for (const part of source.parts) {
@@ -1772,6 +2868,22 @@ function requireExpectedShape(expected, kind) {
         continue;
       }
       if (sourceById.has(part.id)) fail("expected source has duplicate part id " + part.id);
+      if (part.type === "MESH") {
+        if (!finiteNumber(part.diagonal_m) || !(part.diagonal_m > 0)) {
+          fail("expected source mesh part " + part.id + " has invalid diagonal_m");
+        }
+        if (!Array.isArray(part.material_slots) || !Array.isArray(part.material_face_counts) ||
+            typeof part.material_assignment_fingerprint !== "string" || part.material_assignment_fingerprint.length === 0 ||
+            !Array.isArray(part.uv_bindings) || !Array.isArray(part.uv_layers) ||
+            typeof part.uv_binding_fingerprint !== "string") {
+          fail("expected source mesh part " + part.id + " has invalid material/UV readback fields");
+        }
+      } else {
+        if (part.diagonal_m !== 0) fail("expected source empty part " + part.id + " must have diagonal_m 0");
+        if (!Array.isArray(part.material_slots) || !Array.isArray(part.uv_bindings)) {
+          fail("expected source empty part " + part.id + " has invalid material/UV fields");
+        }
+      }
       sourceById.set(part.id, part);
     }
     for (const part of artifact.parts) {
@@ -1782,6 +2894,22 @@ function requireExpectedShape(expected, kind) {
       if (part.type === "MESH") {
         if (!Number.isInteger(part.triangles) || part.triangles <= 0) fail("expected artifact part has invalid triangles");
         if (typeof part.fingerprint !== "string" || part.fingerprint.length === 0) fail("expected artifact part has no fingerprint");
+        if (!finiteNumber(part.diagonal_m) || !(part.diagonal_m > 0)) {
+          fail("expected artifact mesh part " + part.id + " has invalid diagonal_m");
+        }
+        if (!Array.isArray(part.material_slots) || !Array.isArray(part.material_face_counts) ||
+            typeof part.material_assignment_fingerprint !== "string" || part.material_assignment_fingerprint.length === 0 ||
+            !Array.isArray(part.uv_bindings) || !Array.isArray(part.uv_layers) ||
+            typeof part.uv_binding_fingerprint !== "string" ||
+            !part.uv_bindings.every((layer) => isObject(layer) && typeof layer.name === "string" &&
+              typeof layer.fingerprint === "string")) {
+          fail("expected artifact mesh part " + part.id + " has invalid material/UV readback fields");
+        }
+      } else {
+        if (part.diagonal_m !== 0) fail("expected artifact empty part " + part.id + " must have diagonal_m 0");
+        if (!Array.isArray(part.material_slots) || !Array.isArray(part.uv_bindings)) {
+          fail("expected artifact empty part " + part.id + " has invalid material/UV fields");
+        }
       }
     }
     for (const entry of expected.part_mapping || []) {
@@ -1793,6 +2921,45 @@ function requireExpectedShape(expected, kind) {
       if (entry.policy !== "decimated" && entry.policy !== "preserved_minimal" &&
           entry.policy !== "preserved_constrained" && entry.policy !== "preserved_empty") {
         fail("expected.part_mapping policy is invalid for " + entry.source_id);
+      }
+      const sourcePart = sourceById.get(entry.source_id);
+      if (sourcePart && sourcePart.type === "MESH" && isObject(p)) {
+        if (!finiteNumber(entry.source_diagonal_m) || !(entry.source_diagonal_m > 0) ||
+            !finiteNumber(entry.bounds_tolerance_m) || !finiteNumber(entry.bounds_error_ratio) ||
+            entry.bounds_within_tolerance !== true) {
+          fail("expected.part_mapping has invalid per-part bounds tolerance fields for " + entry.source_id);
+        } else {
+          const tol = p.max_bounds_error_ratio * sourcePart.diagonal_m;
+          if (Math.abs(entry.bounds_tolerance_m - tol) > Math.max(1e-12, tol * 1e-9) ||
+              Math.abs(entry.source_diagonal_m - sourcePart.diagonal_m) > Math.max(1e-12, sourcePart.diagonal_m * 1e-9) ||
+              !finiteNumber(entry.bounds_delta_m) || entry.bounds_delta_m > tol + 1e-12 ||
+              entry.bounds_error_ratio > p.max_bounds_error_ratio + 1e-12) {
+            fail("expected.part_mapping bounds tolerance is inconsistent or exceeded for " + entry.source_id);
+          }
+        }
+        const surfaceTol = p.max_surface_error_ratio * sourcePart.diagonal_m;
+        if (!finiteNumber(entry.surface_error_m) || !finiteNumber(entry.surface_error_ratio) ||
+            !finiteNumber(entry.surface_tolerance_m) || entry.surface_within_tolerance !== true ||
+            !isObject(entry.surface_samples) || entry.surface_samples.includes_triangle_interiors !== true ||
+            !isObject(entry.surface_samples.source_to_artifact) ||
+            !isObject(entry.surface_samples.artifact_to_source)) {
+          fail("expected.part_mapping has invalid per-part surface tolerance fields for " + entry.source_id);
+        } else if (Math.abs(entry.surface_tolerance_m - surfaceTol) > Math.max(1e-12, surfaceTol * 1e-9) ||
+            entry.surface_error_m > surfaceTol + 1e-12 ||
+            entry.surface_error_ratio > p.max_surface_error_ratio + 1e-12 ||
+            entry.surface_samples.source_to_artifact.max_error_m > entry.surface_error_m + 1e-12 ||
+            entry.surface_samples.artifact_to_source.max_error_m > entry.surface_error_m + 1e-12) {
+          fail("expected.part_mapping surface tolerance is inconsistent or exceeded for " + entry.source_id);
+        }
+        if (!Array.isArray(entry.material_slots_before) || !Array.isArray(entry.material_slots_after) ||
+            !Array.isArray(entry.uv_layers_before) || !Array.isArray(entry.uv_layers_after) ||
+            !Array.isArray(entry.uv_bindings_after) ||
+            typeof entry.material_assignment_fingerprint_after !== "string" ||
+            entry.material_assignment_fingerprint_after.length === 0 ||
+            typeof entry.uv_binding_fingerprint_after !== "string" ||
+            entry.uv_bindings_after.length !== entry.uv_layers_after.length) {
+          fail("expected.part_mapping has invalid material/UV binding fields for " + entry.source_id);
+        }
       }
     }
   }
@@ -1825,9 +2992,15 @@ async function runVerify(raw) {
       "Pass the unmodified derive result as expected and inspect details.failures",
       { kind: params.kind, failures: expectedErrors });
   }
+  const expected = params.expected;
+  if (params.kind === "lod" && expected.level >= 2 && params.previous_triangles === null) {
+    return failure("MISSING_PREVIOUS_LOD",
+      "LOD level " + expected.level + " verification requires previous_triangles from the real previous artifact",
+      "Pass previous_triangles measured by the delivery layer from the real previous LOD file; missing predecessor fails",
+      { kind: params.kind, level: expected.level, missing: "previous_triangles" });
+  }
   const info = await ba.session.info();
   const tool = toolVersions(info);
-  const expected = params.expected;
   const source = expected.source;
   const expectedArtifact = expected.artifact;
   const sourcePartsById = new Map();
@@ -1862,6 +3035,11 @@ async function runVerify(raw) {
   let partMappingComplete = true;
   let hierarchyPreserved = true;
   let materialsPreserved = true;
+  let materialNamesPreserved = true;
+  let materialPbrPreserved = true;
+  let materialAssignmentPreserved = true;
+  let uvBindingsPreserved = true;
+  let imageLinksPreserved = true;
   let fingerprintMatch = true;
   let readbackBoundsMaxDelta = 0;
   const readbackBoundsToleranceM = Math.max(READBACK_BOUNDS_EPS_M, source.diagonal_m * 1e-5);
@@ -1995,10 +3173,48 @@ async function runVerify(raw) {
       }
       if (!sameList(sourcePart.materials, actualPart.materials)) {
         materialsPreserved = false;
+        materialNamesPreserved = false;
         failures.push({
           code: "MATERIAL_LOSS",
           message: "material slots changed on part " + JSON.stringify(sourcePart.name),
           details: { part: sourcePart.id, expected: sourcePart.materials, actual: actualPart.materials },
+        });
+      }
+      if (!sameList(sourcePart.material_slots, actualPart.material_slots) ||
+          !sameList(expectedPart.material_slots, actualPart.material_slots) ||
+          actualPart.material_assignment_fingerprint !== expectedPart.material_assignment_fingerprint) {
+        materialAssignmentPreserved = false;
+        failures.push({
+          code: "MATERIAL_ASSIGNMENT_MISMATCH",
+          message: "material assignment readback differs on part " + JSON.stringify(sourcePart.name),
+          details: {
+            part: sourcePart.id,
+            source_material_slots: sourcePart.material_slots,
+            expected_material_slots: expectedPart.material_slots,
+            actual_material_slots: actualPart.material_slots,
+            expected_assignment_fingerprint: expectedPart.material_assignment_fingerprint,
+            actual_assignment_fingerprint: actualPart.material_assignment_fingerprint,
+          },
+        });
+      }
+      if (!sameList(sourcePart.uv_layers, actualPart.uv_layers) ||
+          !sameList(expectedPart.uv_layers, actualPart.uv_layers) ||
+          actualPart.uv_binding_fingerprint !== expectedPart.uv_binding_fingerprint ||
+          !sameUvBindings(expectedPart.uv_bindings, actualPart.uv_bindings)) {
+        uvBindingsPreserved = false;
+        failures.push({
+          code: "UV_BINDING_MISMATCH",
+          message: "UV binding readback differs on part " + JSON.stringify(sourcePart.name),
+          details: {
+            part: sourcePart.id,
+            source_uv_layers: sourcePart.uv_layers,
+            expected_uv_layers: expectedPart.uv_layers,
+            actual_uv_layers: actualPart.uv_layers,
+            expected_uv_binding_fingerprint: expectedPart.uv_binding_fingerprint,
+            actual_uv_binding_fingerprint: actualPart.uv_binding_fingerprint,
+            expected_uv_bindings: expectedPart.uv_bindings,
+            actual_uv_bindings: actualPart.uv_bindings,
+          },
         });
       }
     } else {
@@ -2082,14 +3298,42 @@ async function runVerify(raw) {
   const maxBoundsDelta = Math.max(globalBoundsDelta, maxPartBoundsDelta);
   const diagonal = source.diagonal_m;
   const boundsToleranceM = expected.parameters.max_bounds_error_ratio * diagonal;
-  const boundsOk = maxBoundsDelta <= boundsToleranceM;
+  let partsOwnBoundsOk = true;
+  let maxPartOwnBoundsRatio = 0;
+  const boundsFailingParts = [];
+  for (const sourcePart of source.parts) {
+    if (sourcePart.type !== "MESH") continue;
+    const actualPart = actualById.get(sourcePart.id) || actualByName.get(sourcePart.name);
+    if (!actualPart || !actualPart.bounds || !sourcePart.bounds) continue;
+    const partDelta = boundsDelta(sourcePart.bounds, actualPart.bounds);
+    const sourceDiagonal = finiteNumber(sourcePart.diagonal_m) && sourcePart.diagonal_m > 0
+      ? sourcePart.diagonal_m : partDiagonalFromBounds(sourcePart.bounds);
+    const partTol = expected.parameters.max_bounds_error_ratio * sourceDiagonal;
+    const partRatio = sourceDiagonal > 0 ? partDelta / sourceDiagonal : 0;
+    if (partRatio > maxPartOwnBoundsRatio) maxPartOwnBoundsRatio = partRatio;
+    if (!(sourceDiagonal > 0 ? partDelta <= partTol + 1e-12 : partDelta === 0)) {
+      partsOwnBoundsOk = false;
+      boundsFailingParts.push({
+        source_id: sourcePart.id,
+        name: sourcePart.name,
+        diagonal_m: clean(sourceDiagonal),
+        bounds_delta_m: partDelta,
+        bounds_tolerance_m: clean(partTol),
+        bounds_error_ratio: clean(partRatio),
+      });
+    }
+  }
+  const sceneBoundsWithin = globalBoundsDelta <= boundsToleranceM + 1e-12;
+  const boundsOk = sceneBoundsWithin && partsOwnBoundsOk;
   if (!boundsOk) {
     failures.push({
       code: "BOUNDS_MISALIGNED",
       message: "artifact bounds deviate from source beyond tolerance",
       details: { max_delta_m: maxBoundsDelta, max_global_delta_m: globalBoundsDelta,
         max_part_delta_m: maxPartBoundsDelta, tolerance_m: boundsToleranceM,
-        tolerance_ratio: expected.parameters.max_bounds_error_ratio },
+        tolerance_ratio: expected.parameters.max_bounds_error_ratio,
+        scene_within_tolerance: sceneBoundsWithin, parts_within_tolerance: partsOwnBoundsOk,
+        max_part_error_ratio: clean(maxPartOwnBoundsRatio), failing_parts: boundsFailingParts },
     });
   }
   const imagesPreserved = sameImageInventory(source.images, actual.images);
@@ -2102,12 +3346,49 @@ async function runVerify(raw) {
   }
   if (!sameList(source.materials, actual.materials)) {
     materialsPreserved = false;
+    materialNamesPreserved = false;
     failures.push({
       code: "MATERIAL_LOSS",
       message: "artifact material inventory differs from source",
       details: { expected: source.materials, actual: actual.materials },
     });
   }
+  const materialDetailCompare = compareMaterialDetails(source.materials_detail, actual.materials_detail);
+  if (!materialDetailCompare.names_preserved) {
+    materialNamesPreserved = false;
+    failures.push({
+      code: "MATERIAL_LOSS",
+      message: "artifact material PBR material list differs from source",
+      details: { issues: materialDetailCompare.issues },
+    });
+  }
+  materialPbrPreserved = materialDetailCompare.pbr_preserved;
+  imageLinksPreserved = materialDetailCompare.image_links_preserved;
+  if (!materialPbrPreserved) {
+    failures.push({
+      code: "MATERIAL_PBR_MISMATCH",
+      message: "artifact material PBR values differ from source",
+      details: {
+        issues: materialDetailCompare.issues.filter((issue) =>
+          issue.kind === "pbr_value" || issue.kind === "pbr_presence"),
+        expected_materials_detail: source.materials_detail,
+        actual_materials_detail: actual.materials_detail,
+      },
+    });
+  }
+  if (!imageLinksPreserved) {
+    failures.push({
+      code: "MATERIAL_LINK_MISMATCH",
+      message: "artifact material image links differ from source",
+      details: {
+        issues: materialDetailCompare.issues.filter((issue) => issue.kind === "image_links"),
+        expected_materials_detail: source.materials_detail,
+        actual_materials_detail: actual.materials_detail,
+      },
+    });
+  }
+  materialsPreserved = materialsPreserved && materialNamesPreserved && materialPbrPreserved &&
+    materialAssignmentPreserved && uvBindingsPreserved && imageLinksPreserved && imagesPreserved;
   if (!actualScene.summary.bounds || actual.surface_area_m2 <= 0 ||
       actual.degenerate_triangles === actual.triangles) {
     failures.push({
@@ -2117,31 +3398,197 @@ async function runVerify(raw) {
     });
   }
   let chainOk = null;
-  if (params.previous_triangles !== null) {
-    if (params.previous_triangles > sourceTriangles) {
-      failures.push({
-        code: "CHAIN_NOT_DECREASING",
-        message: "previous_triangles " + params.previous_triangles + " exceeds source triangles " + sourceTriangles,
-        details: { previous_triangles: params.previous_triangles, source_triangles: sourceTriangles },
-      });
+  let chainReport = null;
+  if (params.kind === "lod") {
+    const baselineTriangles = sourceTriangles;
+    if (expected.level === 1) {
+      const prior = params.previous_triangles === null ? baselineTriangles : params.previous_triangles;
+      if (prior !== baselineTriangles) {
+        chainOk = false;
+        failures.push({
+          code: "CHAIN_NOT_DECREASING",
+          message: "LOD1 previous_triangles must match the LOD0 source baseline " + baselineTriangles,
+          details: { level: 1, previous_triangles: prior, baseline_triangles: baselineTriangles },
+        });
+      } else {
+        chainOk = actualTriangles < prior;
+        if (!chainOk) {
+          failures.push({
+            code: "CHAIN_NOT_DECREASING",
+            message: "artifact triangles " + actualTriangles + " are not below LOD0 baseline " + prior,
+            details: { level: 1, previous_triangles: prior, actual_triangles: actualTriangles },
+          });
+        }
+      }
+      chainReport = {
+        baseline_triangles: baselineTriangles,
+        previous_triangles: prior,
+        previous_source: params.previous_triangles === null ? "expected_source_baseline" : "caller_supplied_previous",
+        artifact_triangles: actualTriangles,
+        decreasing: chainOk,
+      };
+    } else {
+      const prior = params.previous_triangles;
+      if (!(prior < baselineTriangles)) {
+        chainOk = false;
+        failures.push({
+          code: "CHAIN_NOT_DECREASING",
+          message: "previous_triangles " + prior + " must be strictly below the LOD0 baseline " + baselineTriangles,
+          details: { level: expected.level, previous_triangles: prior, baseline_triangles: baselineTriangles },
+        });
+      } else {
+        chainOk = actualTriangles < prior;
+        if (!chainOk) {
+          failures.push({
+            code: "CHAIN_NOT_DECREASING",
+            message: "artifact triangles " + actualTriangles + " are not below previous LOD " + prior,
+            details: { level: expected.level, previous_triangles: prior, actual_triangles: actualTriangles },
+          });
+        }
+      }
+      chainReport = {
+        baseline_triangles: baselineTriangles,
+        previous_triangles: prior,
+        previous_source: "caller_supplied_real_previous_artifact",
+        artifact_triangles: actualTriangles,
+        decreasing: chainOk,
+      };
     }
-    chainOk = actualTriangles < params.previous_triangles;
-    if (!chainOk) {
-      failures.push({
-        code: "CHAIN_NOT_DECREASING",
-        message: "artifact triangles " + actualTriangles + " are not below previous LOD " + params.previous_triangles,
-        details: { previous_triangles: params.previous_triangles, actual_triangles: actualTriangles },
+  }
+  let expectedSurfaceOk = expected.measurements.surface.within_tolerance === true &&
+    expected.measurements.surface.method === "bidirectional_surface_samples_to_surface" &&
+    expected.measurements.surface.includes_triangle_interiors === true &&
+    expected.measurements.surface.max_error_m <= expected.parameters.max_surface_error_ratio * diagonal + 1e-12 &&
+    isObject(expected.measurements.surface.directions) &&
+    isObject(expected.measurements.surface.directions.source_to_artifact) &&
+    isObject(expected.measurements.surface.directions.artifact_to_source);
+  let partsExpectedSurfaceOk = true;
+  let maxExpectedPartSurfaceRatio = 0;
+  const surfaceFailingParts = [];
+  for (const sourcePart of source.parts) {
+    if (sourcePart.type !== "MESH") continue;
+    const mapping = expectedMappingById.get(sourcePart.id);
+    if (!mapping) {
+      partsExpectedSurfaceOk = false;
+      continue;
+    }
+    const sourceDiagonal = finiteNumber(sourcePart.diagonal_m) && sourcePart.diagonal_m > 0
+      ? sourcePart.diagonal_m : partDiagonalFromBounds(sourcePart.bounds);
+    const partTol = expected.parameters.max_surface_error_ratio * sourceDiagonal;
+    const partError = mapping.surface_error_m;
+    const partRatio = sourceDiagonal > 0 && finiteNumber(partError) ? partError / sourceDiagonal : Infinity;
+    if (partRatio > maxExpectedPartSurfaceRatio) maxExpectedPartSurfaceRatio = partRatio;
+    const ok = mapping.surface_within_tolerance === true &&
+      finiteNumber(partError) && partError <= partTol + 1e-12 &&
+      finiteNumber(mapping.surface_error_ratio) &&
+      mapping.surface_error_ratio <= expected.parameters.max_surface_error_ratio + 1e-12 &&
+      isObject(mapping.surface_samples) &&
+      mapping.surface_samples.includes_triangle_interiors === true &&
+      isObject(mapping.surface_samples.source_to_artifact) &&
+      isObject(mapping.surface_samples.artifact_to_source);
+    if (!ok) {
+      partsExpectedSurfaceOk = false;
+      surfaceFailingParts.push({
+        source_id: sourcePart.id,
+        name: sourcePart.name,
+        diagonal_m: clean(sourceDiagonal),
+        surface_error_m: mapping.surface_error_m,
+        surface_tolerance_m: clean(partTol),
+        surface_error_ratio: mapping.surface_error_ratio,
       });
     }
   }
-  const expectedSurfaceOk = expected.measurements.surface.within_tolerance === true &&
-    expected.measurements.surface.max_error_m <= expected.parameters.max_surface_error_ratio * diagonal;
+  expectedSurfaceOk = expectedSurfaceOk && partsExpectedSurfaceOk;
   if (!expectedSurfaceOk) {
     failures.push({
       code: "SURFACE_ERROR_EXCEEDED",
       message: "expected measurement surface error exceeds tolerance or is not marked within tolerance",
-      details: { surface: expected.measurements.surface },
+      details: {
+        surface: expected.measurements.surface,
+        parts_within_tolerance: partsExpectedSurfaceOk,
+        max_part_error_ratio: clean(maxExpectedPartSurfaceRatio),
+        failing_parts: surfaceFailingParts,
+      },
     });
+  }
+  let collisionHitChecks = null;
+  let collisionHitReport = null;
+  if (params.kind === "collision") {
+    const expectedHit = expected.measurements.collision_hit;
+    const expectedHitParts = new Map();
+    for (const part of expectedHit.parts) expectedHitParts.set(part.source_id, part);
+    const actualHitParts = [];
+    let occupancyMatch = true;
+    let summaryPassed = expectedHit.passed === true &&
+      expectedHit.tolerance_ratio === expected.parameters.max_collision_hit_mismatch_ratio;
+    for (const sourcePart of source.parts) {
+      if (sourcePart.type !== "MESH") continue;
+      const actualMeshData = actualScene.meshData.get(sourcePart.id);
+      const actualMeasured = actualMeshData ? actualMeshData.measured : null;
+      const expectedPartHit = expectedHitParts.get(sourcePart.id);
+      if (!actualMeasured || !expectedPartHit) {
+        occupancyMatch = false;
+        failures.push({
+          code: "COLLISION_HIT_MISMATCH",
+          message: "cannot recompute collision occupancy for part " + JSON.stringify(sourcePart.name),
+          details: { part: sourcePart.id },
+        });
+        continue;
+      }
+      const occ = collisionOccupancy(sourcePart.bounds, actualMeasured, COLLISION_RAY_GRID);
+      const match = occ.fingerprint === expectedPartHit.artifact_occupancy_fingerprint;
+      if (!match) occupancyMatch = false;
+      if (!match) {
+        failures.push({
+          code: "COLLISION_HIT_MISMATCH",
+          message: "artifact collision ray occupancy differs from the derived collision occupancy for part " + JSON.stringify(sourcePart.name),
+          details: {
+            part: sourcePart.id,
+            expected_artifact_occupancy_fingerprint: expectedPartHit.artifact_occupancy_fingerprint,
+            actual_occupancy_fingerprint: occ.fingerprint,
+            source_occupancy_fingerprint: expectedPartHit.source_occupancy_fingerprint,
+            rays: expectedPartHit.rays,
+            hole_false_hits: expectedPartHit.hole_false_hits,
+            solid_misses: expectedPartHit.solid_misses,
+          },
+        });
+      }
+      if (expectedPartHit.passed !== true) summaryPassed = false;
+      actualHitParts.push({
+        source_id: sourcePart.id,
+        output_id: expectedPartHit.output_id,
+        name: sourcePart.name,
+        rays: expectedPartHit.rays,
+        expected_artifact_occupancy_fingerprint: expectedPartHit.artifact_occupancy_fingerprint,
+        actual_occupancy_fingerprint: occ.fingerprint,
+        occupancy_match: match,
+        source_hits: expectedPartHit.source_hits,
+        hole_rays: expectedPartHit.hole_rays,
+        hole_false_hits: expectedPartHit.hole_false_hits,
+        solid_misses: expectedPartHit.solid_misses,
+        mismatch_ratio: expectedPartHit.mismatch_ratio,
+        passed_in_derive: expectedPartHit.passed,
+      });
+    }
+    collisionHitChecks = occupancyMatch && summaryPassed;
+    if (!summaryPassed) {
+      failures.push({
+        code: "COLLISION_HIT_CHECK_FAILED",
+        message: "expected collision hit check is not marked passed or uses a mismatched tolerance",
+        details: { expected_passed: expectedHit.passed, tolerance_ratio: expectedHit.tolerance_ratio },
+      });
+    }
+    collisionHitReport = {
+      source: "expected_derived_hit_check_bound_to_actual_artifact_occupancy_fingerprint",
+      promise: COLLISION_PROMISE,
+      grid_resolution: COLLISION_RAY_GRID,
+      axes: ["X", "Y", "Z"],
+      tolerance_ratio: expectedHit.tolerance_ratio,
+      expected: expectedHit,
+      parts: actualHitParts,
+      actual_occupancy_match: occupancyMatch,
+      passed: collisionHitChecks,
+    };
   }
   const checks = {
     supported_content: true,
@@ -2150,6 +3597,10 @@ async function runVerify(raw) {
     part_mapping_complete: partMappingComplete,
     hierarchy_preserved: hierarchyPreserved,
     materials_preserved: materialsPreserved,
+    material_pbr_preserved: materialPbrPreserved,
+    material_assignments_preserved: materialAssignmentPreserved,
+    uv_bindings_preserved: uvBindingsPreserved,
+    image_links_preserved: imageLinksPreserved,
     images_preserved: imagesPreserved,
     triangle_reduction: trianglesReduced && noPartIncrease,
     no_part_increase: noPartIncrease,
@@ -2160,17 +3611,21 @@ async function runVerify(raw) {
     surface_error_within_tolerance: expectedSurfaceOk,
     chain_decreasing: chainOk,
     alignment: boundsOk,
-    coverage: partMappingComplete && hierarchyPreserved,
+    part_coverage: partMappingComplete && hierarchyPreserved,
+    collision_hit_checks: collisionHitChecks,
     complexity: trianglesReduced && noPartIncrease && actual.triangles > 0,
     all_ok: true,
   };
   checks.all_ok = failures.length === 0 &&
     ["supported_content", "non_empty", "part_mapping_complete", "hierarchy_preserved",
-      "materials_preserved", "images_preserved", "triangle_reduction", "no_part_increase",
+      "materials_preserved", "material_pbr_preserved", "material_assignments_preserved",
+      "uv_bindings_preserved", "image_links_preserved", "images_preserved",
+      "triangle_reduction", "no_part_increase",
       "geometry_changed", "not_duplicate_of_base_glb", "bounds_within_tolerance",
-      "geometry_matches_derive", "surface_error_within_tolerance", "alignment", "coverage",
+      "geometry_matches_derive", "surface_error_within_tolerance", "alignment", "part_coverage",
       "complexity"].every((key) => checks[key] === true) &&
-    (chainOk === null || chainOk === true);
+    (params.kind === "lod" ? chainOk === true : chainOk === null) &&
+    (params.kind === "collision" ? collisionHitChecks === true : collisionHitChecks === null);
   if (failures.length > 0 || !checks.all_ok) {
     return failure(failures.length > 0 ? failures[0].code : "INVALID_DERIVATION",
       failures.length > 0 ? failures[0].message : "artifact failed verification",
@@ -2197,6 +3652,7 @@ async function runVerify(raw) {
       diagonal_m: source.diagonal_m,
       parts: source.parts.length,
       materials: source.materials,
+      materials_detail: source.materials_detail,
       images: source.images,
       fingerprint: source.fingerprint,
     },
@@ -2212,6 +3668,7 @@ async function runVerify(raw) {
       surface_area_m2: actual.surface_area_m2,
       degenerate_triangles: actual.degenerate_triangles,
       materials: actual.materials,
+      materials_detail: actual.materials_detail,
       images: actual.images,
       fingerprint: actual.fingerprint,
     },
@@ -2227,35 +3684,59 @@ async function runVerify(raw) {
         max_global_delta_m: globalBoundsDelta,
         max_part_delta_m: maxPartBoundsDelta,
         max_delta_m: maxBoundsDelta,
-        error_ratio: clean(maxBoundsDelta / diagonal),
+        error_ratio: clean(globalBoundsDelta / diagonal),
+        max_part_error_ratio: clean(maxPartOwnBoundsRatio),
         tolerance_ratio: expected.parameters.max_bounds_error_ratio,
         tolerance_m: clean(boundsToleranceM),
+        own_part_tolerances_enforced: true,
+        scene_within_tolerance: sceneBoundsWithin,
+        parts_within_tolerance: partsOwnBoundsOk,
         within_tolerance: boundsOk,
       },
       surface: {
         source: "expected_derived_measurement_bound_to_geometry_fingerprint",
         method: expected.measurements.surface.method,
+        sample_method: expected.measurements.surface.sample_method,
+        includes_triangle_interiors: expected.measurements.surface.includes_triangle_interiors,
+        barycentric_interior_samples_per_triangle: expected.measurements.surface.barycentric_interior_samples_per_triangle,
+        directions: expected.measurements.surface.directions,
+        sample_count: expected.measurements.surface.sample_count,
+        vertex_samples: expected.measurements.surface.vertex_samples,
+        interior_samples: expected.measurements.surface.interior_samples,
         max_error_m: expected.measurements.surface.max_error_m,
         rms_error_m: expected.measurements.surface.rms_error_m,
         error_ratio: expected.measurements.surface.error_ratio,
+        max_part_error_ratio: clean(maxExpectedPartSurfaceRatio),
         tolerance_ratio: expected.parameters.max_surface_error_ratio,
         tolerance_m: clean(expected.parameters.max_surface_error_ratio * diagonal),
+        tolerance_basis: expected.measurements.surface.tolerance_basis,
+        own_part_tolerances_enforced: true,
+        diagonal_m: diagonal,
+        scene_within_tolerance: expected.measurements.surface.scene_within_tolerance === true,
+        parts_within_tolerance: partsExpectedSurfaceOk,
         within_tolerance: expectedSurfaceOk,
+        sampling_note: expected.measurements.surface.sampling_note,
+      },
+      collision_hit: collisionHitReport,
+      image_fidelity: imageFidelityReport(imagesPreserved),
+      material_readback: {
+        checked: true,
+        material_names_preserved: materialNamesPreserved,
+        material_pbr_preserved: materialPbrPreserved,
+        material_assignments_preserved: materialAssignmentPreserved,
+        uv_bindings_preserved: uvBindingsPreserved,
+        image_links_preserved: imageLinksPreserved,
+        issues: materialDetailCompare.issues,
       },
       readback: {
         matches_expected_geometry: fingerprintMatch,
         bounds_max_delta_vs_expected_m: readbackBoundsMaxDelta,
         bounds_tolerance_m: readbackBoundsToleranceM,
       },
-      chain: params.previous_triangles === null
-        ? null
-        : {
-          previous_triangles: params.previous_triangles,
-          artifact_triangles: actualTriangles,
-          decreasing: chainOk,
-        },
+      chain: chainReport,
     },
     part_mapping: expected.part_mapping,
+    collision_scope: params.kind === "collision" ? collisionScope() : null,
     checks: checks,
   };
 }

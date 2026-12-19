@@ -8,7 +8,9 @@
 # Python 3, compares decoded texture pixels, checks source preservation, and
 # exercises rejection of empty/zero-area shells, unchanged copies, same-bounds
 # same-count replaced geometry, misplaced tiny boxes, missing parts,
-# unsupported content, non-decreasing LOD chains and invalid parameters.
+# unsupported content, non-decreasing or missing LOD chains, per-part own-diagonal
+# bounds/surface limits, collision hole/solid ray controls and material/PBR/UV
+# readback tamper candidates.
 #
 # Environment:
 #   BK_BA          path to the pinned Baku 0.7.5 ba executable
@@ -744,6 +746,7 @@ jq -e --arg sha "$BASE_SHA" --argjson bytes "$BASE_BYTES" '
   .parameters.ratio == 0.5 and .parameters.min_part_triangles == 16 and
   .parameters.preserve_boundaries == true and .parameters.preserve_sharp == true and
   .parameters.preserve_uv_seams == true and .parameters.weld_duplicate_vertices == true and
+  .parameters.max_collision_hit_mismatch_ratio == 0.05 and
   .parameters.units == "meters" and .parameters.axes == {up:"Z",width:"X",front:"-Y"} and
   .tool_versions.script == "baku-kit/optimize/1" and
   .tool_versions.baku.version == "0.7.5" and .tool_versions.baku.commit == "9664773" and
@@ -763,11 +766,42 @@ jq -e --arg sha "$BASE_SHA" --argjson bytes "$BASE_BYTES" '
     .source_triangles == 2048 and .output_triangles == 1024 and .welded_vertices == 3007) and
   .measurements.triangles.source == 2060 and .measurements.triangles.artifact == 1036 and
   .measurements.bounds.within_tolerance == true and
+  .measurements.bounds.own_part_tolerances_enforced == true and
+  .measurements.bounds.max_part_error_ratio <= 0.02 and
   .measurements.surface.within_tolerance == true and
+  .measurements.surface.method == "bidirectional_surface_samples_to_surface" and
+  .measurements.surface.includes_triangle_interiors == true and
+  .measurements.surface.barycentric_interior_samples_per_triangle == 4 and
   .measurements.surface.max_error_m > 0 and .measurements.surface.rms_error_m > 0 and
-  .checks.all_ok == true and
-  .source.images == [{"name":"tex","size":[8,8],"packed":true}] and
-  .artifact.images == [{"name":"tex","size":[8,8],"packed":true}]
+  .measurements.surface.rms_error_m <= .measurements.surface.max_error_m and
+  .measurements.surface.own_part_tolerances_enforced == true and
+  .measurements.surface.directions.source_to_artifact.samples == 12360 and
+  .measurements.surface.directions.source_to_artifact.vertex_samples == 4120 and
+  .measurements.surface.directions.source_to_artifact.interior_samples == 8240 and
+  .measurements.surface.directions.artifact_to_source.samples == 4745 and
+  .measurements.surface.directions.artifact_to_source.vertex_samples == 601 and
+  .measurements.surface.directions.artifact_to_source.interior_samples == 4144 and
+  .measurements.surface.sample_count == 17105 and
+  .measurements.surface.directions.source_to_artifact.max_error_m > 0 and
+  .measurements.surface.directions.artifact_to_source.max_error_m > 0 and
+  .measurements.collision_hit == null and
+  .measurements.image_fidelity.inventory_checked == true and
+  .measurements.image_fidelity.decoded_pixels_checked == false and
+  .measurements.image_fidelity.decoded_pixels_verified == false and
+  .measurements.image_fidelity.decoded_pixels_status == "not_verified_by_script" and
+  .measurements.material_readback.material_pbr_preserved == true and
+  .measurements.material_readback.uv_bindings_preserved == true and
+  .checks.part_coverage == true and .checks.material_pbr_preserved == true and
+  .checks.material_assignments_preserved == true and .checks.uv_bindings_preserved == true and
+  .checks.collision_hit_checks == null and .checks.all_ok == true and
+  (.source.materials_detail | map(.name)) == ["BracketMetal","ShellPaint"] and
+  (.source.materials_detail[] | select(.name == "BracketMetal") | .pbr.metallic > 0.79) and
+  (.source.materials_detail[] | select(.name == "ShellPaint") | .image_links == [{"channel":"Base Color","image":"tex","node":"Image Texture"}]) and
+  (.source.parts[] | select(.id == "shell") | .material_assignment_fingerprint | length > 0) and
+  (.source.parts[] | select(.id == "shell") | .uv_bindings[0].name == "UVMap") and
+  (.source.parts[] | select(.id == "shell") | .uv_bindings[0].fingerprint | length > 0) and
+  .source.images == [{"name":"tex","size":[8,8],"packed":true,"colorspace":"sRGB"}] and
+  .artifact.images == [{"name":"tex","size":[8,8],"packed":true,"colorspace":"sRGB"}]
 ' "$WORK/reports/lod1.derive.json" >/dev/null || fail "lod1 derive report fields wrong"
 jq -e '
   .kind == "lod" and .level == 2 and .artifact.triangles == 524 and
@@ -779,8 +813,25 @@ jq -e '
   .kind == "collision" and .level == null and .artifact.triangles == 422 and
   (.part_mapping[] | select(.source_id == "shell") | .output_triangles == 410 and .policy == "decimated") and
   (.part_mapping[] | select(.source_id == "bracket") | .output_triangles == 12) and
-  .checks.all_ok == true and .checks.alignment == true and .checks.coverage == true and
-  .checks.complexity == true and .checks.not_duplicate_of_base_glb == true
+  .checks.all_ok == true and .checks.alignment == true and .checks.part_coverage == true and
+  .checks.collision_hit_checks == true and
+  .checks.complexity == true and .checks.not_duplicate_of_base_glb == true and
+  .collision_scope.promise == "static_simplified_triangle_mesh" and
+  .collision_scope.solid_body == false and .collision_scope.watertight_required == false and
+  .collision_scope.convex_required == false and .collision_scope.rigid_body_physics == false and
+  .measurements.collision_hit.method == "axis_ray_triangle_hit_comparison" and
+  .measurements.collision_hit.passed == true and
+  .measurements.collision_hit.grid_resolution == 20 and .measurements.collision_hit.axes == ["X","Y","Z"] and
+  .measurements.collision_hit.totals.rays == 2400 and
+  .measurements.collision_hit.totals.hole_rays > 0 and
+  .measurements.collision_hit.totals.solid_rays > 0 and
+  .measurements.collision_hit.mismatch_ratio <= 0.05 and
+  (.measurements.collision_hit.parts | map(.source_id) | sort) == ["bracket","shell"] and
+  (.measurements.collision_hit.parts[] | select(.source_id == "bracket") |
+    .solid_rays == 1200 and .hole_rays == 0 and .solid_misses == 0 and .hole_false_hits == 0) and
+  (.measurements.collision_hit.parts[] | select(.source_id == "shell") |
+    .solid_rays > 0 and .hole_rays > 0 and .passed == true and
+    (.source_occupancy_fingerprint | length) > 0 and (.artifact_occupancy_fingerprint | length) > 0)
 ' "$WORK/reports/collision.derive.json" >/dev/null || fail "collision derive report fields wrong"
 
 # ---------------------------------------------------------------------------
@@ -835,16 +886,35 @@ verify_artifact collision collision null
 
 jq -e '.schema == "bk.optimize.verify/1" and .ok == true and .read_only == true and .changed == false and
   .kind == "lod" and .level == 1 and .checks.all_ok == true and
+  .checks.chain_decreasing == true and .checks.part_coverage == true and
+  .checks.collision_hit_checks == null and
+  .checks.material_pbr_preserved == true and .checks.material_assignments_preserved == true and
+  .checks.uv_bindings_preserved == true and .checks.image_links_preserved == true and
   .measurements.triangles.artifact == 1036 and .measurements.bounds.within_tolerance == true and
+  .measurements.bounds.own_part_tolerances_enforced == true and
   .measurements.readback.matches_expected_geometry == true and
-  .measurements.surface.within_tolerance == true and .tool_versions.baku.version == "0.7.5"
+  .measurements.surface.within_tolerance == true and
+  .measurements.surface.method == "bidirectional_surface_samples_to_surface" and
+  .measurements.surface.includes_triangle_interiors == true and
+  .measurements.surface.directions.artifact_to_source.max_error_m > 0 and
+  .measurements.chain == {baseline_triangles:2060,previous_triangles:2060,
+    previous_source:"expected_source_baseline",artifact_triangles:1036,decreasing:true} and
+  .measurements.image_fidelity.decoded_pixels_verified == false and
+  .measurements.material_readback.checked == true and
+  .measurements.collision_hit == null and .collision_scope == null and
+  .tool_versions.baku.version == "0.7.5"
   ' "$WORK/reports/lod1.verify.json" >/dev/null || fail "lod1 verify report wrong"
 jq -e '.checks.chain_decreasing == true and .measurements.chain.previous_triangles == 1036 and
+  .measurements.chain.baseline_triangles == 2060 and
+  .measurements.chain.previous_source == "caller_supplied_real_previous_artifact" and
   .measurements.chain.artifact_triangles == 524 and .measurements.chain.decreasing == true and
   .measurements.bounds.within_tolerance == true and .checks.all_ok == true
   ' "$WORK/reports/lod2.verify.json" >/dev/null || fail "lod2 chain verify report wrong"
 jq -e '.kind == "collision" and .level == null and .checks.chain_decreasing == null and
-  .measurements.chain == null and .checks.alignment == true and .checks.coverage == true and
+  .measurements.chain == null and .checks.alignment == true and .checks.part_coverage == true and
+  .checks.collision_hit_checks == true and .measurements.collision_hit.actual_occupancy_match == true and
+  .measurements.collision_hit.passed == true and
+  .collision_scope.promise == "static_simplified_triangle_mesh" and
   .checks.complexity == true and .checks.not_duplicate_of_base_glb == true
   ' "$WORK/reports/collision.verify.json" >/dev/null || fail "collision verify report wrong"
 
@@ -885,6 +955,8 @@ expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:
 expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,weld_duplicate_vertices:1}')" "non-boolean weld"
 expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,max_bounds_error_ratio:0}')" "zero bounds ratio"
 expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,max_surface_error_ratio:1.1}')" "surface ratio above one"
+expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"collision",ratio:0.5,parent:$p,max_collision_hit_mismatch_ratio:-0.1}')" "negative collision hit mismatch ratio"
+expect_derive_fail INVALID_OPTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"collision",ratio:0.5,parent:$p,max_collision_hit_mismatch_ratio:1.1}')" "collision hit mismatch ratio above one"
 expect_derive_fail BOUNDS_MISALIGNED "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,max_bounds_error_ratio:0.00001}')" "bounds tolerance exceeded"
 expect_derive_fail SURFACE_ERROR_EXCEEDED "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,max_surface_error_ratio:0.0001}')" "surface tolerance exceeded"
 expect_derive_fail NO_REDUCTION "$(jq -cn --argjson p "$BASE_PARENT" '{action:"derive",kind:"lod",ratio:0.5,level:1,parent:$p,weld_duplicate_vertices:false}')" "constraints block reduction"
@@ -1052,14 +1124,94 @@ verify_candidate() {
   assert_same_json "$WORK/reports/neg_${label}.probe_before.json" "$WORK/reports/neg_${label}.probe_after.json" "verify $label read-only"
   shutdown_session "$session"
 }
+# Readback tamper tests on the original lod1.glb artifact, with recomputed digest
+# and the untouched original derive result as expected.
+cat > "$WORK/mutate_glb.py" <<'PY'
+import json
+import struct
+import sys
+
+mode, src, dst = sys.argv[1:4]
+blob = open(src, "rb").read()
+magic, version, total = struct.unpack_from("<III", blob, 0)
+assert magic == 0x46546C67 and version == 2 and total == len(blob)
+off = 12
+chunks = []
+while off < len(blob):
+    length, ctype = struct.unpack_from("<II", blob, off)
+    data = blob[off + 8: off + 8 + length]
+    chunks.append((ctype, data))
+    off += 8 + length
+assert len(chunks) == 2 and chunks[0][0] == 0x4E4F534A and chunks[1][0] == 0x004E4942
+doc = json.loads(chunks[0][1])
+binary = bytearray(chunks[1][1])
+materials = doc.get("materials", [])
+names = [m.get("name") for m in materials]
+assert "BracketMetal" in names and "ShellPaint" in names, names
+metal_idx = names.index("BracketMetal")
+shell_idx = names.index("ShellPaint")
+
+if mode == "metallic0":
+    pbr = materials[metal_idx].setdefault("pbrMetallicRoughness", {})
+    assert float(pbr.get("metallicFactor", 1.0)) > 0.5, pbr
+    pbr["metallicFactor"] = 0.0
+elif mode == "uv_flat":
+    targets = []
+    for mesh in doc.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            if prim.get("material") == shell_idx and "TEXCOORD_0" in prim.get("attributes", {}):
+                targets.append(prim["attributes"]["TEXCOORD_0"])
+    assert targets, "no ShellPaint TEXCOORD_0 primitive found"
+    for acc_idx in targets:
+        acc = doc["accessors"][acc_idx]
+        assert acc["componentType"] == 5126 and acc["type"] == "VEC2", acc
+        bv = doc["bufferViews"][acc["bufferView"]]
+        stride = bv.get("byteStride", 8)
+        start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        for i in range(acc["count"]):
+            base = start + i * stride
+            struct.pack_into("<ff", binary, base, 0.5, 0.5)
+elif mode == "material_swap":
+    swapped = 0
+    for mesh in doc.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            if prim.get("material") == shell_idx:
+                prim["material"] = metal_idx
+                swapped += 1
+            elif prim.get("material") == metal_idx:
+                prim["material"] = shell_idx
+                swapped += 1
+    assert swapped >= 2, swapped
+else:
+    raise AssertionError(mode)
+
+json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+json_bytes += b" " * ((4 - len(json_bytes) % 4) % 4)
+bin_bytes = bytes(binary)
+bin_bytes += b"\x00" * ((4 - len(bin_bytes) % 4) % 4)
+body = (
+    struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes +
+    struct.pack("<II", len(bin_bytes), 0x004E4942) + bin_bytes
+)
+open(dst, "wb").write(struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body)
+PY
+python3 "$WORK/mutate_glb.py" metallic0 "$WORK/out/lod1.glb" "$WORK/candidates/lod1_metallic0.glb"
+python3 "$WORK/mutate_glb.py" uv_flat "$WORK/out/lod1.glb" "$WORK/candidates/lod1_uv_flat.glb"
+python3 "$WORK/mutate_glb.py" material_swap "$WORK/out/lod1.glb" "$WORK/candidates/lod1_material_swap.glb"
+
 verify_candidate base_metadata "$WORK/candidates/base_metadata.glb" lod "$WORK/reports/lod1.derive.json" null GEOMETRY_MISMATCH
 verify_candidate missing "$WORK/candidates/missing.glb" lod "$WORK/reports/lod1.derive.json" null PART_MAPPING_MISMATCH
 verify_candidate misplaced "$WORK/candidates/misplaced.glb" collision "$WORK/reports/collision.derive.json" null BOUNDS_MISALIGNED
 verify_candidate alien "$WORK/candidates/alien.glb" lod "$WORK/reports/lod1.derive.json" null GEOMETRY_MISMATCH
 verify_candidate zero "$WORK/candidates/zero.glb" lod "$WORK/reports/lod1.derive.json" null EMPTY_MESH
 verify_candidate unsupported "$WORK/candidates/unsupported.glb" lod "$WORK/reports/lod1.derive.json" null UNSUPPORTED_CONTENT
+verify_candidate metallic0 "$WORK/candidates/lod1_metallic0.glb" lod "$WORK/reports/lod1.derive.json" null MATERIAL_PBR_MISMATCH
+verify_candidate uv_flat "$WORK/candidates/lod1_uv_flat.glb" lod "$WORK/reports/lod1.derive.json" null UV_BINDING_MISMATCH
+verify_candidate material_swap "$WORK/candidates/lod1_material_swap.glb" lod "$WORK/reports/lod1.derive.json" null MATERIAL_ASSIGNMENT_MISMATCH
 LOD2_TRIANGLES=$(jq -r '.artifact.triangles' "$WORK/reports/lod2.derive.json")
 verify_candidate chain_bad "$WORK/out/lod2.glb" lod "$WORK/reports/lod2.derive.json" "$LOD2_TRIANGLES" CHAIN_NOT_DECREASING
+verify_candidate chain_missing_previous "$WORK/out/lod2.glb" lod "$WORK/reports/lod2.derive.json" null MISSING_PREVIOUS_LOD
+verify_candidate chain_baseline_previous "$WORK/out/lod2.glb" lod "$WORK/reports/lod2.derive.json" 2060 CHAIN_NOT_DECREASING
 
 # Alien replacement keeps bounds and triangle count but fails geometry fingerprint.
 jq -e '
@@ -1075,6 +1227,24 @@ jq -e '
 jq -e '.error.code == "EMPTY_MESH"' "$WORK/reports/neg_zero.verify.json" >/dev/null \
   || fail "zero-area shell did not report EMPTY_MESH"
 
+jq -e '.error.details.checks.geometry_matches_derive == true and
+  .error.details.checks.material_pbr_preserved == false and
+  .error.details.checks.materials_preserved == false and
+  .error.details.checks.all_ok == false and
+  ((.error.details.failures | map(.code) | index("MATERIAL_PBR_MISMATCH")) != null)
+  ' "$WORK/reports/neg_metallic0.verify.json" >/dev/null || fail "metallicFactor tamper was not caught by PBR readback"
+jq -e '.error.details.checks.geometry_matches_derive == true and
+  .error.details.checks.uv_bindings_preserved == false and
+  .error.details.checks.materials_preserved == false and
+  .error.details.checks.all_ok == false and
+  ((.error.details.failures | map(.code) | index("UV_BINDING_MISMATCH")) != null)
+  ' "$WORK/reports/neg_uv_flat.verify.json" >/dev/null || fail "flattened UV tamper was not caught by UV binding readback"
+jq -e '.error.details.checks.geometry_matches_derive == true and
+  .error.details.checks.material_assignments_preserved == false and
+  .error.details.checks.materials_preserved == false and
+  .error.details.checks.all_ok == false and
+  ((.error.details.failures | map(.code) | index("MATERIAL_ASSIGNMENT_MISMATCH")) != null)
+  ' "$WORK/reports/neg_material_swap.verify.json" >/dev/null || fail "material assignment swap was not caught by material assignment readback"
 # Verify rejects a mutated expected object rather than trusting forged evidence.
 start_session forged_expected
 FORGE_SESSION="$LAST_SESSION"
@@ -1088,6 +1258,265 @@ run_opt "$FORGE_SESSION" "$FORGE_PARAMS" "$WORK/reports/forged.verify.json"
 jq -e '.ok == false and .changed == false and .error.code == "INVALID_EXPECTED"' \
   "$WORK/reports/forged.verify.json" >/dev/null || fail "forged expected was not rejected"
 shutdown_session "$FORGE_SESSION"
+
+# ---------------------------------------------------------------------------
+# 5b. Torus + unrelated plate: per-part own-diagonal tolerances, ray hit controls,
+#     and sealed-hole rejection.
+# ---------------------------------------------------------------------------
+log "5b. Torus + plate per-part tolerance, collision hit controls and sealed-hole rejection"
+mkdir -p "$WORK/torus_src"
+cat > "$WORK/torus_setup.js" <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 1.0;
+const R = 0.05, r = 0.012, z0 = 0.03;
+const N = 32, M = 12;
+const verts = [], faces = [];
+for (let i = 0; i < N; i++) {
+  const th = 2 * Math.PI * i / N;
+  for (let j = 0; j < M; j++) {
+    const ph = 2 * Math.PI * j / M;
+    const rr = R + r * Math.cos(ph);
+    verts.push([rr * Math.cos(th), rr * Math.sin(th), z0 + r * Math.sin(ph)]);
+  }
+}
+const idx = (i, j) => ((i % N) * M) + (j % M);
+for (let i = 0; i < N; i++) {
+  for (let j = 0; j < M; j++) faces.push([idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1)]);
+}
+const ringMesh = D.meshes.new("RingMesh");
+ringMesh.from_pydata(verts, [], faces);
+ringMesh.update();
+const ring = D.objects.new("Ring", ringMesh);
+C.scene.collection.objects.link(ring);
+ring["bk_id"] = "ring";
+ring["bk_label"] = "Ring";
+const ringMat = D.materials.new("RingMat");
+ringMat.use_nodes = true;
+ringMesh.materials.append(ringMat);
+if (params.with_plate) {
+  const plateMesh = D.meshes.new("PlateMesh");
+  plateMesh.from_pydata(
+    [[-1,-1,-0.1],[1,-1,-0.1],[1,1,-0.1],[-1,1,-0.1],[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]],
+    [],
+    [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+  );
+  plateMesh.update();
+  const plate = D.objects.new("Plate", plateMesh);
+  C.scene.collection.objects.link(plate);
+  plate["bk_id"] = "plate";
+  plate["bk_label"] = "Base Plate";
+  const plateMat = D.materials.new("PlateMat");
+  plateMat.use_nodes = true;
+  plateMesh.materials.append(plateMat);
+}
+C.view_layer.update();
+return { ok: true, with_plate: !!params.with_plate };
+JS
+for torus_kind in torus torus_plate; do
+  start_session "torus_build_${torus_kind}"
+  with_plate=false
+  [[ "$torus_kind" == "torus_plate" ]] && with_plate=true
+  run_path "$LAST_SESSION" "$WORK/torus_setup.js" "$(jq -cn --argjson wp "$with_plate" '{with_plate:$wp}')" \
+    "$WORK/reports/torus_${torus_kind}.setup.json"
+  ba --session "$LAST_SESSION" session.save --path "$WORK/work/torus_${torus_kind}.blend" >/dev/null
+  shutdown_session "$LAST_SESSION"
+  mkdir -p "$WORK/work/torus_${torus_kind}_export"
+  cp "$WORK/work/torus_${torus_kind}.blend" "$WORK/work/torus_${torus_kind}_export/source.blend"
+  start_session "torus_export_${torus_kind}"
+  ba --session "$LAST_SESSION" session.open --path "$WORK/work/torus_${torus_kind}_export/source.blend" >/dev/null
+  run_glb "$LAST_SESSION" "$(jq -cn --arg path "$WORK/torus_src/torus_${torus_kind}.glb" '{action:"export",path:$path}')" \
+    "$WORK/reports/torus_${torus_kind}.export.json"
+  shutdown_session "$LAST_SESSION"
+  [[ -s "$WORK/torus_src/torus_${torus_kind}.glb" ]] || fail "torus fixture $torus_kind was not exported"
+done
+TORUS_SRC_HASH=$(tree_hash "$WORK/torus_src")
+
+derive_torus_case() {
+  local label="$1" src_kind="$2" ratio="$3" extras="$4" expect="$5" expected_code="${6:-}"
+  log "5b. Derive $label ($src_kind collision ratio=$ratio) expect=$expect"
+  local src="$WORK/torus_src/torus_${src_kind}.glb"
+  local sha bytes
+  sha=$(sha_of "$src")
+  bytes=$(stat -c%s "$src")
+  start_session "toronderive_${label}"
+  local session="$LAST_SESSION"
+  open_glb_copy "$session" "$src" "$WORK/work/${label}.blend" "$label"
+  run_probe "$session" "$WORK/reports/${label}.derive_probe_before.json"
+  local params
+  params=$(jq -cn --argjson ratio "$ratio" --arg sha "$sha" --argjson bytes "$bytes" \
+    --arg path "$src" --argjson extra "$extras" \
+    '{action:"derive",kind:"collision",ratio:$ratio,parent:{sha256:$sha,bytes:$bytes,path:$path}} + $extra')
+  run_opt "$session" "$params" "$WORK/reports/${label}.derive.json"
+  if [[ "$expect" == "ok" ]]; then
+    jq -e '.ok == true and .changed == true and .reduced == true and
+      .kind == "collision" and .level == null and
+      .checks.all_ok == true and .checks.collision_hit_checks == true and
+      .checks.part_coverage == true and
+      .measurements.collision_hit.passed == true and
+      .measurements.collision_hit.totals.hole_rays > 0 and
+      .measurements.collision_hit.totals.solid_rays > 0 and
+      .measurements.image_fidelity.decoded_pixels_verified == false
+      ' "$WORK/reports/${label}.derive.json" >/dev/null \
+      || { cat "$WORK/reports/${label}.derive.json" >&2; fail "torus derive $label success report wrong"; }
+    run_probe "$session" "$WORK/reports/${label}.derive_probe_after.json"
+    run_glb "$session" "$(jq -cn --arg path "$WORK/out/${label}.glb" '{action:"export",path:$path}')" \
+      "$WORK/reports/${label}.export.json"
+    [[ -s "$WORK/out/${label}.glb" ]] || fail "torus derive $label did not export GLB"
+  else
+    jq -e --arg code "$expected_code" '
+      .ok == false and .changed == false and .error.code == $code and
+      (.error.message | type) == "string" and (.error.message | length) > 0
+      ' "$WORK/reports/${label}.derive.json" >/dev/null \
+      || { echo "expected $expected_code for $label" >&2; cat "$WORK/reports/${label}.derive.json" >&2; fail "torus derive failure $label wrong"; }
+    run_probe "$session" "$WORK/reports/${label}.derive_probe_after.json"
+    assert_same_json "$WORK/reports/${label}.derive_probe_before.json" \
+      "$WORK/reports/${label}.derive_probe_after.json" "torus derive failure rollback $label"
+  fi
+  shutdown_session "$session"
+}
+
+TORUS_PRESERVE=$(jq -cn '{preserve_sharp:false,preserve_uv_seams:false,preserve_boundaries:true}')
+TORUS_LOOSE=$(jq -cn --argjson base "$TORUS_PRESERVE" '$base + {max_bounds_error_ratio:1.0,max_surface_error_ratio:1.0}')
+derive_torus_case torus_005 torus 0.05 "$TORUS_PRESERVE" fail SURFACE_ERROR_EXCEEDED
+derive_torus_case torus_plate_005 torus_plate 0.05 "$TORUS_PRESERVE" fail SURFACE_ERROR_EXCEEDED
+derive_torus_case torus_0025 torus 0.025 "$TORUS_PRESERVE" fail BOUNDS_MISALIGNED
+derive_torus_case torus_plate_0025 torus_plate 0.025 "$TORUS_PRESERVE" fail BOUNDS_MISALIGNED
+derive_torus_case torus_020 torus 0.20 "$TORUS_PRESERVE" ok
+derive_torus_case torus_plate_020 torus_plate 0.20 "$TORUS_PRESERVE" ok
+derive_torus_case torus_plate_005_loose torus_plate 0.05 "$TORUS_LOOSE" fail COLLISION_HIT_CHECK_FAILED
+
+# The plate must not relax the torus's own diagonal-derived tolerances.
+jq -e '
+  .error.details.parts_within_tolerance == false and
+  (.error.details.failing_parts | map(.source_id)) == ["ring"] and
+  (.error.details.failing_parts[0] |
+    .surface_error_m > .surface_tolerance_m and
+    .surface_error_ratio > 0.05 and
+    .diagonal_m > 0.176 and .diagonal_m < 0.178 and
+    .surface_tolerance_m > 0.0088 and .surface_tolerance_m < 0.0089)
+' "$WORK/reports/torus_005.derive.json" >/dev/null || fail "torus-only surface failure details wrong"
+jq -e '
+  .error.details.parts_within_tolerance == false and
+  (.error.details.failing_parts | map(.source_id)) == ["ring"] and
+  (.error.details.failing_parts[0] |
+    .surface_error_m > .surface_tolerance_m and
+    .surface_error_ratio > 0.05 and
+    .diagonal_m > 0.176 and .diagonal_m < 0.178 and
+    .surface_tolerance_m > 0.0088 and .surface_tolerance_m < 0.0089)
+' "$WORK/reports/torus_plate_005.derive.json" >/dev/null || fail "torus+plate surface failure did not keep ring own tolerance"
+jq -e '
+  .error.details.parts_within_tolerance == false and
+  (.error.details.failing_parts | map(.source_id)) == ["ring"] and
+  (.error.details.failing_parts[0] |
+    .bounds_delta_m > .bounds_tolerance_m and
+    .bounds_error_ratio > 0.02 and
+    .diagonal_m > 0.176 and .diagonal_m < 0.178 and
+    .bounds_tolerance_m > 0.0035 and .bounds_tolerance_m < 0.0036)
+' "$WORK/reports/torus_0025.derive.json" >/dev/null || fail "torus-only bounds failure details wrong"
+jq -e '
+  .error.details.parts_within_tolerance == false and
+  (.error.details.failing_parts | map(.source_id)) == ["ring"] and
+  (.error.details.failing_parts[0] |
+    .bounds_delta_m > .bounds_tolerance_m and
+    .bounds_error_ratio > 0.02 and
+    .diagonal_m > 0.176 and .diagonal_m < 0.178 and
+    .bounds_tolerance_m > 0.0035 and .bounds_tolerance_m < 0.0036)
+' "$WORK/reports/torus_plate_0025.derive.json" >/dev/null || fail "torus+plate bounds failure did not keep ring own tolerance"
+[ "$(jq -r '.error.details.failing_parts[] | select(.source_id == "ring") | .surface_tolerance_m' "$WORK/reports/torus_005.derive.json")" = \
+  "$(jq -r '.error.details.failing_parts[] | select(.source_id == "ring") | .surface_tolerance_m' "$WORK/reports/torus_plate_005.derive.json")" ] \
+  || fail "unrelated plate changed the torus surface tolerance"
+[ "$(jq -r '.error.details.failing_parts[] | select(.source_id == "ring") | .bounds_tolerance_m' "$WORK/reports/torus_0025.derive.json")" = \
+  "$(jq -r '.error.details.failing_parts[] | select(.source_id == "ring") | .bounds_tolerance_m' "$WORK/reports/torus_plate_0025.derive.json")" ] \
+  || fail "unrelated plate changed the torus bounds tolerance"
+
+jq -e '
+  .ok == true and .artifact.triangles == 154 and
+  .collision_scope.promise == "static_simplified_triangle_mesh" and
+  .collision_scope.solid_body == false and .collision_scope.watertight_required == false and
+  (.part_mapping[] | select(.source_id == "ring") |
+    .bounds_tolerance_m > 0.0035 and .bounds_tolerance_m < 0.0036 and
+    .surface_tolerance_m > 0.0088 and .surface_tolerance_m < 0.0089 and
+    .bounds_within_tolerance == true and .surface_within_tolerance == true and
+    .surface_samples.includes_triangle_interiors == true)
+  ' "$WORK/reports/torus_020.derive.json" >/dev/null || fail "torus-only ratio 0.20 report wrong"
+jq -e '
+  .ok == true and .artifact.triangles == 166 and
+  .collision_scope.promise == "static_simplified_triangle_mesh" and
+  .collision_scope.solid_body == false and .collision_scope.watertight_required == false and
+  .collision_scope.convex_required == false and .collision_scope.rigid_body_physics == false and
+  .measurements.collision_hit.passed == true and
+  .measurements.collision_hit.totals.rays == 2400 and
+  .measurements.collision_hit.mismatch_ratio <= 0.05 and
+  (.measurements.collision_hit.parts[] | select(.source_id == "ring") |
+    .hole_rays > 0 and .solid_rays > 0 and .hole_false_hits >= 0 and .solid_misses >= 0 and
+    .passed == true and (.source_occupancy_fingerprint | length) > 0 and
+    (.artifact_occupancy_fingerprint | length) > 0) and
+  (.measurements.collision_hit.parts[] | select(.source_id == "plate") |
+    .solid_rays == 1200 and .hole_rays == 0 and .solid_misses == 0 and
+    .hole_false_hits == 0 and .passed == true) and
+  (.part_mapping[] | select(.source_id == "ring") |
+    .bounds_tolerance_m > 0.0035 and .bounds_tolerance_m < 0.0036 and
+    .surface_tolerance_m > 0.0088 and .surface_tolerance_m < 0.0089 and
+    .bounds_within_tolerance == true and .surface_within_tolerance == true) and
+  (.part_mapping[] | select(.source_id == "plate") |
+    .bounds_tolerance_m > 0.0566 and .bounds_error_ratio <= 0.02 and
+    .output_triangles == 12 and .policy == "preserved_minimal") and
+  .measurements.bounds.max_part_error_ratio <= 0.02 and
+  .measurements.surface.max_part_error_ratio <= 0.05 and
+  .measurements.surface.includes_triangle_interiors == true and
+  .measurements.surface.directions.source_to_artifact.interior_samples > 0 and
+  .measurements.surface.directions.artifact_to_source.interior_samples > 0
+  ' "$WORK/reports/torus_plate_020.derive.json" >/dev/null || fail "torus+plate ratio 0.20 report wrong"
+jq -e '
+  .ok == false and .changed == false and .error.code == "COLLISION_HIT_CHECK_FAILED" and
+  .error.details.collision_hit.passed == false and
+  (.error.details.collision_hit.parts[] | select(.source_id == "ring") |
+    .passed == false and (.mismatch_ratio > 0.05 or .solid_miss_ratio > 0.05 or .hole_false_hit_ratio > 0.05))
+  ' "$WORK/reports/torus_plate_005_loose.derive.json" >/dev/null \
+  || fail "loose-tolerance 0.05 torus collision was not rejected by actual hit/miss check"
+
+verify_artifact torus_020 collision null
+verify_artifact torus_plate_020 collision null
+jq -e '
+  .ok == true and .checks.all_ok == true and .checks.collision_hit_checks == true and
+  .checks.part_coverage == true and
+  .measurements.collision_hit.passed == true and
+  .measurements.collision_hit.actual_occupancy_match == true and
+  .measurements.collision_hit.expected.totals.hole_rays > 0 and
+  .collision_scope.promise == "static_simplified_triangle_mesh" and
+  .measurements.image_fidelity.decoded_pixels_verified == false
+  ' "$WORK/reports/torus_plate_020.verify.json" >/dev/null || fail "torus+plate 0.20 verify report wrong"
+jq -e '
+  .ok == true and .checks.collision_hit_checks == true and
+  .measurements.collision_hit.actual_occupancy_match == true
+  ' "$WORK/reports/torus_020.verify.json" >/dev/null || fail "torus 0.20 verify report wrong"
+
+cat > "$WORK/candidates/sealed_hole.js" <<'JS'
+const ring = D.objects.get("Ring");
+const mat = D.materials.get("RingMat");
+const R = 0.062, zmin = 0.018, zmax = 0.042;
+const me = D.meshes.new("SealedRingBox");
+me.from_pydata(
+  [[-R,-R,zmin],[R,-R,zmin],[R,R,zmin],[-R,R,zmin],
+   [-R,-R,zmax],[R,-R,zmax],[R,R,zmax],[-R,R,zmax]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+me.update();
+if (mat) me.materials.append(mat);
+ring.data = me;
+C.view_layer.update();
+return { ok: true };
+JS
+make_candidate sealed_hole "$WORK/out/torus_plate_020.glb" "$WORK/candidates/sealed_hole.js"
+verify_candidate sealed_hole "$WORK/candidates/sealed_hole.glb" collision "$WORK/reports/torus_plate_020.derive.json" null COLLISION_HIT_MISMATCH
+jq -e '
+  any(.error.details.failures[]; .code == "COLLISION_HIT_MISMATCH" and .details.part == "ring" and
+    .details.expected_artifact_occupancy_fingerprint != .details.actual_occupancy_fingerprint) and
+  .error.details.checks.collision_hit_checks == false
+  ' "$WORK/reports/neg_sealed_hole.verify.json" >/dev/null \
+  || fail "wrongly sealed collision hole was not caught by occupancy fingerprint readback"
+[[ "$(tree_hash "$WORK/torus_src")" == "$TORUS_SRC_HASH" ]] || fail "torus fixture source files changed during derives"
 
 # ---------------------------------------------------------------------------
 # 6. Source preservation, raw parsed outputs, scripts/inspect.js and images.
@@ -1161,9 +1590,11 @@ expected = {
 }
 required_checks = [
     "supported_content", "non_empty", "part_mapping_complete", "hierarchy_preserved",
-    "materials_preserved", "images_preserved", "triangle_reduction", "no_part_increase",
+    "materials_preserved", "material_pbr_preserved", "material_assignments_preserved",
+    "uv_bindings_preserved", "image_links_preserved", "images_preserved",
+    "triangle_reduction", "no_part_increase",
     "bounds_within_tolerance", "surface_error_within_tolerance", "geometry_changed",
-    "alignment", "coverage", "complexity", "not_duplicate_of_base_glb", "all_ok",
+    "alignment", "part_coverage", "complexity", "not_duplicate_of_base_glb", "all_ok",
 ]
 
 for label, exp in expected.items():
@@ -1185,6 +1616,7 @@ for label, exp in expected.items():
     assert params["min_part_triangles"] == 16
     assert params["max_bounds_error_ratio"] == 0.02
     assert params["max_surface_error_ratio"] == 0.05
+    assert params["max_collision_hit_mismatch_ratio"] == 0.05
     assert params["units"] == "meters"
     assert params["axes"] == {"up": "Z", "width": "X", "front": "-Y"}
     assert derive["tool_versions"]["baku"] == {
@@ -1193,6 +1625,14 @@ for label, exp in expected.items():
     assert derive["tool_versions"]["blender"] == "5.3.0"
     assert derive["tool_versions"]["device"] == "CPU"
     assert all(derive["checks"].get(k) is True for k in required_checks), derive["checks"]
+    if exp["kind"] == "collision":
+        assert derive["checks"]["collision_hit_checks"] is True
+        assert derive["collision_scope"]["promise"] == "static_simplified_triangle_mesh"
+        assert derive["measurements"]["collision_hit"]["passed"] is True
+    else:
+        assert derive["checks"]["collision_hit_checks"] is None
+        assert derive["collision_scope"] is None
+        assert derive["measurements"]["collision_hit"] is None
     assert derive["source"]["triangles"] == 2060
     assert derive["artifact"]["triangles"] == exp["total"]
     assert derive["measurements"]["triangles"] == {
@@ -1203,16 +1643,42 @@ for label, exp in expected.items():
         "reduced": True,
     }
     assert derive["measurements"]["bounds"]["within_tolerance"] is True
-    assert derive["measurements"]["surface"]["within_tolerance"] is True
-    assert derive["measurements"]["surface"]["max_error_m"] > 0
-    assert derive["measurements"]["surface"]["rms_error_m"] > 0
-    assert derive["measurements"]["surface"]["rms_error_m"] <= derive["measurements"]["surface"]["max_error_m"]
-    assert derive["measurements"]["surface"]["method"] == "source_world_vertices_to_artifact_surface"
-    assert derive["measurements"]["surface"]["units"] == "meters"
-    assert derive["measurements"]["surface"]["vertex_samples"] == 4120
+    assert derive["measurements"]["bounds"]["own_part_tolerances_enforced"] is True
+    assert derive["measurements"]["bounds"]["max_part_error_ratio"] <= 0.02 + 1e-12
+    surf = derive["measurements"]["surface"]
+    assert surf["within_tolerance"] is True
+    assert surf["method"] == "bidirectional_surface_samples_to_surface"
+    assert surf["sample_method"] == "deterministic_vertices_plus_four_interior_barycentric_samples_per_triangle"
+    assert surf["includes_triangle_interiors"] is True
+    assert surf["barycentric_interior_samples_per_triangle"] == 4
+    assert surf["max_error_m"] > 0
+    assert surf["rms_error_m"] > 0
+    assert surf["rms_error_m"] <= surf["max_error_m"]
+    assert surf["units"] == "meters"
+    assert surf["own_part_tolerances_enforced"] is True
+    assert surf["max_part_error_ratio"] <= 0.05 + 1e-12
+    s2a = surf["directions"]["source_to_artifact"]
+    a2s = surf["directions"]["artifact_to_source"]
+    assert s2a["samples"] == derive["source"]["vertices"] + derive["source"]["triangles"] * 4
+    assert s2a["vertex_samples"] == derive["source"]["vertices"]
+    assert s2a["interior_samples"] == derive["source"]["triangles"] * 4
+    assert a2s["samples"] == derive["artifact"]["vertices"] + derive["artifact"]["triangles"] * 4
+    assert a2s["vertex_samples"] == derive["artifact"]["vertices"]
+    assert a2s["interior_samples"] == derive["artifact"]["triangles"] * 4
+    assert surf["sample_count"] == s2a["samples"] + a2s["samples"]
+    assert s2a["max_error_m"] > 0 and a2s["max_error_m"] > 0
+    assert close(surf["max_error_m"], max(s2a["max_error_m"], a2s["max_error_m"]), 1e-12)
     assert derive["measurements"]["parts"] == {
         "total": 3, "meshes": 2, "empties": 1, "reduced_meshes": 1, "preserved_meshes": 1,
     }
+    assert derive["measurements"]["image_fidelity"]["decoded_pixels_checked"] is False
+    assert derive["measurements"]["image_fidelity"]["decoded_pixels_verified"] is False
+    assert derive["measurements"]["image_fidelity"]["decoded_pixels_status"] == "not_verified_by_script"
+    assert derive["measurements"]["material_readback"]["checked"] is True
+    assert derive["measurements"]["material_readback"]["material_pbr_preserved"] is True
+    assert derive["measurements"]["material_readback"]["material_assignments_preserved"] is True
+    assert derive["measurements"]["material_readback"]["uv_bindings_preserved"] is True
+    assert derive["measurements"]["material_readback"]["image_links_preserved"] is True
     mapping = {item["source_id"]: item for item in derive["part_mapping"]}
     assert set(mapping) == {"asset-root", "bracket", "shell"}
     assert mapping["asset-root"]["policy"] == "preserved_empty"
@@ -1224,10 +1690,50 @@ for label, exp in expected.items():
     assert mapping["shell"]["welded_vertices"] == 3007
     assert mapping["shell"]["weld_before_vertices"] == 4096
     assert mapping["shell"]["weld_after_vertices"] == 1089
-    assert mapping["shell"]["bounds_delta_m"] <= derive["measurements"]["bounds"]["tolerance_m"]
-    assert mapping["shell"]["surface_error_m"] <= derive["measurements"]["surface"]["tolerance_m"]
-    assert derive["source"]["images"] == [{"name": "tex", "size": [8, 8], "packed": True}]
+    for item in mapping.values():
+        if item["source_type"] != "MESH":
+            continue
+        assert close(item["source_diagonal_m"], (
+            sum((item["bounds_before"]["max"][i] - item["bounds_before"]["min"][i]) ** 2 for i in range(3)) ** 0.5
+        ), 1e-9)
+        assert close(item["bounds_tolerance_m"], 0.02 * item["source_diagonal_m"], 1e-12)
+        assert item["bounds_delta_m"] <= item["bounds_tolerance_m"] + 1e-12
+        assert item["bounds_error_ratio"] <= 0.02 + 1e-12
+        assert item["bounds_within_tolerance"] is True
+        assert close(item["surface_tolerance_m"], 0.05 * item["source_diagonal_m"], 1e-12)
+        assert item["surface_error_m"] <= item["surface_tolerance_m"] + 1e-12
+        assert item["surface_error_ratio"] <= 0.05 + 1e-12
+        assert item["surface_within_tolerance"] is True
+        assert item["surface_samples"]["includes_triangle_interiors"] is True
+        assert item["surface_samples"]["source_to_artifact"]["max_error_m"] <= item["surface_error_m"] + 1e-12
+        assert item["surface_samples"]["artifact_to_source"]["max_error_m"] <= item["surface_error_m"] + 1e-12
+        assert close(item["surface_error_m"], max(
+            item["surface_samples"]["source_to_artifact"]["max_error_m"],
+            item["surface_samples"]["artifact_to_source"]["max_error_m"],
+        ), 1e-12)
+        assert item["material_slots_before"] == item["material_slots_after"]
+        assert item["uv_layers_before"] == item["uv_layers_after"]
+        assert len(item["uv_bindings_after"]) == len(item["uv_layers_after"])
+        assert all(layer["name"] == item["uv_layers_after"][i] and len(layer["fingerprint"]) > 0
+                   for i, layer in enumerate(item["uv_bindings_after"]))
+        assert len(item["material_assignment_fingerprint_after"]) > 0
+        assert item["material_face_counts_after"]
+    assert all(len(p["material_assignment_fingerprint"]) > 0 for p in derive["artifact"]["parts"] if p["type"] == "MESH")
+    assert derive["source"]["images"] == [{"name": "tex", "size": [8, 8], "packed": True, "colorspace": "sRGB"}]
     assert derive["artifact"]["images"] == derive["source"]["images"]
+    assert [m["name"] for m in derive["source"]["materials_detail"]] == ["BracketMetal", "ShellPaint"]
+    bracket_detail = next(m for m in derive["source"]["materials_detail"] if m["name"] == "BracketMetal")
+    shell_detail = next(m for m in derive["source"]["materials_detail"] if m["name"] == "ShellPaint")
+    assert close(bracket_detail["pbr"]["metallic"], 0.8, 1e-5)
+    assert close(bracket_detail["pbr"]["roughness"], 0.3, 1e-5)
+    assert shell_detail["image_links"] == [{"image": "tex", "channel": "Base Color", "node": "Image Texture"}]
+    assert close(shell_detail["pbr"]["roughness"], 0.55, 1e-5)
+    assert derive["artifact"]["materials_detail"] == derive["source"]["materials_detail"]
+    shell_source_part = next(p for p in derive["source"]["parts"] if p["id"] == "shell")
+    shell_artifact_part = next(p for p in derive["artifact"]["parts"] if p["id"] == "shell")
+    assert shell_source_part["uv_bindings"][0]["name"] == "UVMap"
+    assert len(shell_artifact_part["uv_bindings"][0]["fingerprint"]) > 0
+    assert shell_artifact_part["material_assignment_fingerprint"] != shell_source_part["material_assignment_fingerprint"]
 
     # Fresh output readback and inspect.js agreement.
     assert verify["schema"] == "bk.optimize.verify/1"
@@ -1240,20 +1746,68 @@ for label, exp in expected.items():
     assert all(verify["checks"].get(k) is True for k in required_checks), verify["checks"]
     assert verify["measurements"]["triangles"]["artifact"] == exp["total"]
     assert verify["measurements"]["bounds"]["within_tolerance"] is True
+    assert verify["measurements"]["bounds"]["own_part_tolerances_enforced"] is True
     assert verify["measurements"]["readback"]["matches_expected_geometry"] is True
     assert verify["measurements"]["readback"]["bounds_max_delta_vs_expected_m"] <= 1e-6
     assert verify["measurements"]["surface"]["within_tolerance"] is True
+    assert verify["measurements"]["surface"]["method"] == "bidirectional_surface_samples_to_surface"
+    assert verify["measurements"]["surface"]["includes_triangle_interiors"] is True
+    assert verify["measurements"]["surface"]["directions"] == derive["measurements"]["surface"]["directions"]
+    assert verify["measurements"]["image_fidelity"]["decoded_pixels_checked"] is False
+    assert verify["measurements"]["image_fidelity"]["decoded_pixels_verified"] is False
+    assert verify["measurements"]["material_readback"]["checked"] is True
+    assert verify["measurements"]["material_readback"]["material_pbr_preserved"] is True
+    assert verify["measurements"]["material_readback"]["material_assignments_preserved"] is True
+    assert verify["measurements"]["material_readback"]["uv_bindings_preserved"] is True
+    assert verify["artifact_scene"]["materials_detail"] == verify["source"]["materials_detail"]
+    assert verify["checks"]["material_pbr_preserved"] is True
+    assert verify["checks"]["material_assignments_preserved"] is True
+    assert verify["checks"]["uv_bindings_preserved"] is True
+    assert verify["checks"]["image_links_preserved"] is True
+    verify_artifact_parts = {p["id"]: p for p in verify["artifact_scene"]["parts"]}
+    derive_artifact_parts = {p["id"]: p for p in derive["artifact"]["parts"]}
+    for part_id in ("bracket", "shell"):
+        vp = verify_artifact_parts[part_id]
+        dp = derive_artifact_parts[part_id]
+        assert vp["material_slots"] == dp["material_slots"]
+        assert vp["material_assignment_fingerprint"] == dp["material_assignment_fingerprint"]
+        assert vp["uv_layers"] == dp["uv_layers"]
+        assert vp["uv_bindings"] == dp["uv_bindings"]
+        assert vp["uv_binding_fingerprint"] == dp["uv_binding_fingerprint"]
+    assert verify["source"]["parts"] == len(derive["source"]["parts"])
+    assert verify["source"]["materials_detail"] == derive["source"]["materials_detail"]
     assert close(verify["measurements"]["surface"]["max_error_m"], derive["measurements"]["surface"]["max_error_m"], 1e-12)
-    if exp["prev"] is None:
+    if exp["kind"] == "collision":
         assert verify["checks"]["chain_decreasing"] is None
         assert verify["measurements"]["chain"] is None
-    else:
+        assert verify["checks"]["collision_hit_checks"] is True
+        assert verify["measurements"]["collision_hit"]["passed"] is True
+        assert verify["measurements"]["collision_hit"]["actual_occupancy_match"] is True
+        assert verify["collision_scope"]["promise"] == "static_simplified_triangle_mesh"
+    elif exp["level"] == 1:
         assert verify["checks"]["chain_decreasing"] is True
         assert verify["measurements"]["chain"] == {
-            "previous_triangles": exp["prev"],
+            "baseline_triangles": 2060,
+            "previous_triangles": 2060,
+            "previous_source": "expected_source_baseline",
             "artifact_triangles": exp["total"],
             "decreasing": True,
         }
+        assert verify["checks"]["collision_hit_checks"] is None
+        assert verify["measurements"]["collision_hit"] is None
+        assert verify["collision_scope"] is None
+    else:
+        assert verify["checks"]["chain_decreasing"] is True
+        assert verify["measurements"]["chain"] == {
+            "baseline_triangles": 2060,
+            "previous_triangles": exp["prev"],
+            "previous_source": "caller_supplied_real_previous_artifact",
+            "artifact_triangles": exp["total"],
+            "decreasing": True,
+        }
+        assert verify["checks"]["collision_hit_checks"] is None
+        assert verify["measurements"]["collision_hit"] is None
+        assert verify["collision_scope"] is None
 
     raw_nodes = {node["id"]: node for node in raw["nodes"]}
     assert set(raw_nodes) == set(base_nodes)
@@ -1289,8 +1843,14 @@ for label, exp in expected.items():
     raw_bounds_delta = max(raw_global_delta, raw_part_delta)
     tol_m = derive["measurements"]["bounds"]["tolerance_m"]
     assert raw_bounds_delta <= tol_m + 1e-9, (label, raw_bounds_delta, tol_m)
+    assert raw_global_delta <= tol_m + 1e-9, (label, raw_global_delta, tol_m)
+    for node_id, bn in base_nodes.items():
+        if bn["bounds"] is not None:
+            part_map = mapping[node_id]
+            assert bounds_delta(bn["bounds"], raw_nodes[node_id]["bounds"]) <= part_map["bounds_tolerance_m"] + 1e-9
     assert close(raw_bounds_delta, derive["measurements"]["bounds"]["max_delta_m"], 1e-5)
     assert verify["measurements"]["bounds"]["max_delta_m"] <= tol_m + 1e-9
+    assert verify["measurements"]["bounds"]["parts_within_tolerance"] is True
     assert verify["artifact_scene"]["triangles"] == exp["total"]
     assert verify["artifact_scene"]["fingerprint"] == derive["artifact"]["fingerprint"]
     assert bounds_close(verify["artifact_scene"]["bounds"], raw["bounds"], 1e-5)
@@ -1390,6 +1950,8 @@ assert "DUPLICATE_OF_PARENT" in base_meta_codes and "NO_REDUCTION" in base_meta_
 assert load("reports/neg_zero.verify.json")["error"]["code"] == "EMPTY_MESH"
 assert load("reports/neg_unsupported.verify.json")["error"]["code"] == "UNSUPPORTED_CONTENT"
 assert load("reports/neg_chain_bad.verify.json")["error"]["code"] == "CHAIN_NOT_DECREASING"
+assert load("reports/neg_chain_missing_previous.verify.json")["error"]["code"] == "MISSING_PREVIOUS_LOD"
+assert load("reports/neg_chain_baseline_previous.verify.json")["error"]["code"] == "CHAIN_NOT_DECREASING"
 assert load("reports/forged.verify.json")["error"]["code"] == "INVALID_EXPECTED"
 assert load("reports/minimal.derive.json")["error"]["code"] == "NO_REDUCTION"
 assert load("reports/unsupported.derive.json")["error"]["code"] == "UNSUPPORTED_CONTENT"
@@ -1410,4 +1972,3 @@ done
   || fail "optimization outputs leaked into source fixture"
 
 log "all optimization checks passed"
-
