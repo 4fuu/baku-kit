@@ -128,6 +128,22 @@ pub struct GlbReport {
     pub extensions_required: Vec<String>,
 }
 
+impl GlbReport {
+    pub fn max_texture_edge_px(&self) -> Option<u64> {
+        if self.images.is_empty() {
+            return Some(0);
+        }
+        let mut maximum = 0u64;
+        for image in &self.images {
+            let (Some(width), Some(height)) = (image.width, image.height) else {
+                return None;
+            };
+            maximum = maximum.max(u64::from(width).max(u64::from(height)));
+        }
+        (maximum > 0).then_some(maximum)
+    }
+}
+
 struct NodeWalker<'a> {
     doc: &'a Value,
     bin: &'a [u8],
@@ -1480,6 +1496,13 @@ mod tests {
         assert!(report.materials[0].textures[0].image_sha256.is_some());
         assert_eq!(report.images[0].width, Some(2));
         assert_eq!(report.images[0].height, Some(3));
+        assert_eq!(report.max_texture_edge_px(), Some(3));
+        let mut no_images = report.clone();
+        no_images.images.clear();
+        assert_eq!(no_images.max_texture_edge_px(), Some(0));
+        let mut unknown_dimensions = report.clone();
+        unknown_dimensions.images[0].width = None;
+        assert_eq!(unknown_dimensions.max_texture_edge_px(), None);
         assert!(report.external_uris.is_empty());
         let bounds = report.bounds_zup_meters.unwrap();
         // Local positions x 0..2, y 0..3, z 0 -> scale 0.5 + translation (1,0,0)

@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::profiles::{GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES};
+use crate::runtime::EXPECTED_BA_VERSION;
+
+use super::profiles::{
+    GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES, PINNED_BAKU_COMMIT, PINNED_BLENDER_VERSION,
+};
 
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
 pub const CHECK_PLAN_SCHEMA: &str = "bk.check-plan/1";
@@ -386,6 +390,7 @@ fn validate_derived_output(
     output: &Value,
     outputs: &serde_json::Map<String, Value>,
     target_parts: &[String],
+    binding: &Value,
 ) -> Result<(), (&'static str, String)> {
     const STRUCTURE: &str = "invalid_derived_binding";
     const PARENT: &str = "wrong_derivation_parent";
@@ -618,9 +623,65 @@ fn validate_derived_output(
         ));
     }
     required_bool(tool, "gpu_enabled", false, TOOL, "derivation.tool")?;
-    required_str(tool, "runtime_version", TOOL, "derivation.tool")?;
-    required_str(tool, "runtime_commit", TOOL, "derivation.tool")?;
-    required_str(tool, "blender", TOOL, "derivation.tool")?;
+    let runtime_identity = binding["freeze"]["runtime_identity"].as_object().ok_or((
+        TOOL,
+        "binding freeze runtime_identity is required for derived artifacts".to_string(),
+    ))?;
+    let identity_version = required_str(
+        runtime_identity,
+        "baku_version",
+        TOOL,
+        "freeze.runtime_identity",
+    )?;
+    let identity_commit = required_str(
+        runtime_identity,
+        "baku_commit",
+        TOOL,
+        "freeze.runtime_identity",
+    )?;
+    let identity_blender = required_str(
+        runtime_identity,
+        "blender_version",
+        TOOL,
+        "freeze.runtime_identity",
+    )?;
+    let identity_output = required_str(
+        runtime_identity,
+        "baku_version_output",
+        TOOL,
+        "freeze.runtime_identity",
+    )?;
+    if binding["freeze"]["runtime_version"].as_str() != Some(identity_output) {
+        return Err((
+            TOOL,
+            "freeze runtime_identity version output does not match freeze runtime_version".into(),
+        ));
+    }
+    if identity_version != EXPECTED_BA_VERSION
+        || identity_commit != PINNED_BAKU_COMMIT
+        || identity_blender != PINNED_BLENDER_VERSION
+    {
+        return Err((
+            TOOL,
+            format!(
+                "freeze runtime identity must match pinned Baku {EXPECTED_BA_VERSION} ({PINNED_BAKU_COMMIT}) and Blender {PINNED_BLENDER_VERSION}"
+            ),
+        ));
+    }
+    let tool_version = required_str(tool, "runtime_version", TOOL, "derivation.tool")?;
+    let tool_commit = required_str(tool, "runtime_commit", TOOL, "derivation.tool")?;
+    let tool_blender = required_str(tool, "blender", TOOL, "derivation.tool")?;
+    if tool_version != identity_version
+        || tool_commit != identity_commit
+        || tool_blender != identity_blender
+    {
+        return Err((
+            TOOL,
+            format!(
+                "derivation.tool must match the actual freeze runtime identity (Baku {identity_version}/{identity_commit}, Blender {identity_blender})"
+            ),
+        ));
+    }
 
     const BUDGET: &str = "wrong_derivation_budget";
     let budget = required_object(
@@ -645,6 +706,25 @@ fn validate_derived_output(
         return Err((
             BUDGET,
             "derived artifact triangle count must satisfy the bound game budget".into(),
+        ));
+    }
+    let actual_texture_px = required_u64(budget, "actual_texture_px", BUDGET, "budget")?;
+    let texture_count = required_u64(budget, "texture_count", BUDGET, "budget")?;
+    let texture_budget_met = budget
+        .get("texture_budget_met")
+        .and_then(Value::as_bool)
+        .ok_or((
+            BUDGET,
+            "derived budget.texture_budget_met must be boolean".to_string(),
+        ))?;
+    let texture_count_matches_edge = (texture_count == 0 && actual_texture_px == 0)
+        || (texture_count > 0 && actual_texture_px > 0);
+    if actual_texture_px > max_texture_px || !texture_budget_met || !texture_count_matches_edge {
+        return Err((
+            BUDGET,
+            format!(
+                "derived artifact texture evidence invalid: actual_texture_px {actual_texture_px}, texture_count {texture_count}, budget {max_texture_px} px, met {texture_budget_met}"
+            ),
         ));
     }
     let budget_bounds_ratio = required_f64(budget, "max_bounds_error_ratio", BUDGET, "budget")?;
@@ -1880,9 +1960,13 @@ pub fn evaluate_checks(
                 }
             }
             if integrated_derived_role(role) {
-                if let Err((status, message)) =
-                    validate_derived_output(role, output, &binding_outputs_map, &plan.target_parts)
-                {
+                if let Err((status, message)) = validate_derived_output(
+                    role,
+                    output,
+                    &binding_outputs_map,
+                    &plan.target_parts,
+                    context.binding,
+                ) {
                     block(
                         &mut blocking,
                         "delivery.binding",
@@ -2942,7 +3026,10 @@ mod tests {
                 "max_triangles": GAME_MAX_TRIANGLES,
                 "max_texture_px": GAME_MAX_TEXTURE_PX,
                 "actual_triangles": artifact_triangles,
+                "actual_texture_px": 8,
+                "texture_count": 1,
                 "triangle_budget_met": true,
+                "texture_budget_met": true,
                 "max_bounds_error_ratio": bounds_ratio,
                 "max_surface_error_ratio": surface_ratio,
             },
@@ -3057,6 +3144,14 @@ mod tests {
             },
         }));
         binding["profile"] = json!("game");
+        binding["freeze"]["runtime_version"] = json!("ba 0.7.5 (9664773 2026-12-18)");
+        binding["freeze"]["runtime_identity"] = json!({
+            "baku_version": "0.7.5",
+            "baku_commit": "9664773",
+            "baku_date": "2026-12-18",
+            "baku_version_output": "ba 0.7.5 (9664773 2026-12-18)",
+            "blender_version": "5.3.0",
+        });
         binding
     }
 
@@ -3165,11 +3260,15 @@ mod tests {
             .collect()
     }
 
-    fn assert_game_gate_rejects(binding: &Value, status: &str) {
+    fn game_gate(binding: &Value) -> GateReport {
         let plan = game_derived_plan();
         let parts = game_parts();
         let records = game_records(&plan, binding, &parts);
-        let gate = evaluate_checks(&records, &plan, &context(binding, &parts));
+        evaluate_checks(&records, &plan, &context(binding, &parts))
+    }
+
+    fn assert_game_gate_rejects(binding: &Value, status: &str) {
+        let gate = game_gate(binding);
         assert!(!gate.passed, "expected rejection with {status}");
         assert!(
             gate.blocking.iter().any(|item| item.status == status),
@@ -3250,6 +3349,166 @@ mod tests {
         collision_not_independent["outputs"]["collision"]["derivation"]["independent"] =
             json!(false);
         assert_game_gate_rejects(&collision_not_independent, "collision_not_independent");
+    }
+
+    #[test]
+    fn game_derived_tool_identity_must_match_pinned_runtime_and_actual_freeze() {
+        let mut forged_runtime_version = game_binding();
+        forged_runtime_version["outputs"]["lod"]["derivation"]["tool"]["runtime_version"] =
+            json!("0.0.1");
+        assert_game_gate_rejects(&forged_runtime_version, "wrong_derivation_tool");
+
+        let mut forged_runtime_all = game_binding();
+        for role in ["lod", "collision"] {
+            forged_runtime_all["outputs"][role]["derivation"]["tool"]["runtime_version"] =
+                json!("0.0.1");
+        }
+        assert_game_gate_rejects(&forged_runtime_all, "wrong_derivation_tool");
+
+        let mut consistent_fake_identity = game_binding();
+        consistent_fake_identity["freeze"]["runtime_version"] =
+            json!("ba 0.0.1 (0000000 2026-12-18)");
+        consistent_fake_identity["freeze"]["runtime_identity"] = json!({
+            "baku_version": "0.0.1",
+            "baku_commit": "0000000",
+            "baku_date": "2026-12-18",
+            "baku_version_output": "ba 0.0.1 (0000000 2026-12-18)",
+            "blender_version": "4.0.0",
+        });
+        for role in ["lod", "collision"] {
+            consistent_fake_identity["outputs"][role]["derivation"]["tool"]["runtime_version"] =
+                json!("0.0.1");
+            consistent_fake_identity["outputs"][role]["derivation"]["tool"]["runtime_commit"] =
+                json!("0000000");
+            consistent_fake_identity["outputs"][role]["derivation"]["tool"]["blender"] =
+                json!("4.0.0");
+        }
+        assert_game_gate_rejects(&consistent_fake_identity, "wrong_derivation_tool");
+
+        let mut wrong_commit = game_binding();
+        wrong_commit["outputs"]["collision"]["derivation"]["tool"]["runtime_commit"] =
+            json!("0000000");
+        assert_game_gate_rejects(&wrong_commit, "wrong_derivation_tool");
+
+        let mut wrong_commit_consistent = game_binding();
+        wrong_commit_consistent["freeze"]["runtime_identity"]["baku_commit"] = json!("0000000");
+        for role in ["lod", "collision"] {
+            wrong_commit_consistent["outputs"][role]["derivation"]["tool"]["runtime_commit"] =
+                json!("0000000");
+        }
+        assert_game_gate_rejects(&wrong_commit_consistent, "wrong_derivation_tool");
+
+        let mut wrong_blender = game_binding();
+        wrong_blender["outputs"]["lod"]["derivation"]["tool"]["blender"] = json!("5.3.1");
+        assert_game_gate_rejects(&wrong_blender, "wrong_derivation_tool");
+
+        let mut wrong_blender_consistent = game_binding();
+        wrong_blender_consistent["freeze"]["runtime_identity"]["blender_version"] = json!("5.3.1");
+        for role in ["lod", "collision"] {
+            wrong_blender_consistent["outputs"][role]["derivation"]["tool"]["blender"] =
+                json!("5.3.1");
+        }
+        assert_game_gate_rejects(&wrong_blender_consistent, "wrong_derivation_tool");
+
+        let mut wrong_identity_output = game_binding();
+        wrong_identity_output["freeze"]["runtime_identity"]["baku_version_output"] =
+            json!("ba 0.7.5 (9664773 2026-12-19)");
+        assert_game_gate_rejects(&wrong_identity_output, "wrong_derivation_tool");
+
+        let mut missing_runtime_identity = game_binding();
+        missing_runtime_identity["freeze"]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_identity");
+        assert_game_gate_rejects(&missing_runtime_identity, "wrong_derivation_tool");
+
+        for field in ["runtime_version", "runtime_commit", "blender"] {
+            let mut missing = game_binding();
+            missing["outputs"]["lod"]["derivation"]["tool"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_game_gate_rejects(&missing, "wrong_derivation_tool");
+        }
+
+        let mut missing_tool = game_binding();
+        missing_tool["outputs"]["lod"]["derivation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool");
+        assert_game_gate_rejects(&missing_tool, "wrong_derivation_tool");
+    }
+
+    #[test]
+    fn game_derived_texture_budget_requires_measured_edge_verdict_and_verified_zero() {
+        let mut zero_textures = game_binding();
+        for role in ["lod", "collision"] {
+            zero_textures["outputs"][role]["derivation"]["budget"]["actual_texture_px"] = json!(0);
+            zero_textures["outputs"][role]["derivation"]["budget"]["texture_count"] = json!(0);
+            zero_textures["outputs"][role]["derivation"]["budget"]["texture_budget_met"] =
+                json!(true);
+        }
+        let gate = game_gate(&zero_textures);
+        assert!(
+            gate.passed,
+            "verified zero texture evidence blocked: {:?}",
+            gate.blocking
+        );
+
+        let mut at_limit = game_binding();
+        for role in ["lod", "collision"] {
+            at_limit["outputs"][role]["derivation"]["budget"]["actual_texture_px"] =
+                json!(GAME_MAX_TEXTURE_PX);
+            at_limit["outputs"][role]["derivation"]["budget"]["texture_count"] = json!(2);
+            at_limit["outputs"][role]["derivation"]["budget"]["texture_budget_met"] = json!(true);
+        }
+        let gate = game_gate(&at_limit);
+        assert!(
+            gate.passed,
+            "texture evidence at budget limit blocked: {:?}",
+            gate.blocking
+        );
+
+        let mut over_budget = game_binding();
+        over_budget["outputs"]["lod"]["derivation"]["budget"]["actual_texture_px"] = json!(8192);
+        assert_game_gate_rejects(&over_budget, "wrong_derivation_budget");
+
+        let mut over_budget_false_verdict = game_binding();
+        over_budget_false_verdict["outputs"]["lod"]["derivation"]["budget"]["actual_texture_px"] =
+            json!(8192);
+        over_budget_false_verdict["outputs"]["lod"]["derivation"]["budget"]["texture_budget_met"] =
+            json!(false);
+        assert_game_gate_rejects(&over_budget_false_verdict, "wrong_derivation_budget");
+
+        let mut forged_verdict = game_binding();
+        forged_verdict["outputs"]["collision"]["derivation"]["budget"]["texture_budget_met"] =
+            json!(false);
+        assert_game_gate_rejects(&forged_verdict, "wrong_derivation_budget");
+
+        for field in ["actual_texture_px", "texture_count", "texture_budget_met"] {
+            let mut missing = game_binding();
+            missing["outputs"]["lod"]["derivation"]["budget"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_game_gate_rejects(&missing, "wrong_derivation_budget");
+        }
+
+        let mut zero_edge_with_texture = game_binding();
+        zero_edge_with_texture["outputs"]["lod"]["derivation"]["budget"]["actual_texture_px"] =
+            json!(0);
+        zero_edge_with_texture["outputs"]["lod"]["derivation"]["budget"]["texture_count"] =
+            json!(1);
+        assert_game_gate_rejects(&zero_edge_with_texture, "wrong_derivation_budget");
+
+        let mut edge_without_texture = game_binding();
+        edge_without_texture["outputs"]["collision"]["derivation"]["budget"]["texture_count"] =
+            json!(0);
+        assert_game_gate_rejects(&edge_without_texture, "wrong_derivation_budget");
+
+        let mut string_edge = game_binding();
+        string_edge["outputs"]["lod"]["derivation"]["budget"]["actual_texture_px"] = json!("8192");
+        assert_game_gate_rejects(&string_edge, "wrong_derivation_budget");
     }
 
     #[test]

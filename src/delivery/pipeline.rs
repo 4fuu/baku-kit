@@ -3687,6 +3687,8 @@ fn deliver_stage(
                 "parent_sha256": freeze_source_sha,
                 "raw_triangles": glb.raw.triangles,
                 "raw_diagonal_m": raw_diagonal_m,
+                "raw_texture_count": glb.raw.images.len(),
+                "raw_max_texture_px": glb.raw.max_texture_edge_px(),
             }),
         );
     }
@@ -3716,6 +3718,8 @@ fn deliver_stage(
             "source_blend_sha256": freeze_source_sha,
             "source_blend_bytes": freeze_manifest["source_blend"]["bytes"],
             "input_sha256": freeze_manifest["source_blend"]["input_sha256"],
+            "runtime_version": freeze_manifest["runtime_version"],
+            "runtime_identity": freeze_manifest["runtime_identity"],
             "dependencies": dependency_binding,
             "source": freeze_manifest["source"],
         },
@@ -4646,6 +4650,7 @@ fn deliver_stage(
             "path": "freeze/manifest.json",
             "source": freeze_manifest["source"],
             "source_blend": freeze_manifest["source_blend"],
+            "runtime_identity": freeze_manifest["runtime_identity"],
             "dependencies": {
                 "images": freeze_manifest["dependencies"]["images"],
                 "files": freeze_manifest["dependencies"]["files"],

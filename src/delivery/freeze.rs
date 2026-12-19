@@ -186,6 +186,40 @@ fn check_expected_sequence(
     Ok(())
 }
 
+fn runtime_identity_report(runtime_version: &str, inventory: &Value) -> Value {
+    let text = runtime_version.trim();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let baku_version = tokens.get(1).copied().unwrap_or("");
+    let mut baku_commit = "";
+    let mut baku_date = "";
+    if let Some(open) = tokens.iter().position(|token| token.starts_with('(')) {
+        let inline = tokens[open].trim_start_matches('(');
+        if inline.is_empty() {
+            baku_commit = tokens.get(open + 1).copied().unwrap_or("");
+            baku_date = tokens
+                .get(open + 2)
+                .map(|token| token.trim_end_matches(')'))
+                .unwrap_or("");
+        } else {
+            baku_commit = inline;
+            baku_date = tokens
+                .get(open + 1)
+                .map(|token| token.trim_end_matches(')'))
+                .unwrap_or("");
+        }
+    }
+    let blender_version = inventory["runtime"]["blender_version"]
+        .as_str()
+        .unwrap_or("");
+    json!({
+        "baku_version": baku_version,
+        "baku_commit": baku_commit,
+        "baku_date": baku_date,
+        "baku_version_output": text,
+        "blender_version": blender_version,
+    })
+}
+
 fn freeze_into(
     config: &Config,
     session: &str,
@@ -373,10 +407,12 @@ fn freeze_into(
     }
     let (sha256_hex, bytes) = sha256::hash_file(&source_blend)
         .map_err(|err| io_error(format!("Could not hash frozen source: {err}")))?;
+    let runtime_identity = runtime_identity_report(&runtime_version, &inventory);
     let manifest = json!({
         "schema": FREEZE_SCHEMA,
         "created_at_unix_ms": now_unix_ms(),
         "runtime_version": runtime_version,
+        "runtime_identity": runtime_identity,
         "session": session,
         "source": source_json,
         "frame": {
@@ -1291,6 +1327,23 @@ mod tests {
         }]));
         let err = reject_unsupported_caches(&no_base, None, "live").unwrap_err();
         assert_eq!(err.code, "DEPENDENCY_UNSUPPORTED");
+    }
+
+    #[test]
+    fn runtime_identity_parses_version_commit_and_blender() {
+        let inventory = json!({"runtime": {"blender_version": "5.3.0"}});
+        let identity = runtime_identity_report("ba 0.7.5 (9664773 2026-12-18)", &inventory);
+        assert_eq!(identity["baku_version"], json!("0.7.5"));
+        assert_eq!(identity["baku_commit"], json!("9664773"));
+        assert_eq!(identity["baku_date"], json!("2026-12-18"));
+        assert_eq!(
+            identity["baku_version_output"],
+            json!("ba 0.7.5 (9664773 2026-12-18)")
+        );
+        assert_eq!(identity["blender_version"], json!("5.3.0"));
+        let spaced = runtime_identity_report("ba 0.7.5 ( 9664773 2026-12-18 )", &inventory);
+        assert_eq!(spaced["baku_commit"], json!("9664773"));
+        assert_eq!(spaced["baku_date"], json!("2026-12-18"));
     }
 
     #[test]

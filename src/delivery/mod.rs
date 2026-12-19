@@ -45,8 +45,8 @@ pub use pipeline::{deliver, DeliverRequest, DELIVERY_SCHEMA};
 pub use profiles::{
     output_formats, print_wall_effective_threshold_mm, profile_json, required_rules,
     DeliveryProfile, PrintValidationRequest, GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES,
-    PRINT_WALL_EFFECTIVE_MIN_MM, PRINT_WALL_NOMINAL_MIN_MM, PRINT_WALL_NUMERIC_TOLERANCE_MM,
-    PROFILE_SCHEMA,
+    PINNED_BAKU_COMMIT, PINNED_BLENDER_VERSION, PRINT_WALL_EFFECTIVE_MIN_MM,
+    PRINT_WALL_NOMINAL_MIN_MM, PRINT_WALL_NUMERIC_TOLERANCE_MM, PROFILE_SCHEMA,
 };
 
 use crate::runtime::commands::with_session;

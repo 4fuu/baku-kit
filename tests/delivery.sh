@@ -12,6 +12,7 @@
 # closed shell delivered as metric GLB with IDs and Z-up millimetre STL;
 # explicit mobile/web/game/print/film/product profiles with separated outputs,
 # budget checks and required skipped evidence for missing capabilities;
+# captured runtime identity pinned to Baku 0.7.5/9664773 and Blender 5.3.0;
 # print wall-thickness validation measurements, explicit 0.0001 mm tolerance
 # without rounding, rotated/thin plate passes, a 0.9998 mm below-tolerance
 # plate block and incomplete self-intersection veto blocking publication;
@@ -217,8 +218,17 @@ jq -e '
   .freeze.source.tip_consistency.proof == "inspection_and_snapshot_diff" and
   .freeze.source.tip_consistency.snapshot_diff == {added:0, changed:0, removed:0} and
   .freeze.units.system == "METRIC" and ((.freeze.units.scale_length - 0.01) | fabs) < 1e-6 and
-  .freeze.frame.current == 1 and (.runtime_version | contains("0.7.5"))
+  .freeze.frame.current == 1 and (.runtime_version | contains("0.7.5")) and
+  .freeze.runtime_identity.baku_version == "0.7.5" and
+  .freeze.runtime_identity.baku_commit == "9664773" and
+  .freeze.runtime_identity.baku_version_output == "ba 0.7.5 (9664773 2026-12-18)" and
+  .freeze.runtime_identity.blender_version == "5.3.0" and
+  .binding.freeze.runtime_identity == .freeze.runtime_identity
 ' "$PKG/manifest.json" >/dev/null || fail "freeze manifest source fields wrong"
+jq -e '
+  .binding.outputs.glb.raw_texture_count == 1 and
+  .binding.outputs.glb.raw_max_texture_px == 8
+' "$PKG/manifest.json" >/dev/null || fail "binding raw GLB texture evidence wrong"
 jq -e --arg sha "$TEX_SHA" '
   (.binding.policy_version == "bk.delivery.policy/1") and
   (.checks.binding == .binding) and

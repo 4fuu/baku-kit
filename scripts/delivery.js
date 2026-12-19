@@ -792,9 +792,20 @@ function gatherInspect() {
   const nonStatic = objects
     .filter((ob) => (ob.type !== "MESH" && ob.type !== "EMPTY") || (ob.type === "EMPTY" && ob.instance_type && ob.instance_type !== "NONE"))
     .map((ob) => ({ name: ob.name, type: ob.type, instance_type: ob.instance_type }));
+  let blenderVersion = null;
+  try {
+    if (bpy && bpy.app && typeof bpy.app.version_string === "string") {
+      blenderVersion = bpy.app.version_string;
+    }
+  } catch (err) {
+    blenderVersion = null;
+  }
 
   return {
     action: "inspect",
+    runtime: {
+      blender_version: blenderVersion,
+    },
     filepath: typeof D.filepath === "string" ? D.filepath : "",
     scene_name: C.scene.name,
     frame: clean(Number(C.scene.frame_current)),
