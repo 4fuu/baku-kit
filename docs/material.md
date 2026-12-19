@@ -1,13 +1,20 @@
 # PBR materials, slots and procedural effects
 
-`scripts/material.js` authors PBR materials, assigns material slots and face scopes, and applies procedural patterns and wear effects for Baku 0.7.5. Run it with Psychoscript `script.run`:
+`scripts/material.js` authors PBR materials, assigns material slots and face scopes, and applies procedural patterns and wear effects for Baku 0.7.5. Use the CLI command with positional operation and part:
+
+```sh
+bk material <op> <part> '[options-json]'
+bk material create chair/seat '{"slot":0,"faces":"all","name":"SeatOak","preset":"wood"}'
+```
+
+`op` and `part` are positional and must not be repeated inside `<options-json>`. The command merges them into the single Psychoscript params object `{op, part, ...options}`; `<options-json>` is a JSON object, `@FILE`, or `-` for stdin and may be omitted when the operation has no options. For direct diagnostics, invoke the same object with Psychoscript `script.run`:
 
 ```sh
 "$BA" --session demo script.run --path scripts/material.js \
   --params '{"op":"create","part":"chair/seat","slot":0,"faces":"all","name":"SeatOak","preset":"wood"}'
 ```
 
-The single `params` object is `{op, part, ...options}`. The Rust `bk material` command wiring is not part of this script branch; the tests invoke `ba script.run --path scripts/material.js` directly, matching the Phase 2 script suites. See [docs/runtime.md](runtime.md) for the pinned Baku 0.7.5 install.
+The tests invoke `ba script.run --path scripts/material.js` directly, matching the Phase 2 script suites. See [docs/runtime.md](runtime.md) for the pinned Baku 0.7.5 install.
 
 ## Common contract
 
@@ -54,9 +61,13 @@ Creates a new material from a preset, explicit PBR values, external textures, a 
 
 ### `update`
 
-Updates the material in an existing `slot`. The material definition is merged over the stored `bk_spec` when the material was authored by `scripts/material.js`; otherwise PBR defaults are captured from the existing Principled BSDF (direct image links for base color, metallic, roughness, normal, emission and alpha are captured when present). Existing node graphs that cannot be captured are replaced and reported in `losses` with kind `unmanaged_nodes_replaced`. Pass `pattern: null`, `effects: null` or a texture channel set to `null` to remove stored fields. Passing `preset` starts from that preset's defaults.
+Updates the material in an existing `slot`. Unrequested PBR inputs and texture channels preserve the **current live material**: scalar Principled values and direct texture bindings come from the live node tree, with blend-relative `//` image paths resolved against the current `.blend` directory and correctly located image datablocks reused instead of loading old absolute paths or creating `.001` duplicates. Captured bindings keep their UV layer, mapping, interpolation, extension, alpha mode, packed channel and normal strength; stored metadata (`bk_spec`, `bk_textures`, `bk_packed`, `bk_alpha`, `bk_effects`, `bk_pattern`) is rewritten to match the reconciled spec. This preserves manual edits to unrequested inputs and bindings (for example a swapped base-color image or hand-edited metallic value before an IOR-only update) and keeps relocated copies independent of the original texture directory.
 
-If the material is shared by another slot, object or mesh, copy-on-write clones it before rebuilding nodes. If the slot is data-linked and its mesh has more than one user, the mesh is copied first, preserving UV layers, material slots and face assignments; then the material clone is bound to the target mesh's slot. Object-linked slots (`slot.link === "OBJECT"`) keep the shared mesh untouched and only clone an object-override material when it is shared.
+When a managed material has stored metadata, stored pattern/effects/AO/height records are preserved only when the live generated nodes still represent them; live texture nodes are re-read from their current location. Explicit options override live values or channels. Pass `pattern: null`, `effects: null` or a texture channel set to `null` to remove fields; passing `preset` starts from that preset's defaults. For a hand-built material without `bk_spec`, PBR defaults and direct image links are captured from the Principled BSDF, and node graphs that cannot be captured are replaced and reported in `losses` with kind `unmanaged_nodes_replaced`.
+
+If live nodes conflict with stored metadata in a way that cannot be safely reconciled (for example a recorded texture channel replaced by an unrecognized procedural chain, an unresolved/missing/incorrectly coloured image binding, or a procedural record contradicted by a direct texture), `update` rejects **before writing** with `BINDING_CONFLICT`, `changed: false`, and `error.details.conflicts` listing each channel, kind, record and live evidence. Passing an explicit replacement for the conflicted channel or pattern lets the request win.
+
+If the material is shared by another slot, object or mesh, copy-on-write clones it before rebuilding nodes. If the slot is data-linked and its mesh has more than one user, the mesh is copied first, preserving UV layers, material slots and face assignments, and the detached mesh receives owner/non-owner identity following the parts rules below; then the material clone is bound to the target mesh's slot. Object-linked slots (`slot.link === "OBJECT"`) keep the shared mesh untouched and only clone an object-override material when it is shared.
 
 ```json
 {
@@ -74,7 +85,7 @@ Copy names are deterministic: `<old_name>_<8-hex hash of old_name|part|slot>`, t
 
 ### `assign`
 
-Reassigns an explicit face scope to an existing populated slot without changing material nodes. Shared mesh data is copied before changing face `material_index` values. Returns the number of faces whose index actually changed.
+Reassigns an explicit face scope to an existing populated slot without changing material nodes. Shared mesh data is copied before changing face `material_index` values, with the detached mesh identity following the same parts owner/non-owner rules as `create` and `update`. Returns the number of faces whose index actually changed.
 
 ### `inspect`
 
@@ -139,7 +150,7 @@ The same file path used by several data channels shares one image datablock/node
 
 Input colour values (`base_color`, `emission_color`, pattern/effect colours) are sRGB and converted to linear for Blender sockets. External base colour and emission maps are `sRGB`; all data maps (metallic, roughness, normal, AO, alpha, height) are `Non-Color`.
 
-Blender may rewrite an absolute external path to a `//...` path relative to the saved `.blend` when the file is saved; `inspect` reports both `filepath_raw` and the absolute `resolved_path` (via `bpy.path.abspath`) and the dependency still resolves to the original texture. Tests verify texture file bytes are never modified.
+Blender may rewrite an absolute external path to a `//...` path relative to the saved `.blend` when the file is saved. `scripts/material.js` resolves `//...` paths against the **current** `.blend` base directory (`bpy.path.abspath`) for probing, live capture, metadata and `inspect`, so a moved `.blend` plus its `tex/` directory uses the new location even when the stored old absolute directory is still readable with different content or is unavailable. Matching images compares resolved absolute paths and reuses the existing correctly located datablock; `inspect` reports both `filepath_raw` and absolute `resolved_path`. Tests verify texture file bytes are never modified.
 
 ## Presets
 
@@ -240,7 +251,15 @@ Material datablocks created by this script store:
 | `bk_color_space` | `sRGB base_color/emission; Non-Color data textures` |
 | `bk_units`, `bk_up_axis`, `bk_width_axis`, `bk_front_axis` | `meters`, `Z`, `X`, `-Y` |
 
-Copy-on-write copies receive a new material name and matching `bk_id`; copied mesh datablocks keep Blender's normal copy naming (for example `SampleMesh.001`) and preserve UV layers, material indices and mesh custom properties.
+`bk_spec` and the JSON summaries are rewritten on every successful `update` to match the current live bindings (for example resolved relocated texture paths and hand-edited metallic/colour values), so they remain the source of stable metadata after reopen.
+
+Material copy-on-write copies receive a new material name and matching `bk_id`. Mesh copy-on-write copies for `create`, `update` (data-linked slots) and `assign` follow the same owner/non-owner rules as `scripts/parts.js`:
+
+- A non-owner target (its `bk_id` is not the shared mesh's effective owner) gets a unique `<target-bk-id>/mesh` `bk_id` (with `-2`, `-3`, ... suffixes on collision across all datablock IDs) and `bk_object_id` set to the target's `bk_id`; the old shared mesh keeps its owner's identity for the remaining users.
+- An owner target keeps the original mesh `bk_id`/`bk_object_id` on its new detached copy while the old shared mesh stays with the remaining users and is assigned a deterministic owner (alphabetically first remaining object with a string `bk_id`) with a unique `<remaining-bk-id>/mesh` ID and updated `bk_object_id`.
+- If the old mesh carries only one of `bk_id`/`bk_object_id`, or has an owner association that no longer remains, the same presence and fallback rules as `scripts/parts.js` apply; custom mesh properties are preserved and other users' IDs stay unique.
+
+Copied mesh datablocks keep Blender's normal copy naming (for example `SampleMesh.001`) while preserving UV layers, material indices and mesh custom properties; identities survive save/reopen. Commit verifies the applied mesh identity and throws if it does not match.
 
 ## Preflight, failures and atomic commit
 
@@ -250,9 +269,11 @@ Before the first scene write, the script validates all parameters, resolves the 
 {"ok":false,"changed":false,"error":{"code":"FACE_SCOPE_MISMATCH","message":"material: update face scope does not match the 4 faces currently using slot 0","hint":"Pass exactly the faces assigned to slot 0 (faces:'all' works when every face uses the slot)","details":{"slot":0}}}
 ```
 
-Error codes include `INVALID_PARAMS`, `INVALID_OPTION`, `UNSUPPORTED_OPERATION`, `INVALID_TARGET`, `TARGET_NOT_FOUND`, `DUPLICATE_TARGET_ID`, `SLOT_OUT_OF_RANGE`, `SLOT_OCCUPIED`, `SLOT_EMPTY`, `EMPTY_FACE_SCOPE`, `FACES_OUT_OF_RANGE`, `FACE_SCOPE_MISMATCH`, `UNSUPPORTED_PRESET`, `UNSUPPORTED_PATTERN`, `UNSUPPORTED_EFFECT`, `INVALID_TEXTURE_PATH`, `TEXTURE_LOAD_FAILED`, `MISSING_UV`, `UV_LAYER_NOT_FOUND`, `UNSUPPORTED_NORMAL_CONVENTION`, `COLORSPACE_CONFLICT`, `TEXTURE_ALPHA_CONFLICT`, `COLLISION`, `INTERNAL_ERROR` and `STALE_PLAN` (commit-time changes).
+Error codes include `INVALID_PARAMS`, `INVALID_OPTION`, `UNSUPPORTED_OPERATION`, `INVALID_TARGET`, `TARGET_NOT_FOUND`, `DUPLICATE_TARGET_ID`, `SLOT_OUT_OF_RANGE`, `SLOT_OCCUPIED`, `SLOT_EMPTY`, `EMPTY_FACE_SCOPE`, `FACES_OUT_OF_RANGE`, `FACE_SCOPE_MISMATCH`, `UNSUPPORTED_PRESET`, `UNSUPPORTED_PATTERN`, `UNSUPPORTED_EFFECT`, `INVALID_TEXTURE_PATH`, `TEXTURE_LOAD_FAILED`, `MISSING_UV`, `UV_LAYER_NOT_FOUND`, `UNSUPPORTED_NORMAL_CONVENTION`, `COLORSPACE_CONFLICT`, `TEXTURE_ALPHA_CONFLICT`, `BINDING_CONFLICT`, `COLLISION`, `INTERNAL_ERROR` and `STALE_PLAN` (commit-time changes).
 
-Once commit starts, failures throw material errors (`bkMaterial`, `bkCode`, `bkMessage`, `bkHint`, optional `bkDetails`) instead of returning `ok:false`, so Baku `script.run` rolls back the whole batch, including newly created/copied materials, meshes, nodes and image datablocks. Commit re-checks target identity, face count, slot state, mesh/material sharing and name/ID collisions immediately before writing.
+`BINDING_CONFLICT` includes `error.details.conflicts`, an array of entries with `channel`, `kind`, `message` and record/live evidence such as `record_path`, `record_pattern`, `record_effects`, `live_node_type` or `live_node_name`. It is detected entirely during preflight; the scene, node trees and image datablocks remain unchanged.
+
+Once commit starts, failures throw material errors (`bkMaterial`, `bkCode`, `bkMessage`, `bkHint`, optional `bkDetails`) instead of returning `ok:false`, so Baku `script.run` rolls back the whole batch, including newly created/copied materials, meshes, nodes and image datablocks. Commit re-checks target identity, face count, slot state, mesh/material sharing and name/ID collisions immediately before writing, then verifies the detached mesh identity.
 
 For generated Psychoscript sources and tests the script exposes:
 
@@ -280,20 +301,20 @@ return bkCommitMaterialPlan(p.plan);
 3. Updating `sample/a` slot 1 faces `[2,3,4]` with a new absolute sRGB albedo texture triggers both mesh and material copy-on-write: only `sample/a` receives a copied mesh and cloned slot-1 material; `sample/b`, its mesh, its slot-1 material and slot 0 on both objects remain unchanged.
 4. A fixed-camera CPU Cycles render before and after the update is deterministic (0-pixel repeat difference); the changed object's image half differs while the unchanged object's half has 0 changed pixels. After saving the `.blend`, closing, reopening in a fresh GPU-less session and rendering again, the image is pixel-identical and `inspect` matches after normalizing Blender's rewritten relative `//` paths to their absolute `resolved_path` values.
 
-The fixture is structured to be shared later by UV, rendering, validation and optimization work; it currently lives in the material regression test until that shared fixture location is agreed.
+The fixture remains in `tests/material.sh` as the shared-write isolation, copy-on-write, CPU render and save/reopen regression. Its two UV layers are created only to exercise texture bindings and are not unwrapped, and its maps are constant-colour placeholders; do not promote it as a positive UV/baking example. A positive UV/baking fixture needs separated islands and asymmetric spatial maps from the UV author.
 
 ## Current limits and open points
 
-- **CLI wiring:** `bk material` command/help is not added here (shared Rust untouched); this branch's contract is the Psychoscript script invoked directly with `ba script.run`.
+- **CLI wiring:** the shared Rust `bk material` command wiring is owned by the coordinator; the script contract is positional `bk material <op> <part> [options-json]` merged into `{op, part, ...options}`. `scripts/material.js`, `tests/material.sh` and this doc are the branch deliverables and the tests run the script directly with `ba script.run`.
 - **Object-linked slot creation:** existing object-linked slots are inspected, updated and protected correctly (material cloned only when shared, mesh untouched), but the script does not expose an option to create a new object-slot override that avoids copying a shared mesh for data slots; data slots use copy-on-write mesh copies as required.
 - **Zero-face slots:** `update` requires an explicit nonempty face scope equal to the faces using the slot, so updating a slot that currently has 0 faces assigned cannot be expressed; assign faces to the slot first, or decide whether a separate slot-only edit is needed.
-- **Update rebuild semantics:** `update` rebuilds the node tree from the stored `bk_spec` or captured Principled values; arbitrary hand-authored node graphs are replaced with an explicit loss entry rather than preserved or baked.
-- **Baking:** procedural patterns/effects remain native Blender nodes and are reported as GLB reductions/losses; this script does not generate baked textures (baking belongs to the UV/baking workstream).
-- **Procedural coordinates:** patterns/effects use object-space coordinates scaled by `scale_m` metres. A shared material on differently scaled objects scales its pattern with the object; world-space mapping is not implemented.
+- **Update rebuild semantics:** `update` preserves live unrequested bindings/values and rejects unresolved node/record conflicts before writing, but rebuilds the resulting node tree from the reconciled spec. Hand-built materials without recorded metadata still report unmanaged node replacement in `losses`; managed materials with unrecognized conflicting chains are rejected with `BINDING_CONFLICT`.
+- **Baking:** procedural patterns/effects remain native Blender nodes and are reported as GLB reductions/losses; this script does not generate baked textures. Unwrapping, packing and baking belong to the UV author/workstream (`phase3/uv`).
+- **Procedural coordinates:** patterns/effects use Blender's Texture Coordinate `Object` output with mapping scale `1 / scale_m`. `scale_m` is in object-local mesh metres, not world-space metres; scene `scale_length` is not applied to procedural coordinates. A shared material on differently scaled objects scales its pattern with the object; world-space mapping is not implemented.
 - **Render/GPU scope:** CPU Cycles rendering and save/reopen were tested on Baku 0.7.5 Linux x64; GPU rendering and EEVEE were not tested.
-- **Texture path storage:** inputs require absolute paths; Blender can rewrite saved image paths to `//...` relative to the `.blend`. `inspect` exposes `filepath_raw` and absolute `resolved_path`; downstream delivery/freeze tooling should record both as it already does for dependencies.
-- **Shared fixture promotion:** confirmation is needed on the shared dual-slot fixture location/interfaces for UV, render, validation and optimization consumers before moving it out of `tests/material.sh`.
+- **Texture path storage:** inputs require absolute paths; Blender can rewrite saved image paths to `//...` relative to the `.blend`. Updates and `inspect` resolve `//...` against the current blend directory and reuse correctly located image datablocks; `inspect` exposes both `filepath_raw` and absolute `resolved_path`, and downstream delivery/freeze tooling should record both as it already does for dependencies.
+- **Shared fixture promotion:** keep the dual-slot fixture as the shared-write isolation regression. A UV/baking/export positive example needs a separate unwrapped, asymmetric fixture owned by the UV author rather than extracting this placeholder-UV fixture.
 
 ## Tests
 
-Run `bash tests/material.sh` with Baku 0.7.5 (`BK_BA` or `ba` on `PATH`; requires `python3`, `jq` and ImageMagick `magick`/`convert`). Set `MATERIAL_KEEP=1` to keep temporary outputs. The suite covers the dual-slot textured sample with shared mesh/material copy-on-write, CPU Cycles render difference isolation, save/reopen, all PBR channels and packed ORM/alpha/+Y normal/UV conventions, all eight presets, all eight procedural patterns, all five effects and blend modes, inspect read-only behaviour, 58 structured pre-write failures with zero scene/image residue, metric world/local face regions, assign/no-op and update face scopes, update merge and hand-material capture, separate-mesh shared-material and object-linked slot copy-on-write, preflight helper serialization without writes, post-write commit throws and uncaught rollback restoring scene and image datablocks, and unchanged external texture bytes.
+Run `bash tests/material.sh` with Baku 0.7.5 (`BK_BA` or `ba` on `PATH`; requires `python3`, `jq` and ImageMagick `magick`/`convert`). Set `MATERIAL_KEEP=1` to keep temporary outputs. The suite covers the dual-slot textured sample with shared mesh/material copy-on-write, CPU Cycles render difference isolation, save/reopen, relocated copies with the old texture directory readable/different and unavailable, preservation of hand-edited bindings and values, `BINDING_CONFLICT` no-write rejection, mesh COW identity owner/non-owner rules across create/update/assign plus reopen, all PBR channels and packed ORM/alpha/+Y normal/UV conventions, all eight presets, all eight procedural patterns, all five effects and blend modes, inspect read-only behaviour, 58 structured validation failures with zero scene/image residue, metric world/local face regions, assign/no-op and update face scopes, update merge and hand-material capture, separate-mesh shared-material and object-linked slot copy-on-write, preflight helper serialization without writes, post-write commit throws and uncaught rollback restoring scene and image datablocks, and unchanged external texture bytes.

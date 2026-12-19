@@ -45,11 +45,20 @@ export BAKU_GPU=0 MAGICK
 
 S_MAIN="bkmat-main-$$"
 S_REOPEN="bkmat-reopen-$$"
+S_RELOC1="bkmat-reloc1-$$"
+S_RELOC1R="bkmat-reloc1r-$$"
+S_RELOC2="bkmat-reloc2-$$"
+S_RELOC2R="bkmat-reloc2r-$$"
+S_MANUAL="bkmat-manual-$$"
+S_MANUALR="bkmat-manualr-$$"
+S_CONFLICT="bkmat-conflict-$$"
+S_ID="bkmat-id-$$"
+S_IDR="bkmat-idr-$$"
 S_PBR="bkmat-pbr-$$"
 S_SCOPE="bkmat-scope-$$"
 S_ROLL="bkmat-roll-$$"
 S_ROLL2="bkmat-roll2-$$"
-SESSIONS="$S_MAIN $S_REOPEN $S_PBR $S_SCOPE $S_ROLL $S_ROLL2"
+SESSIONS="$S_MAIN $S_REOPEN $S_RELOC1 $S_RELOC1R $S_RELOC2 $S_RELOC2R $S_MANUAL $S_MANUALR $S_CONFLICT $S_ID $S_IDR $S_PBR $S_SCOPE $S_ROLL $S_ROLL2"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -181,6 +190,8 @@ solid = lambda r, g, b, a=255: (lambda x, y, w, h: (r, g, b, a))
 write_png("albedo_base.png", 16, 16, solid(210, 110, 40))
 write_png("albedo_accent.png", 16, 16, solid(30, 90, 200))
 write_png("albedo_changed.png", 16, 16, solid(240, 190, 20))
+write_png("reloc_blue.png", 16, 16, solid(20, 80, 235))
+write_png("reloc_green.png", 16, 16, solid(30, 200, 90))
 write_png("albedo_alpha.png", 16, 16, lambda x, y, w, h: (230, 120, 60, int(80 + 175 * x / (w - 1))))
 write_png("orm.png", 16, 16, solid(200, 120, 40))
 write_png("normal.png", 16, 16, lambda x, y, w, h: (128 + (x % 2), 128 + (y % 2), 255, 255))
@@ -642,6 +653,311 @@ for rep in (a_post, b_post):
             assert img["colorspace"] in ("sRGB", "Non-Color"), img
 assert os.path.exists(a_post["materials"][1]["images"][0]["resolved_path"])
 print("ok: dual-slot textured sample, shared COW, CPU render diff, save/reopen")
+PY
+
+# ---------------------------------------------------------------------------
+# 1b. Relocated copies, live update bindings, manual edits and conflicts
+# ---------------------------------------------------------------------------
+log "1b. Relocated copies, live bindings, manual edits and pre-write conflicts"
+RELOC1="$WORK/reloc-readable"
+RELOC2="$WORK/reloc-missing"
+mkdir -p "$RELOC1" "$RELOC2"
+cp "$WORK/dual.blend" "$RELOC1/dual.blend"
+cp -R "$TEX" "$RELOC1/tex"
+cp "$TEX/reloc_blue.png" "$RELOC1/tex/albedo_changed.png"
+cp "$WORK/dual.blend" "$RELOC2/dual.blend"
+cp -R "$TEX" "$RELOC2/tex"
+cp "$TEX/reloc_green.png" "$RELOC2/tex/albedo_changed.png"
+
+cat > "$WORK/meta_probe.js" <<'JS'
+const a = D.objects.get("SampleA");
+const mat = a.material_slots[1].material;
+const spec = JSON.parse(mat["bk_spec"]);
+const paths = {};
+for (const key of Object.keys(spec.textures)) paths[key] = spec.textures[key].path;
+const bsdfNode = Array.from(mat.node_tree.nodes).find((n) => n.type === "BSDF_PRINCIPLED");
+const metalSocket = bsdfNode ? bsdfNode.inputs.get("Metallic") : null;
+const iorSocket = bsdfNode ? bsdfNode.inputs.get("IOR") : null;
+return {
+  material: mat.name,
+  metallic: spec.metallic,
+  ior: spec.ior,
+  paths: paths,
+  live_metallic: metalSocket ? metalSocket.default_value : null,
+  live_ior: iorSocket ? iorSocket.default_value : null,
+  image_count: D.images.length,
+  image_names: Array.from(D.images, (img) => img.name)
+};
+JS
+
+ba --session "$S_RELOC1" session.open --path "$RELOC1/dual.blend" > "$WORK/reloc1_open.json"
+state_snapshot "$S_RELOC1" "$WORK/reloc1_before_state.json"
+run_material "$S_RELOC1" '{"op":"update","part":"sample/a","slot":1,"faces":[2,3,4],"ior":1.6}' "$WORK/reloc1_update.json"
+state_snapshot "$S_RELOC1" "$WORK/reloc1_after_state.json"
+run_script "$S_RELOC1" "$WORK/meta_probe.js" '{}' "$WORK/reloc1_meta.json"
+ba --session "$S_RELOC1" render.frame --path "$WORK/reloc1_after.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/reloc1_render.json"
+ba --session "$S_RELOC1" session.save --path "$RELOC1/updated.blend" > "$WORK/reloc1_save.json"
+close_session "$S_RELOC1"
+ba --session "$S_RELOC1R" session.open --path "$RELOC1/updated.blend" > "$WORK/reloc1_reopen.json"
+run_script "$S_RELOC1R" "$WORK/meta_probe.js" '{}' "$WORK/reloc1_reopen_meta.json"
+run_material "$S_RELOC1R" '{"op":"inspect","part":"sample/a"}' "$WORK/reloc1_inspect.json"
+ba --session "$S_RELOC1R" render.frame --path "$WORK/reloc1_reopen.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/reloc1_reopen_render.json"
+
+mv "$TEX" "$WORK/tex.hidden"
+ba --session "$S_RELOC2" session.open --path "$RELOC2/dual.blend" > "$WORK/reloc2_open.json"
+state_snapshot "$S_RELOC2" "$WORK/reloc2_before_state.json"
+run_material "$S_RELOC2" '{"op":"update","part":"sample/a","slot":1,"faces":[2,3,4],"ior":1.6}' "$WORK/reloc2_update.json"
+state_snapshot "$S_RELOC2" "$WORK/reloc2_after_state.json"
+run_script "$S_RELOC2" "$WORK/meta_probe.js" '{}' "$WORK/reloc2_meta.json"
+ba --session "$S_RELOC2" render.frame --path "$WORK/reloc2_after.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/reloc2_render.json"
+mv "$WORK/tex.hidden" "$TEX"
+ba --session "$S_RELOC2" session.save --path "$RELOC2/updated.blend" > "$WORK/reloc2_save.json"
+close_session "$S_RELOC2"
+ba --session "$S_RELOC2R" session.open --path "$RELOC2/updated.blend" > "$WORK/reloc2_reopen.json"
+run_script "$S_RELOC2R" "$WORK/meta_probe.js" '{}' "$WORK/reloc2_reopen_meta.json"
+run_material "$S_RELOC2R" '{"op":"inspect","part":"sample/a"}' "$WORK/reloc2_inspect.json"
+
+ba --session "$S_MANUAL" session.open --path "$WORK/dual.blend" > "$WORK/manual_open.json"
+cat > "$WORK/manual_edit.js" <<'JS'
+const a = D.objects.get("SampleA");
+const mat = a.material_slots[1].material;
+let baseNode = null;
+for (const node of mat.node_tree.nodes) {
+  if (node.type === "TEX_IMAGE" && node.name === "Texture base_color") baseNode = node;
+}
+if (!baseNode) throw new Error("missing Texture base_color node");
+const accent = D.images.get("albedo_accent.png");
+if (!accent) throw new Error("missing albedo_accent.png image");
+baseNode.image = accent;
+const bsdfNode = Array.from(mat.node_tree.nodes).find((n) => n.type === "BSDF_PRINCIPLED");
+bsdfNode.inputs.get("Metallic").default_value = 0.75;
+return {
+  material: mat.name,
+  base_image: baseNode.image.name,
+  metallic: bsdfNode.inputs.get("Metallic").default_value,
+  images: D.images.length
+};
+JS
+run_script "$S_MANUAL" "$WORK/manual_edit.js" '{}' "$WORK/manual_edit.json"
+state_snapshot "$S_MANUAL" "$WORK/manual_pre_state.json"
+ba --session "$S_MANUAL" render.frame --path "$WORK/manual_before.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/manual_before_render.json"
+run_material "$S_MANUAL" '{"op":"update","part":"sample/a","slot":1,"faces":[2,3,4],"ior":1.6}' "$WORK/manual_update.json"
+state_snapshot "$S_MANUAL" "$WORK/manual_post_state.json"
+run_script "$S_MANUAL" "$WORK/meta_probe.js" '{}' "$WORK/manual_meta.json"
+ba --session "$S_MANUAL" render.frame --path "$WORK/manual_after.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/manual_after_render.json"
+ba --session "$S_MANUAL" session.save --path "$WORK/manual.blend" > "$WORK/manual_save.json"
+close_session "$S_MANUAL"
+ba --session "$S_MANUALR" session.open --path "$WORK/manual.blend" > "$WORK/manual_reopen.json"
+run_script "$S_MANUALR" "$WORK/meta_probe.js" '{}' "$WORK/manual_reopen_meta.json"
+run_material "$S_MANUALR" '{"op":"inspect","part":"sample/a"}' "$WORK/manual_inspect.json"
+ba --session "$S_MANUALR" render.frame --path "$WORK/manual_reopen.png" --camera Cam --preset scene \
+  --engine CYCLES --device CPU --samples 8 --width 192 --height 96 --attach none > "$WORK/manual_reopen_render.json"
+
+ba --session "$S_CONFLICT" session.open --path "$WORK/dual.blend" > "$WORK/conflict_open.json"
+cat > "$WORK/conflict_edit.js" <<'JS'
+const a = D.objects.get("SampleA");
+const mat = a.material_slots[1].material;
+const bsdfNode = Array.from(mat.node_tree.nodes).find((n) => n.type === "BSDF_PRINCIPLED");
+const noise = mat.node_tree.nodes.new("ShaderNodeTexNoise");
+mat.node_tree.links.new(noise.outputs.get("Color"), bsdfNode.inputs.get("Base Color"));
+return { material: mat.name, base_source: noise.type };
+JS
+run_script "$S_CONFLICT" "$WORK/conflict_edit.js" '{}' "$WORK/conflict_edit.json"
+state_snapshot "$S_CONFLICT" "$WORK/conflict_before.json"
+expect_material_error "$S_CONFLICT" "binding_conflict" '{"op":"update","part":"sample/a","slot":1,"faces":[2,3,4],"ior":1.6}' BINDING_CONFLICT
+state_snapshot "$S_CONFLICT" "$WORK/conflict_after.json"
+
+python3 - "$WORK" "$TEX" "$RELOC1" "$RELOC2" <<'PY'
+import json, os, subprocess, sys
+w, tex, reloc1, reloc2 = sys.argv[1:5]
+magick = os.environ["MAGICK"]
+
+def res(name):
+    with open(os.path.join(w, name)) as f:
+        return json.load(f)
+
+def near(a, b, tol=1e-4):
+    return abs(float(a) - float(b)) <= tol
+
+def check_paths(spec, root):
+    expected = {
+        "base_color": "albedo_changed.png",
+        "roughness": "orm.png",
+        "normal": "normal.png",
+    }
+    assert sorted(spec["textures"]) == sorted(expected), sorted(spec["textures"])
+    for channel, filename in expected.items():
+        want = os.path.join(root, "tex", filename)
+        got = spec["textures"][channel]["path"]
+        assert got == want, (channel, got, want)
+
+# Relocated blend with old directory readable but different content.
+u1 = res("reloc1_update.json.res")
+assert u1["ok"] is True and u1["changed"] is True and u1["operation"] == "update"
+assert u1["cow"]["mesh_copied"] is False and u1["cow"]["material_copied"] is False
+assert near(u1["spec"]["ior"], 1.6)
+check_paths(u1["spec"], reloc1)
+images1 = {img["name"] for img in u1["material"]["images"]}
+assert images1 == {"albedo_changed.png", "normal.png", "orm.png"}, images1
+assert u1["writes"]["images"] == [], u1["writes"]["images"]
+b1 = res("reloc1_before_state.json.res")
+a1 = res("reloc1_after_state.json.res")
+assert b1["images"] == a1["images"], "relocated update changed or duplicated image datablocks"
+assert all(".001" not in img["name"] for img in a1["images"])
+for img in a1["images"]:
+    assert img["resolved"].startswith(reloc1 + os.sep + "tex" + os.sep), img
+m1 = res("reloc1_meta.json.res")
+assert near(m1["ior"], 1.6) and near(m1["live_ior"], 1.6)
+for channel, path in m1["paths"].items():
+    assert path.startswith(reloc1 + os.sep + "tex" + os.sep), (channel, path)
+assert m1["image_count"] == len(b1["images"])
+m1r = res("reloc1_reopen_meta.json.res")
+assert m1r == m1, (m1, m1r)
+ins1 = res("reloc1_inspect.json.res")
+assert ins1["ok"] is True and ins1["read_only"] is True
+for mat in ins1["materials"]:
+    for img in mat["images"]:
+        assert img["resolved_path"].startswith(reloc1 + os.sep + "tex" + os.sep), img
+        assert img["missing"] is False and img["size"] == [16, 16], img
+
+# Relocated blend while the stored old absolute directory is unavailable.
+u2 = res("reloc2_update.json.res")
+assert u2["ok"] is True and u2["changed"] is True and u2["operation"] == "update"
+assert u2["cow"]["mesh_copied"] is False and u2["cow"]["material_copied"] is False
+assert near(u2["spec"]["ior"], 1.6)
+check_paths(u2["spec"], reloc2)
+images2 = {img["name"] for img in u2["material"]["images"]}
+assert images2 == {"albedo_changed.png", "normal.png", "orm.png"}, images2
+assert u2["writes"]["images"] == [], u2["writes"]["images"]
+b2 = res("reloc2_before_state.json.res")
+a2 = res("reloc2_after_state.json.res")
+assert b2["images"] == a2["images"], "unavailable old directory caused duplicate images"
+assert all(".001" not in img["name"] for img in a2["images"])
+for img in a2["images"]:
+    assert img["resolved"].startswith(reloc2 + os.sep + "tex" + os.sep), img
+m2 = res("reloc2_meta.json.res")
+for channel, path in m2["paths"].items():
+    assert path.startswith(reloc2 + os.sep + "tex" + os.sep), (channel, path)
+m2r = res("reloc2_reopen_meta.json.res")
+assert m2r == m2, (m2, m2r)
+ins2 = res("reloc2_inspect.json.res")
+assert ins2["ok"] is True
+for mat in ins2["materials"]:
+    for img in mat["images"]:
+        assert img["resolved_path"].startswith(reloc2 + os.sep + "tex" + os.sep), img
+        assert img["missing"] is False and img["size"] == [16, 16], img
+
+# Hand-edited base color image and metallic survive an IOR-only update.
+manual_edit = res("manual_edit.json.res")
+assert manual_edit["base_image"] == "albedo_accent.png"
+assert near(manual_edit["metallic"], 0.75)
+um = res("manual_update.json.res")
+assert um["ok"] is True and um["changed"] is True and um["operation"] == "update"
+assert um["losses"] == [], um["losses"]
+assert um["spec"]["textures"]["base_color"]["path"] == os.path.join(tex, "albedo_accent.png")
+assert near(um["spec"]["metallic"], 0.75) and near(um["spec"]["ior"], 1.6)
+assert near(um["material"]["pbr"]["metallic"]["value"], 0.75)
+assert near(um["material"]["pbr"]["ior"]["value"], 1.6)
+manual_names = {img["name"] for img in um["material"]["images"]}
+assert "albedo_accent.png" in manual_names and "albedo_changed.png" not in manual_names, manual_names
+assert um["writes"]["images"] == []
+assert res("manual_pre_state.json.res")["images"] == res("manual_post_state.json.res")["images"]
+mm = res("manual_meta.json.res")
+assert near(mm["metallic"], 0.75) and near(mm["live_metallic"], 0.75)
+assert near(mm["ior"], 1.6) and near(mm["live_ior"], 1.6)
+assert mm["paths"]["base_color"] == os.path.join(tex, "albedo_accent.png")
+mmr = res("manual_reopen_meta.json.res")
+for key in ("material", "metallic", "ior", "paths", "live_metallic", "live_ior"):
+    assert mmr[key] == mm[key], (key, mm, mmr)
+assert mmr["image_count"] >= 4 and all(".001" not in name for name in mmr["image_names"]), mmr
+insm = res("manual_inspect.json.res")
+assert insm["ok"] is True
+slot1_mat = next(m for m in insm["materials"] if m["name"] == um["material"]["name"])
+assert near(slot1_mat["pbr"]["metallic"]["value"], 0.75)
+assert near(slot1_mat["pbr"]["ior"]["value"], 1.6)
+assert "albedo_accent.png" in {img["name"] for img in slot1_mat["images"]}
+assert all(".001" not in img["name"] for img in insm["materials"][0]["images"] + insm["materials"][1]["images"])
+
+# Replacing the recorded texture with an unrecognized procedural chain rejects before writes.
+conflict = res("err-binding_conflict.json.res")
+assert conflict["ok"] is False and conflict["changed"] is False
+err = conflict["error"]
+assert err["code"] == "BINDING_CONFLICT"
+assert "base_color" in err["message"] and isinstance(err["hint"], str) and err["hint"]
+conflicts = err["details"]["conflicts"]
+assert isinstance(conflicts, list) and conflicts
+bc = next(c for c in conflicts if c["channel"] == "base_color")
+assert bc["kind"] == "live_chain_replaced_texture", bc
+assert bc["record_path"].endswith("/albedo_changed.png") and bc["live_node_type"] == "TEX_NOISE", bc
+assert res("conflict_before.json.res") == res("conflict_after.json.res"), "conflict rejection mutated the scene"
+
+# CPU renders confirm relocated textures, preserved manual edits and reopen stability.
+def load_rgb(path):
+    raw = subprocess.run([magick, os.path.join(w, path), "-depth", "8", "rgb:-"],
+                         check=True, capture_output=True).stdout
+    assert len(raw) == 192 * 96 * 3, len(raw)
+    return raw
+
+def diff_halves(a, b):
+    A = load_rgb(a)
+    B = load_rgb(b)
+    left = right = 0
+    maxl = maxr = 0
+    for i in range(192 * 96):
+        x = i % 192
+        d = max(abs(A[i * 3 + j] - B[i * 3 + j]) for j in range(3))
+        if x < 96:
+            if d > 1: left += 1
+            if d > maxl: maxl = d
+        else:
+            if d > 1: right += 1
+            if d > maxr: maxr = d
+    return left, right, maxl, maxr
+
+for name in ("reloc1_render.json", "reloc1_reopen_render.json", "reloc2_render.json",
+             "manual_before_render.json", "manual_after_render.json", "manual_reopen_render.json"):
+    r = res(name)
+    assert r["device"] == "CPU" and r["engine"] == "CYCLES", (name, r)
+    assert r["width"] == 192 and r["height"] == 96 and r["stats"]["is_blank"] is False, (name, r)
+assert diff_halves("reloc1_after.png", "reloc1_reopen.png") == (0, 0, 0, 0)
+assert diff_halves("manual_after.png", "manual_reopen.png") == (0, 0, 0, 0)
+
+orig_before = load_rgb("before.png")
+orig_after = load_rgb("after.png")
+mask = []
+for i in range(192 * 96):
+    if i % 192 >= 96:
+        continue
+    d = max(abs(orig_before[i * 3 + j] - orig_after[i * 3 + j]) for j in range(3))
+    if d > 12:
+        mask.append(i)
+assert len(mask) > 500, len(mask)
+
+def mean_rgb(name):
+    raw = load_rgb(name)
+    total = [0, 0, 0]
+    for i in mask:
+        for j in range(3):
+            total[j] += raw[i * 3 + j]
+    n = len(mask)
+    return [v / n for v in total]
+
+r1 = mean_rgb("reloc1_after.png")
+assert r1[2] > r1[0] * 1.2 and r1[2] > r1[1] * 1.05, r1
+r2 = mean_rgb("reloc2_after.png")
+assert r2[1] > r2[0] * 1.2 and r2[1] > r2[2] * 1.05, r2
+mb = mean_rgb("manual_before.png")
+ma = mean_rgb("manual_after.png")
+assert mb[2] > mb[0] * 1.2, mb
+assert ma[2] > ma[0] * 1.2, ma
+assert diff_halves("manual_after.png", "after.png")[0] > 1000
+assert diff_halves("manual_before.png", "manual_after.png")[0] < diff_halves("manual_before.png", "after.png")[0]
+print("ok: relocated copies, live binding preservation, manual edits, conflict rejection and CPU renders")
 PY
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1601,182 @@ print("ok: metric region faces, update in-place, assign, separate-mesh and objec
 PY
 
 # ---------------------------------------------------------------------------
+# 3b. Mesh copy-on-write identity follows the parts owner rules
+# ---------------------------------------------------------------------------
+log "3b. Mesh copy-on-write identity follows parts owner rules and survives reopen"
+cat > "$WORK/identity_setup.js" <<'JS'
+function makeMat(name, rgb) {
+  const mat = D.materials.new(name);
+  mat.use_nodes = true;
+  if (rgb) {
+    const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+    if (bsdf) bsdf.inputs.get("Base Color").default_value = [rgb[0], rgb[1], rgb[2], 1];
+  }
+  return mat;
+}
+function makeMesh(name, meshId, ownerId) {
+  const me = D.meshes.new(name);
+  me.from_pydata(
+    [[-.25,-.25,-.25],[.25,-.25,-.25],[.25,.25,-.25],[-.25,.25,-.25],
+     [-.25,-.25,.25],[.25,-.25,.25],[.25,.25,.25],[-.25,.25,.25]],
+    [],
+    [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+  );
+  me.update();
+  me["bk_id"] = meshId;
+  me["bk_object_id"] = ownerId;
+  return me;
+}
+function addObj(name, id, me, x, y) {
+  const ob = D.objects.new(name, me);
+  C.scene.collection.objects.link(ob);
+  ob.location = [x, y, 0];
+  ob["bk_id"] = id;
+  return ob;
+}
+const cme = makeMesh("CreateMesh", "create/mesh/box", "create/owner");
+addObj("CreateOwner", "create/owner", cme, 0, 0);
+addObj("CreateInstance", "create/instance", cme, 0, 1);
+const ume = makeMesh("UpdateMesh", "update/mesh/box", "update/owner");
+ume.materials.append(makeMat("UpdateBase", [0.2, 0.3, 0.4]));
+addObj("UpdateOwner", "update/owner", ume, 2, 0);
+addObj("UpdateInstA", "update/inst-a", ume, 2, 1);
+addObj("UpdateInstB", "update/inst-b", ume, 2, 2);
+const ame = makeMesh("AssignMesh", "assign/mesh/box", "assign/owner");
+ame.materials.append(makeMat("AssignA", [0.5, 0.1, 0.1]));
+ame.materials.append(makeMat("AssignB", [0.1, 0.5, 0.1]));
+const collision = makeMat("AssignCollision", null);
+collision["bk_id"] = "assign/instance/mesh";
+addObj("AssignOwner", "assign/owner", ame, 4, 0);
+addObj("AssignInstance", "assign/instance", ame, 4, 1);
+return { ok: true, objects: D.objects.length };
+JS
+cat > "$WORK/identity_probe.js" <<'JS'
+function prop(id, key) {
+  if (!id || typeof id.keys !== "function") return null;
+  let keys = [];
+  try { keys = Array.from(id.keys()); } catch (e) { return null; }
+  if (keys.indexOf(key) === -1) return null;
+  const value = id[key];
+  return value === undefined ? null : value;
+}
+const objects = [];
+for (const ob of D.objects) {
+  if (ob.type !== "MESH") continue;
+  const slots = [];
+  for (const slot of ob.material_slots) slots.push(slot.material ? slot.material.name : null);
+  objects.push({ name: ob.name, id: prop(ob, "bk_id"), mesh: ob.data ? ob.data.name : null, slots: slots });
+}
+objects.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const meshes = [];
+for (const me of D.meshes) {
+  meshes.push({
+    name: me.name,
+    id: prop(me, "bk_id"),
+    object_id: prop(me, "bk_object_id"),
+    users: me.users,
+    faces: me.polygons.length,
+    face_indices: Array.from(me.polygons, (p) => p.material_index),
+    materials: Array.from(me.materials, (m) => (m ? m.name : null))
+  });
+}
+meshes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const ids = [];
+for (const store of [D.objects, D.meshes, D.materials, D.collections]) {
+  for (const item of store) {
+    const id = prop(item, "bk_id");
+    if (typeof id === "string" || typeof id === "number" || typeof id === "boolean") ids.push(String(id));
+  }
+}
+const seen = new Set();
+const duplicates = [];
+for (const id of ids) {
+  if (seen.has(id) && duplicates.indexOf(id) === -1) duplicates.push(id);
+  seen.add(id);
+}
+duplicates.sort();
+return { objects: objects, meshes: meshes, duplicates: duplicates };
+JS
+
+reset_session "$S_ID"
+run_script "$S_ID" "$WORK/identity_setup.js" '{}' "$WORK/id_setup.json"
+run_material "$S_ID" '{"op":"create","part":"create/instance","slot":0,"faces":"all","name":"CreateMat","preset":"plastic"}' "$WORK/id_create.json"
+run_material "$S_ID" '{"op":"update","part":"update/owner","slot":0,"faces":"all","base_color":"#2266aa","roughness":0.4}' "$WORK/id_update.json"
+run_material "$S_ID" '{"op":"assign","part":"assign/instance","slot":1,"faces":[0]}' "$WORK/id_assign.json"
+run_script "$S_ID" "$WORK/identity_probe.js" '{}' "$WORK/id_probe.json"
+ba --session "$S_ID" session.save --path "$WORK/identity.blend" > "$WORK/id_save.json"
+close_session "$S_ID"
+ba --session "$S_IDR" session.open --path "$WORK/identity.blend" > "$WORK/id_open.json"
+run_script "$S_IDR" "$WORK/identity_probe.js" '{}' "$WORK/id_reopen_probe.json"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+
+def res(name):
+    with open(os.path.join(w, name)) as f:
+        return json.load(f)
+
+probe = res("id_probe.json.res")
+reopen = res("id_reopen_probe.json.res")
+assert probe == reopen, "mesh identity probe changed after save/reopen"
+assert probe["duplicates"] == [], probe["duplicates"]
+objects = {row["name"]: row for row in probe["objects"]}
+meshes = {row["name"]: row for row in probe["meshes"]}
+
+def mesh_of(name):
+    return meshes[objects[name]["mesh"]]
+
+# create on a non-owner instance: target copy gets its own ID/object association,
+# owner keeps the shared source mesh identity.
+cres = res("id_create.json.res")
+assert cres["ok"] is True and cres["cow"]["mesh_copied"] is True
+cinst = mesh_of("CreateInstance")
+cowner = mesh_of("CreateOwner")
+assert cinst["name"] != cowner["name"]
+assert cinst["id"] == "create/instance/mesh" and cinst["object_id"] == "create/instance", cinst
+assert cowner["id"] == "create/mesh/box" and cowner["object_id"] == "create/owner", cowner
+assert objects["CreateInstance"]["slots"] == ["CreateMat"]
+assert objects["CreateOwner"]["slots"] == []
+assert cinst["users"] == 1 and cowner["users"] == 1
+
+# update the owner while two instances remain: the owner's detached copy keeps
+# the original identity; the remaining shared mesh moves to the deterministic
+# first remaining owner (UpdateInstA) and stays shared with UpdateInstB.
+ures = res("id_update.json.res")
+assert ures["ok"] is True and ures["cow"]["mesh_copied"] is True
+assert ures["cow"]["material_copied"] is True
+uowner = mesh_of("UpdateOwner")
+urem = mesh_of("UpdateInstA")
+assert objects["UpdateInstA"]["mesh"] == objects["UpdateInstB"]["mesh"]
+assert urem["name"] != uowner["name"]
+assert uowner["id"] == "update/mesh/box" and uowner["object_id"] == "update/owner", uowner
+assert urem["id"] == "update/inst-a/mesh" and urem["object_id"] == "update/inst-a", urem
+assert urem["users"] == 2 and uowner["users"] == 1
+assert ures["slot"]["material"] == uowner["materials"][0]
+assert urem["materials"] == ["UpdateBase"]
+assert objects["UpdateInstA"]["slots"] == ["UpdateBase"]
+assert objects["UpdateInstB"]["slots"] == ["UpdateBase"]
+
+# assign on a non-owner instance: target copy gets target/mesh with a unique
+# suffix because a material datablock already claims that ID; old owner mesh
+# keeps its identity and face assignments.
+ares = res("id_assign.json.res")
+assert ares["ok"] is True and ares["changed"] is True and ares["cow"]["mesh_copied"] is True
+ainst = mesh_of("AssignInstance")
+aowner = mesh_of("AssignOwner")
+assert ainst["name"] != aowner["name"]
+assert ainst["id"] == "assign/instance/mesh-2" and ainst["object_id"] == "assign/instance", ainst
+assert aowner["id"] == "assign/mesh/box" and aowner["object_id"] == "assign/owner", aowner
+assert ainst["face_indices"] == [1, 0, 0, 0, 0, 0], ainst["face_indices"]
+assert aowner["face_indices"] == [0, 0, 0, 0, 0, 0], aowner["face_indices"]
+assert objects["AssignInstance"]["slots"] == ["AssignA", "AssignB"]
+assert objects["AssignOwner"]["slots"] == ["AssignA", "AssignB"]
+assert all(m["id"] is None or m["id"] not in ("",) for m in probe["meshes"])
+print("ok: mesh COW identity follows owner/non-owner rules, keeps unique IDs and survives reopen")
+PY
+
+# ---------------------------------------------------------------------------
 # 4. Preflight/commit helpers, post-write throws and uncaught rollback
 # ---------------------------------------------------------------------------
 log "4. Preflight/commit helpers, post-write throws and rollback"
@@ -1416,4 +1908,3 @@ PY
 
 (cd "$TEX" && sha256sum -c "$WORK/tex.sha" >/dev/null) || fail "external texture fixtures were modified"
 log "all material checks passed"
-
