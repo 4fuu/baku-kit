@@ -2,14 +2,14 @@
 
 `scripts/basecolor.js` is one Baku Psychoscript program for Baku 0.7.5. It reads the live material graph of an isolated delivery copy, traces the active Cycles Material Output to its directly connected Principled BSDF, and bakes only the original Base Color input through a temporary strength-1 Emission node on CPU Cycles. The live graph is never rebuilt or updated first and is restored after the run.
 
-The Rust CLI is not wired on this branch; the coordinator owns CLI integration. Invoke the script directly:
+The Rust CLI is not wired on this branch; the coordinator owns Rust freezing, digests, final PNG review and CLI integration. Invoke the script directly:
 
 ```sh
 ba --session basecolor --root /path/to/delivery script.run --path scripts/basecolor.js \
   --params '{"op":"basecolor","part":"fixture/panel","target_uv":"BakeUV","resolution":128,"margin_px":2,"output":"/path/to/delivery/out/panel.png"}'
 ```
 
-`--root` should cover the output path so the script can refuse an existing file. The output is an external PNG in a new delivery directory; nothing is packed into the `.blend` and no source file or texture is saved or modified.
+`--root` must cover the frozen source textures, the output path and its existing parent directory so every file check can use `fs.stat`. The output is an external PNG in a new delivery directory; nothing is packed into the `.blend` and no source file or texture is saved or modified.
 
 ## Contract
 
@@ -19,50 +19,61 @@ The params object is:
 {"op":"basecolor","part":"<unique string bk_id>","target_uv":"<UV layer>","output":"<new .png>","resolution":1024,"margin_px":0,"encoding":"srgb","out_of_range":"clamp"}
 ```
 
-- `op` must be `basecolor`. `part` is a nonempty unique string `bk_id` on an active-scene `MESH`; missing, duplicate, non-mesh or empty meshes use the same target errors as the UV sample.
-- `target_uv` is an existing target UV layer name. `resolution` is an integer in `1..4096`. `margin_px` is an integer in `0..64`; it is both the Cycles bake dilation margin and the minimum required target-UV border/island margin. `output` must end in `.png`; `encoding` only accepts `srgb`; `out_of_range` only accepts `clamp` (linear channels clamp to `[0,1]` before sRGB encoding). Unknown options are rejected.
-- Preflight failures return `{ok:false, changed:false, error:{code, message, hint, details?}}` and do not create or overwrite the output PNG. Bake and write failures after preflight throw so Baku's atomic `script.run` rollback removes or restores any file touched by `image.save`.
-- Success returns `{ok:true, changed:false, read_only:false, generator:"baku-kit/basecolor", schema:1, operation:"basecolor", params, units:"meters", axes:{up:"Z",width:"X",front:"-Y"}, part, mesh, derived, report}`. `changed:false` means the live scene is restored: temporary objects, meshes, material copies and images are removed, selection/active object, render engine, Cycles device/samples/denoise and UV activation are restored.
+- `op` must be `basecolor`. `part` is a nonempty unique string `bk_id` on an active-scene `MESH`; missing, duplicate, non-mesh or empty meshes use the target errors below.
+- `target_uv` is an existing target UV layer name. `resolution` is an integer in `1..4096`. `margin_px` is an integer in `0..64`; it is both the Cycles final dilation margin and the minimum required target-UV border/island margin. `output` must end in `.png`; `encoding` only accepts `srgb`; `out_of_range` only accepts `clamp` (linear channels clamp to `[0,1]` before sRGB encoding). Unknown options are rejected.
+- Preflight, bake and pre-save validation failures return `{ok:false, changed:false, error:{code, message, hint, details?}}` and do not create or overwrite the output PNG. A failure from `ba.image.save` itself propagates as a script error so Baku's atomic `script.run` rollback removes or restores any file touched by `image.save`.
+- Success returns `{ok:true, changed:false, read_only:false, generator:"baku-kit/basecolor", schema:1, operation:"basecolor", params, units:"meters", axes:{up:"Z",width:"X",front:"-Y"}, part, mesh, derived, report}`. `changed:false` means the live scene is restored by this program. External snapshot/reopen checks remain required; `all_ok` is not a substitute for them.
 
-## Live material tracing
+## Live material and image tracing
 
 For every material slot used by at least one polygon (unused slots are ignored):
 
 1. The live material must use nodes. Exactly one `ShaderNodeOutputMaterial` targeting `ALL` or `CYCLES` must exist and be active. Zero or multiple eligible outputs return `AMBIGUOUS_OUTPUT`.
 2. Its `Surface` must be linked directly from a `ShaderNodeBsdfPrincipled` `BSDF`. Mix shaders, direct Emission/Diffuse BSDF outputs and other shader nodes return `UNSUPPORTED_MATERIAL` with `details.reason:"non_principled_surface"`. The active direct Principled is used; unrelated or unconnected Principled nodes are ignored.
-3. The original Base Color input is copied to a temporary `ShaderNodeEmission` at Strength `1`. If Base Color is linked, the original upstream socket is reconnected to the Emission Color; if unlinked, the Base Color default value is copied. The original Principled metallic, emission and other shader inputs do not affect the emitted color.
-4. Supported linked Base Color sources for this first sample are direct `ShaderNodeTexImage` `Color` outputs; `ShaderNodeRGB` nodes and other color-node chains are currently rejected. Image Texture requires a readable image (`size > 0`) and an explicit `ShaderNodeUVMap` connected directly to its `Vector` input; the named source UV layer must exist on the mesh. Unlinked texture Vector returns `AMBIGUOUS_SOURCE_UV`; missing source layer returns `SOURCE_UV_NOT_FOUND`; missing image pixels returns `MISSING_TEXTURE`. Other Base Color nodes (including vertex color/Attribute nodes and view-dependent shader nodes) return `UNSUPPORTED_MATERIAL`.
-5. The copied material gets a temporary image node named `BK_BaseColorTarget` pointing to the one shared linear target image. Every used slot therefore writes the same target image; target-UV overlap is checked once across all faces and slots.
+3. Every live link on the used Surface -> Base Color -> Image Texture chain is checked before baking: `link.is_valid` must be true, `link.is_muted` must be false, endpoints must exist and match the expected sockets, and the connected nodes must not be muted. Muted or invalid links return `UNSUPPORTED_MATERIAL` with `details.reason` `"muted_link"`, `"invalid_link"` or `"muted_node"`; a muted link is never silently bypassed or replaced by the default value.
+4. The original Base Color input is copied to a temporary `ShaderNodeEmission` at Strength `1`. If Base Color is linked, the original live upstream socket is reconnected to the Emission Color; if unlinked, the Base Color default value is copied. The original Principled metallic, emission and other shader inputs do not affect the emitted color.
+5. Supported linked Base Color sources are direct `ShaderNodeTexImage` `Color` outputs; `ShaderNodeRGB`, mix/remap nodes, vertex color/Attribute nodes and other color chains return `UNSUPPORTED_MATERIAL`.
+6. The first sample narrows texture sampling to a provable subset:
+   - Textures must use `projection:"FLAT"`, `interpolation:"Closest"` and `extension:"REPEAT"`; other modes return `UNSUPPORTED_MATERIAL` with `details.reason:"unsupported_texture_sampling"`.
+   - Image Texture `Vector` must be connected directly from a live `ShaderNodeUVMap` `UV` output with a nonempty layer name that exists on the target mesh. Implicit/unlinked coordinates return `AMBIGUOUS_SOURCE_UV`; missing layers return `SOURCE_UV_NOT_FOUND`.
+   - All used loops of the referenced source UV layer must be finite and inside `[0,1]`; otherwise `SOURCE_UV_OUT_OF_RANGE` is returned before baking. With `Closest` + `REPEAT` this makes nearest-texel sampling predictable by an external decoder.
+   - The image must be one clean, ordinary, external file: `source == "FILE"`, not packed, not dirty (`is_dirty == false`), one tile, non-float PNG 8-bit RGB/RGBA (`depth` 24 or 32), `sRGB` color space, with a nonempty external path that resolves to a nonempty regular file under the script `fs` root. Generated, viewer, sequence, movie, tiled, packed, dirty, non-PNG, float, non-sRGB or non-regular images return `UNSUPPORTED_IMAGE`.
+   - The resolved source file is checked with `fs.stat` at preflight and again after baking. A missing file returns `MISSING_TEXTURE` even when the live image datablock already holds a warm cached size or pixels (`details.reason:"missing_file"`, `details.cached_size`); unreadable path checks return `TEXTURE_UNVERIFIABLE`; a changed path/kind/size/mtime after baking returns `SOURCE_IMAGE_CHANGED`. This detects the hot-cache moved-file case and in-session changes, but the coordinator still owns freezing and cryptographic digests.
+7. The copied material gets a temporary image node named `BK_BaseColorTarget` pointing to the one shared linear target image. Every used slot therefore writes the same target image; target-UV checks and coverage are computed once across all faces, islands and slots.
 
-Source texture nodes keep their explicit `ShaderNodeUVMap` layer while the temporary mesh copy's active render UV layer is switched to `target_uv`. The report records every used slot, its live material, image path/resolved path, explicit source UV and shared target node/image. Source and target UV layers may differ.
+Source texture nodes keep their explicit `ShaderNodeUVMap` layer while the temporary mesh copy's active render UV layer is switched to `target_uv`. Source and target UV layers may differ. The report records every used slot, its live material, image path/resolved path/stat checks, sampling mode, explicit source UV and shared target node/image.
 
-## Transform policy
+## Modifiers and transform policy
 
-The first sample rejects nonuniform, negative, singular, non-finite and sheared transforms instead of normalizing them. It checks every object in the target's parent chain:
-
-- Local `scale * delta_scale` must have finite, positive, equal magnitudes on all three axes. This catches `(-1,-1,1)` and parent chains with two negative axes even though their combined determinant is positive, as well as historically applied negative scales that are still present as object/parent scale.
-- Each evaluated world matrix in the chain is checked for finite entries, nonzero column lengths, orthogonality (`SHEAR_TRANSFORM`), uniform column lengths (`NON_UNIFORM_SCALE`) and positive determinant (`NEGATIVE_ORIENTATION`).
-- Uniform positive parent and target scales with rotation/translation are accepted. Applied historical negative scale baked into mesh coordinates cannot be inferred from the final matrix and is outside this check.
+- The first sample bakes the unmodified base mesh. Any modifier on the target (visible or disabled) returns `UNSUPPORTED_MODIFIER` with the modifier names/types and flags; apply or remove modifiers on a copy first.
+- The first sample rejects nonuniform, negative, singular, non-finite and sheared transforms instead of normalizing them. It checks every object in the target's parent chain:
+  - Local `scale * delta_scale` must have finite, positive, equal magnitudes on all three axes. This catches `(-1,-1,1)` and parent chains with two negative axes even though their combined determinant is positive, as well as historically applied negative scales that are still present as object/parent scale.
+  - Each evaluated world matrix in the chain is checked for finite entries, nonzero column lengths, orthogonality (`SHEAR_TRANSFORM`), uniform column lengths (`NON_UNIFORM_SCALE`) and positive determinant (`NEGATIVE_ORIENTATION`).
+  - Uniform positive parent and target scales with rotation/translation are accepted. Applied historical negative scale baked into mesh coordinates cannot be inferred from the final matrix and is outside this check.
 
 Failures return `UNSUPPORTED_TRANSFORM` with `details.reasons` and the measured transform report.
 
-## Target UV checks
+## Geometry, target UV and unexpanded coverage
 
-All used faces are validated together before baking; per-slot checks are not treated as independent because multiple slots write one image.
+All used faces are validated together before baking:
 
-- **Overlap:** all nondegenerate UV triangles are compared with exact float32 integer SAT. Shared edges and vertices are allowed; any unexplained positive-area intersection blocks with `UV_OVERLAP`, including cross-slot subpixel intersections and same-side folds. There is no area threshold or adjacent-gap exemption in this first sample; `details.violations[0].details` reports the pair count, area and samples.
-- **Degenerate:** triangles with UV area `<= 1e-14` or exact zero area block separately with `UV_DEGENERATE` and affected face indices.
-- **Out of bounds:** corners outside `[0,1]` beyond `1e-6` UV block separately with `UV_OUT_OF_BOUNDS`.
-- **Margin:** `margin.border_px` and `margin.island_gap_px` are measured from the target UVs. `margin.min_px` must be at least `margin_px - max(0.01, 1e-6 * resolution)`; otherwise `UV_MARGIN_TOO_SMALL`.
-- **Empty islands:** every target island must contain at least one strict canvas pixel center (verified with exact integer geometry). An island with no strict center returns `UV_EMPTY_ISLAND`; a triangle that could not be validated sets `checks.complete:false` and returns `UV_CHECK_INCOMPLETE` rather than passing.
-- `report.target_uv` contains the exact islands, sample pixels, overlap, bounds, margin and each separate check. Failures list every violation under `error.details.violations` and include the full UV report.
+- **3D geometry:** every loop triangle is checked in mesh coordinates (equivalent to world-space area under the accepted uniform positive transform). A triangle is degenerate when twice-area is not greater than `1e-12 * max_edge_squared`, including exact collinear/collapsed faces. Any degenerate triangle returns `GEOMETRY_DEGENERATE` with all triangle/face/island/slot counts and capped examples; this applies to first, middle and last islands and runs before writing.
+- **UV overlap:** all nondegenerate UV triangles are compared with exact float32 integer SAT. Shared edges and vertices are allowed; any unexplained positive-area intersection blocks with `UV_OVERLAP`, including cross-slot subpixel intersections and same-side folds. There is no area threshold or adjacent-gap exemption.
+- **UV degenerate / out of bounds / margin:** degenerate UV triangles block with `UV_DEGENERATE`; corners outside `[0,1]` beyond `1e-6` UV block with `UV_OUT_OF_BOUNDS`; `margin.border_px` and `margin.island_gap_px` must meet `margin_px` within the reported tolerance or `UV_MARGIN_TOO_SMALL`.
+- **Islands and slots:** every target island and every used island/slot group must contain at least one strict canvas pixel center; otherwise `UV_EMPTY_ISLAND` blocks. A triangle that could not be validated sets `checks.complete:false` and returns `UV_CHECK_INCOMPLETE`.
+- **Geometric coverage:** exact integer half-plane ranges compute every pixel cell whose interior overlaps a target UV triangle with positive area (matching CPU bake texel cells). Coverage is counted per island, per slot and per island/slot group over the full canvas. Strict pixel centers are counted separately (`strict_center_pixels`) and are the source of UV empty checks and reference samples. Pixel-cell coverage collision between different island/slot groups sets `checks.complete:false` and blocks with `UV_CHECK_INCOMPLETE` before baking.
+- **Unexpanded real hits:** CPU Cycles first bakes with `margin:0` into the float target image; the hit mask is `alpha > 0.5`. Every expected positive-area cell must hit at its pixel (`actual_hit_pixels`, missing details). A hit outside geometric coverage fails unless the pixel cell only touches the triangle closure (raster edge rule); those are reported separately as `boundary_hit_pixels`. Dilation from the requested `margin_px` is never used for this comparison. Missing or unexpected hits return `BAKE_COVERAGE_FAILED` before the PNG is saved.
+- **Display truncation does not affect verdicts:** full counts, per-island/slot checks and expected/actual comparisons cover every pixel, island and slot. `reference_samples` is a round-robin display list capped at 24 total and 4 per island/slot group; `missing_examples` is capped at 8; geometry examples are capped at 16. Lists report truncation flags (`display_truncated`, `samples_truncated`, `missing_examples_truncated`, `samples_truncated` in geometry), but no acceptance decision depends on those caps.
 
-## CPU EMIT output
+`report.target_uv` contains geometry, overlap, bounds, margin, island/group/slot coverage totals and `reference_samples`. Each reference sample carries `pixel`, `target_uv`, `base_color_kind`, `source_uv_layer`, `source_uv` (linear barycentric interpolation of the known source layer) or `constant_linear`, face/island/slot IDs, material and image name.
 
-- Cycles is temporarily set to `CYCLES`/`CPU`, samples `1`, denoising off, and selected to a temporary mesh/material copy; EMIT bakes into a float `Non-Color` linear target image with the requested resolution and margin.
-- Linear RGB values are clamped to `[0,1]`, encoded with the standard sRGB transfer function, written to an 8-bit sRGB RGBA image and saved with `raw:true` so scene view transform/display settings cannot alter the result. Uncovered pixels are opaque black; alpha is `255` everywhere. The report records `encoding:"srgb"`, `out_of_range:"clamp_linear_0_1"`, 8-bit, RGBA, opaque/black policy.
-- Linear `0.18` gray encodes to 8-bit sRGB `118`. The report includes multiple strict interior sample pixels per island with linear values and expected `srgb8` values. `pixel` coordinates are 0-based with `y` counted from the bottom (`v` increasing upward), so an external PNG reader using top-down row zero maps `row = height - 1 - y`.
-- No image is packed into the scene. Temporary datablocks are removed; the only output is the external PNG. If `fs` can see `output`, an existing file returns `OUTPUT_EXISTS` and is left untouched; validation failures never write. Moving the PNG afterwards does not affect the saved bytes or source files.
+## CPU EMIT output and independent verification
+
+- Cycles is temporarily set to `CYCLES`/`CPU`, samples `1`, denoising off, and selected to a temporary mesh/material copy; EMIT bakes into a float `Non-Color` linear target image at the requested resolution.
+- After the `margin:0` coverage pass, the final requested `margin_px` EMIT bake writes the same float target image. Linear RGB values are clamped to `[0,1]`, encoded with the standard sRGB transfer function, written to an 8-bit sRGB RGBA image and saved with `raw:true` so scene view transform/display settings cannot alter the result. Uncovered pixels are opaque black; alpha is `255` everywhere. The report records encoding, clamp, 8-bit, RGBA, opaque/black policy.
+- The program does **not** report a `samples.srgb8` list computed from the bake buffer and does not claim it decoded the final PNG. `all_ok` covers live graph/link checks, image checks, geometry, UV and unexpanded hit coverage only. Across the Baku boundary, decode the saved PNG independently (for example ImageMagick 6 `convert`) and compare `reference_samples` against constants (`constant_linear` clamped and sRGB-encoded) or against a separately decoded source image at `source_uv` using nearest sampling for `Closest`/`REPEAT`.
+- Output path checks are mandatory at preflight and again after baking before saving: an existing regular file returns `OUTPUT_EXISTS`, a non-regular path returns `OUTPUT_INVALID`, and an output path or existing parent directory that cannot be inspected under the script `fs` root returns `OUTPUT_UNCHECKABLE`. Failures never write. The coordinator must still provide exclusive output creation and post-save digest/PNG review.
+- No image is packed into the scene. Temporary datablocks are removed. Active object, selection (including an empty selection), material scene graph, render engine, Cycles device/samples/denoise and UV activation are restored; outer snapshot/reopen checks are still required.
 
 ## Failure codes
 
@@ -71,24 +82,45 @@ All used faces are validated together before baking; per-slot checks are not tre
 | `INVALID_PARAMS` / `INVALID_OPTION` / `UNSUPPORTED_OPERATION` | Bad params, option type/range, unknown keys or op. |
 | `TARGET_NOT_FOUND` / `DUPLICATE_TARGET_ID` / `TARGET_NOT_MESH` / `INVALID_TARGET` | Target resolution/validation failure. |
 | `EMPTY_MESH` | No faces or loops. |
+| `UNSUPPORTED_MODIFIER` | Target has one or more modifiers (even disabled). |
 | `UNSUPPORTED_TRANSFORM` | Nonuniform, negative, singular, non-finite or sheared target/parent transform. |
-| `UNSUPPORTED_MATERIAL` | Missing/empty used slot, unsupported shader/output node or Base Color source, missing image, unsupported vector source. |
+| `UNSUPPORTED_MATERIAL` | Missing/empty used slot, unsupported shader/output node or Base Color source, muted/invalid link or node, unsupported texture sampling. |
 | `AMBIGUOUS_OUTPUT` | Zero/multiple eligible Material Outputs or inactive output. |
-| `AMBIGUOUS_SOURCE_UV` | Implicit/unlinked texture coordinates or empty UV Map name. |
+| `AMBIGUOUS_SOURCE_UV` | Implicit/unlinked or multiple texture coordinates, empty UV Map name. |
 | `SOURCE_UV_NOT_FOUND` | Explicit source UV layer missing on the target mesh. |
-| `MISSING_TEXTURE` | Image has no readable dimensions. |
+| `SOURCE_UV_OUT_OF_RANGE` | Used source UV coordinate non-finite or outside `[0,1]`. |
+| `UNSUPPORTED_IMAGE` | Non-ordinary/dirty/packed/generated/sequence/tiled image or unsupported format/depth/colorspace. |
+| `MISSING_TEXTURE` | Missing/empty/unreadable external image file or zero readable pixels; hot-cache moved files are rejected. |
+| `TEXTURE_UNVERIFIABLE` | Source file path cannot be inspected with `fs.stat` under the script root. |
+| `SOURCE_IMAGE_CHANGED` | Source image file path/kind/size/mtime changed after baking. |
 | `UV_LAYER_NOT_FOUND` / `INVALID_UV` | Missing or non-finite target UV layer. |
+| `GEOMETRY_DEGENERATE` | Zero/relative-collinear 3D loop triangle in any island. |
 | `UV_DEGENERATE` / `UV_OUT_OF_BOUNDS` / `UV_OVERLAP` / `UV_MARGIN_TOO_SMALL` / `UV_EMPTY_ISLAND` / `UV_CHECK_INCOMPLETE` | Separate target-UV validation failures. |
-| `OUTPUT_EXISTS` | Output file already exists where the script's root can check it. |
-| `BAKE_FAILED` | Cycles EMIT did not finish or left an island sample uncovered. |
+| `BAKE_FAILED` | Cycles CPU EMIT did not finish or failed in the hit/final pass. |
+| `BAKE_COVERAGE_FAILED` | Unexpanded hits disagree with exact geometric coverage. |
+| `OUTPUT_UNCHECKABLE` | Output path/parent cannot be inspected under the script root. |
+| `OUTPUT_EXISTS` / `OUTPUT_INVALID` | Output already exists as a file or exists as a non-file path. |
+
+## Coordinator integration data
+
+The result report is shaped for Rust freezing, digesting, final PNG review and CLI work:
+
+- `report.materials.source_images`: one entry per used texture slot with `slot`, `material`, `source_uv`, `image`, resolved `file_path`, `file_bytes`, `file_modified_at`, `file_format`, `depth`, `colorspace`, `sampling` and `verified_after_bake`. Rust must freeze those files, bind their digests and reject any digest mismatch before/after CLI execution.
+- `report.materials.source_uv_sampling`: per source UV layer, slots, checked used loops, bounds and `in_range`.
+- `report.target_uv`: geometry degenerate report, exact UV checks, margins, overlap, `coverage` totals/groups/islands/slots and `reference_samples` for independent final PNG decoding.
+- `report.output`: width, height, bit depth, encoding, clamp policy, alpha/background, `external_decode_required:true`, `decoded_within_script:false`, and preflight/post-bake output check records.
+- `result.derived.bake`: CPU/Cycles/EMIT mode, hit-mask margin `0`, final `margin_px`, both operator results, target image and `dilation_excluded_from_coverage:true`; `result.derived.source_images`/`source_uv_sampling`/`modifiers` mirror the report data needed by CLI wiring.
+- `result.derived.output`: saved path/bytes/format/elapsed and output check records. Rust remains responsible for exclusive creation, final PNG size/encoding/color/digest verification, source `.blend`/dependency immutability and publication approval.
 
 ## Tests
 
 Run `bash tests/basecolor.sh` with Baku 0.7.5 (`BK_BA` or `ba` on `PATH`), `python3`, `jq` and ImageMagick 6-compatible `convert`. Set `BASECOLOR_KEEP=1` to keep outputs. The suite uses an isolated delivery copy with relative `//tex/pattern.png` and a delivery texture deliberately different from the source copy.
 
-1. Main multi-slot panel: `SourceUV` is mapped to four asymmetric source quadrants and `BakeUV` is a different permuted/rotated four-island layout; slots 0/1 share one target image and an unused unsupported slot is ignored. It verifies `UVMap`/source locking, silhouette/gap black background, scene/graph restoration before vs after, output directory residue, source/delivery hashes, and moves the PNG to another directory before independently reading multiple sample pixels with `convert`. All four face colours must match the delivery texture, not the source copy or target-UV sampling.
-2. Live gray test: saved `GrayMat` starts red, then the live session changes the active Principled Base Color to linear `0.18` gray with `Metallic=1`, decoy Emission color/strength, decoy unconnected Principled and vertex color attribute; every covered PNG pixel must be sRGB `118` (not red, green, blue or diffuse-weighted). A second run checks linear out-of-range `[1.2,-0.2,0.5]` clamps to `[255,0,188]` and a uniform positive parent chain (`[2,2,2]`, determinant `8`) is accepted.
-3. Failure isolation: nonuniform, negative, sheared and parent-chain double-negative (`det > 0`, still rejected by local scale) transforms; mix shader, direct emission, direct diffuse, ambiguous output, implicit source UV, missing source UV, vertex-color Base Color, missing material; cross-slot subpixel overlap (`<1 px²` blocks), degenerate, out-of-bounds, insufficient margin, empty island and missing target UV. All failures leave existing sentinel PNG bytes unchanged and write no new output.
-4. Fresh reopen checks that only the original external `Pattern` image remains (no packed/temporary images), material/mesh/object snapshots match, source and delivery `.blend`/texture SHA-256 are unchanged, and only expected external PNGs remain.
+1. Main multi-slot panel: `SourceUV` is mapped to four asymmetric source quadrants and `BakeUV` is a different permuted/rotated four-island layout; slots 0/1 share one target image and an unused unsupported slot is ignored. It verifies live link/sampling checks, source and target UV locking, silhouette/gap black background, exact coverage per island/slot (`expected_pixels == actual_hit_pixels == raw_alpha_hit_pixels`), scene/graph restoration before vs after, output directory residue, source/delivery hashes, and moves the PNG before independently decoding it with `convert`. The final PNG at every reference sample is compared with a separately decoded delivery `pattern.png` sampled at the reported known `source_uv` and with the known face quadrant colors; no bake-buffer `srgb8` list is used.
+2. Live gray/clamp test: saved `GrayMat` starts red, then the live session changes the active Principled Base Color to linear `0.18` gray with `Metallic=1`, decoy Emission color/strength, decoy unconnected Principled and vertex color attribute; independently computed sRGB is `118` and every nonblack decoded pixel must match. A second run checks linear out-of-range `[1.2,-0.2,0.5]` independently computes/clamps to `[255,0,188]` and a uniform positive parent chain (`[2,2,2]`, determinant `8`) is accepted.
+3. Failure isolation: nonuniform, negative, sheared and parent-chain double-negative (`det > 0`, still rejected by local scale) transforms; mix shader, direct emission, direct diffuse, ambiguous output, implicit source UV, missing source UV, vertex-color Base Color, missing material, unsupported modifiers (visible and hidden), muted Base Color link, muted node, muted UV link, Linear interpolation, Box projection, source UV out of range, generated image, first-island and last-island 3D collapsed quads (`GEOMETRY_DEGENERATE`, including face/island/slot counts), cross-slot subpixel overlap, degenerate/OOB/insufficient margin/empty island/missing target UV; output path uncheckable under the script root and missing output parent (`OUTPUT_UNCHECKABLE`). All failure responses leave existing sentinel PNG bytes unchanged and write no new output.
+4. Hot-cache and restoration: warm `Pattern.size` and `Pattern.pixels` in a live session, move the delivery texture away, and confirm the same session rejects `MISSING_TEXTURE` (`reason:"missing_file"`, cached size still reported); cold reopen rejects the same way. A live `is_muted=true` on `MatTexA` Base Color reproduces the review counterexample and is rejected as `muted_link` without changing the live muted state or output. Live dirty pixels, `img.pack()`, non-sRGB colorspace and sequence source are rejected as `UNSUPPORTED_IMAGE` with the corresponding reasons. An empty selection with active `BcPanel` is restored exactly as active `BcPanel` with selected `[]`.
+5. Legal black/magenta and coverage truncation: constant black `[0,0,0]` and magenta `[1,0,1]` succeed; independently decoded RGBA PNGs are opaque, black is accepted with positive coverage evidence, and magenta pixels/counts match coverage. A seven-island constant part has `display_truncated:true` and 24 capped reference samples but every island/slot is checked over all pixels; expected/actual match, edge-touch boundary hits are reported separately, and decoded PNG nonblack count equals raw unexpanded hits.
+6. Reopen delivery copy: all materials/meshes/objects match the snapshot, images match the original fixture (`GeneratedTex` and external `Pattern`, none packed or temporary), only expected external PNGs remain, and source/delivery `.blend` and texture SHA-256 are unchanged.
 
-Scope: RGB Base Color only. Alpha/transparency, glass/complex materials, normals, AO, thickness, high-to-low baking, CLI wiring and publication approval are deferred.
+Scope: RGB Base Color only. Alpha/transparency, glass/complex materials, additional source image formats/sampling modes, modifiers, normals, AO, thickness, high-to-low baking, CLI wiring and publication approval are deferred. The CPU EMIT test path does not require software Vulkan; map/image checks use ImageMagick 6 `convert` syntax compatible with Ubuntu CI.

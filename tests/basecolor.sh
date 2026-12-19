@@ -35,14 +35,22 @@ SOURCE="$WORK/source"
 DELIVERY="$WORK/delivery"
 MOVED="$WORK/moved"
 FAILOUT="$WORK/failout"
-mkdir -p "$RT" "$SOURCE/tex" "$DELIVERY" "$MOVED" "$FAILOUT"
+HOT="$WORK/hot"
+UNCHECK_ROOT="$WORK/uncheck_root"
+UNCHECK_OUT="$WORK/uncheck_out"
+mkdir -p "$RT" "$SOURCE/tex" "$DELIVERY" "$MOVED" "$FAILOUT" "$HOT" "$UNCHECK_ROOT" "$UNCHECK_OUT"
 export BAKU_GPU=0
 
 S_MAIN="bkbc-main-$$"
 S_GRAY="bkbc-gray-$$"
 S_FAIL="bkbc-fail-$$"
 S_REOPEN="bkbc-reopen-$$"
-SESSIONS="$S_MAIN $S_GRAY $S_FAIL $S_REOPEN"
+S_HOT="bkbc-hot-$$"
+S_HOT_COLD="bkbc-hot-cold-$$"
+S_REVIEW="bkbc-review-$$"
+S_SELECT="bkbc-select-$$"
+S_SPECIAL="bkbc-special-$$"
+SESSIONS="$S_MAIN $S_GRAY $S_FAIL $S_REOPEN $S_HOT $S_HOT_COLD $S_REVIEW $S_SELECT $S_SPECIAL"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -349,6 +357,78 @@ addQuadPart("BadVertexColorPart", "fixture/bad-vertex-color", m, goodDst, null);
 addQuadPart("DegenerateUVPart", "fixture/degenerate", matSimple, [[0.1,0.1],[0.1,0.1],[0.8,0.8],[0.1,0.8]], null);
 addQuadPart("OutOfBoundsUVPart", "fixture/oob", matSimple, square(-0.1,0.1,0.4,0.5), null);
 addQuadPart("EmptyIslandUVPart", "fixture/empty-island", matSimple, square(0.5,0.5,0.5000004,0.5000004), null);
+{
+  const black = makeMat("BlackMat", [0, 0, 0, 1], 0, [0, 0, 0, 1], 0);
+  const magenta = makeMat("MagentaMat", [1, 0, 1, 1], 0, [0, 0, 0, 1], 0);
+  addQuadPart("BlackPart", "fixture/black", black, goodDst, null);
+  addQuadPart("MagentaPart", "fixture/magenta", magenta, goodDst, null);
+}
+function addSevenIslandPart(name, id, degenerateIndex) {
+  const verts = [], faces = [], uvs = [];
+  for (let f = 0; f < 7; f++) {
+    const x0 = f * 2;
+    const quad = (f === degenerateIndex)
+      ? [[x0, 0, 0], [x0 + 1, 0, 0], [x0 + 2, 0, 0], [x0 + 3, 0, 0]]
+      : [[x0, 0, 0], [x0 + 1, 0, 0], [x0 + 1, 1, 0], [x0, 1, 0]];
+    const base = verts.length;
+    for (const v of quad) verts.push(v);
+    faces.push([base, base + 1, base + 2, base + 3]);
+    const col = f % 4, row = Math.floor(f / 4);
+    const ux = 0.04 + col * 0.23, uy = 0.1 + row * 0.45;
+    uvs.push([ux, uy], [ux + 0.18, uy], [ux + 0.18, uy + 0.3], [ux, uy + 0.3]);
+  }
+  const ob = addMeshObject(name, id, verts, faces, [matSimple]);
+  addUvLayer(ob.data, "BakeUV", uvs);
+  return ob;
+}
+addSevenIslandPart("SevenIslandPart", "fixture/seven-islands", -1);
+addSevenIslandPart("Degenerate3DFirstPart", "fixture/degenerate-3d-first", 0);
+addSevenIslandPart("Degenerate3DLastPart", "fixture/degenerate-3d-last", 6);
+{
+  const visible = addQuadPart("ModifierPart", "fixture/modifier", matSimple, goodDst, null);
+  visible.modifiers.new("Subdivision", "SUBSURF");
+  const hidden = addQuadPart("ModifierHiddenPart", "fixture/modifier-hidden", matSimple, goodDst, null);
+  const mod = hidden.modifiers.new("DisabledSubdivision", "SUBSURF");
+  mod.show_viewport = false; mod.show_render = false;
+}
+function addTexVariantPart(name, id, modify) {
+  const mat = makeTexMat(name + "Mat", 0.0);
+  modify(mat);
+  addQuadPart(name, id, mat, goodDst, goodSrc);
+}
+addTexVariantPart("MutedLinkPart", "fixture/muted-link", (mat) => {
+  const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+  bsdf.inputs.get("Base Color").links[0].is_muted = true;
+});
+addTexVariantPart("MutedNodePart", "fixture/muted-node", (mat) => {
+  mat.node_tree.nodes.get("BaseColorTexture").mute = true;
+});
+addTexVariantPart("MutedVectorPart", "fixture/muted-vector", (mat) => {
+  const tex = mat.node_tree.nodes.get("BaseColorTexture");
+  tex.inputs.get("Vector").links[0].is_muted = true;
+});
+addTexVariantPart("BadSamplingPart", "fixture/bad-sampling", (mat) => {
+  mat.node_tree.nodes.get("BaseColorTexture").interpolation = "Linear";
+});
+addTexVariantPart("BadProjectionPart", "fixture/bad-projection", (mat) => {
+  mat.node_tree.nodes.get("BaseColorTexture").projection = "BOX";
+});
+{
+  const mat = makeTexMat("SourceUvRangeMat", 0.0);
+  addQuadPart("BadSourceUvRangePart", "fixture/bad-source-uv-range", mat, goodDst, square(-0.1, 0.05, 0.45, 0.45));
+}
+{
+  const genImg = D.images.new("GeneratedTex", 16, 16, { alpha: true });
+  genImg.colorspace_settings.name = "sRGB";
+  const mat = makeBase("BadGeneratedMat");
+  const nt = mat.node_tree;
+  const bsdf = nt.nodes.get("Principled BSDF");
+  const uv = nt.nodes.new("ShaderNodeUVMap"); uv.uv_map = "SourceUV";
+  const tex = nt.nodes.new("ShaderNodeTexImage"); tex.image = genImg; tex.interpolation = "Closest";
+  nt.links.new(uv.outputs.get("UV"), tex.inputs.get("Vector"));
+  nt.links.new(tex.outputs.get("Color"), bsdf.inputs.get("Base Color"));
+  addQuadPart("BadGeneratedPart", "fixture/bad-generated", mat, goodDst, goodSrc);
+}
 for (const o of C.scene.objects) o.select_set(false);
 const mainPanel = D.objects.get("BcPanel"); mainPanel.select_set(true); C.view_layer.objects.active = mainPanel;
 C.view_layer.update();
@@ -370,7 +450,9 @@ ba --session "$S_MAIN" session.save --path "$SOURCE/panel_source_rel.blend" >/de
 close_session "$S_MAIN"
 mv "$SOURCE/panel_source_rel.blend" "$SOURCE/panel_source.blend"
 cp "$SOURCE/panel_source.blend" "$DELIVERY/panel_delivery.blend"
-mkdir -p "$DELIVERY/out" "$DELIVERY/out_fail"
+mkdir -p "$DELIVERY/out" "$DELIVERY/out_fail" "$HOT/tex" "$HOT/out"
+cp "$DELIVERY/panel_delivery.blend" "$HOT/panel_delivery.blend"
+cp "$DELIVERY/tex/pattern.png" "$HOT/tex/pattern.png"
 sha256sum "$SOURCE/panel_source.blend" "$SOURCE/tex/pattern.png" > "$WORK/source.sha256"
 sha256sum "$DELIVERY/panel_delivery.blend" "$DELIVERY/tex/pattern.png" > "$WORK/delivery.sha256"
 
@@ -393,7 +475,11 @@ const materials = Array.from(D.materials, mat => {
         row.emission_strength = n.inputs.get("Emission Strength").default_value;
       }
       for (const s of n.inputs) {
-        if (s.is_linked) for (const l of s.links) links.push([l.from_node.name, l.from_socket.name, n.name, s.name]);
+        if (s.is_linked) for (const l of s.links) links.push({
+          from: l.from_node.name, from_socket: l.from_socket.name,
+          to: n.name, to_socket: s.name,
+          muted: !!l.is_muted, valid: l.is_valid !== false
+        });
       }
       nodes.push(row);
     }
@@ -432,8 +518,8 @@ JS
 
 # Python helpers for result/PNG assertions.
 cat > "$WORK/check_png.py" <<'PY'
-import json, subprocess, sys
-res_path, png_path, convert = sys.argv[1], sys.argv[2], sys.argv[3]
+import json, math, subprocess, sys
+res_path, png_path, source_png, convert = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 res = json.load(open(res_path))
 if not res.get("ok"):
     print(json.dumps(res, indent=2))
@@ -442,36 +528,68 @@ R = res["report"]["output"]["width"]
 H = res["report"]["output"]["height"]
 raw = subprocess.run([convert, png_path, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
 assert len(raw) == R * H * 3, (len(raw), R, H)
+sw, sh = map(int, subprocess.run([convert, source_png, "-format", "%w %h", "info:"], check=True, capture_output=True, text=True).stdout.split())
+src_raw = subprocess.run([convert, source_png, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
+assert len(src_raw) == sw * sh * 3
 def pixel(x, y):
     row = H - 1 - y
     i = (row * R + x) * 3
     return list(raw[i:i+3])
+def nearest_source_pixel(u, v):
+    # Documented first-sample sampler: Closest interpolation + REPEAT inside [0,1].
+    uu = u - math.floor(u)
+    vv = v - math.floor(v)
+    sx = min(sw - 1, int(math.floor(uu * sw)))
+    sy = min(sh - 1, int(math.floor(vv * sh)))
+    row = sh - 1 - sy
+    i = (row * sw + sx) * 3
+    return list(src_raw[i:i+3])
 def near(a, b, tol=1):
     return all(abs(int(x) - int(y)) <= tol for x, y in zip(a, b))
-expected = {
+face_rects = {
+    0: (0.05, 0.05, 0.45, 0.45),
+    1: (0.55, 0.05, 0.95, 0.45),
+    2: (0.05, 0.55, 0.45, 0.95),
+    3: (0.55, 0.55, 0.95, 0.95),
+}
+expected_face = {
     0: [20, 190, 210],
     1: [215, 35, 175],
     2: [240, 165, 25],
     3: [35, 115, 235],
 }
-samples = res["report"]["samples"]
-assert samples, "no readback samples"
+coverage = res["report"]["target_uv"]["coverage"]
+totals = coverage["totals"]
+assert totals["expected_pixels"] == totals["actual_hit_pixels"], totals
+assert totals["missing_hit_pixels"] == 0 and totals["unexpected_hit_pixels"] == 0, totals
+assert totals["raw_alpha_hit_pixels"] == totals["expected_pixels"], totals
+assert coverage["checks"]["expected_equals_actual"] is True
+assert coverage["display_truncated"] is True
+assert len(coverage["reference_samples"]) <= 24
+refs = coverage["reference_samples"]
+assert refs, "no independent-decode reference samples"
 seen_faces = set()
 seen_islands = set()
-for s in samples:
-    x, y = s["pixel"]
-    got = pixel(x, y)
-    assert near(got, s["srgb8"], 0), ("report vs PNG", s, got)
-    assert near(got, expected[s["face"]], 2), ("face colour", s, got)
+for s in refs:
+    assert s["base_color_kind"] == "image_texture"
+    assert s["source_uv_layer"] == "SourceUV"
+    u, v = s["source_uv"]
+    x0, y0, x1, y1 = face_rects[s["face"]]
+    assert x0 <= u <= x1 and y0 <= v <= y1, ("source UV outside known face rect", s)
+    expected = nearest_source_pixel(u, v)
+    assert near(expected, expected_face[s["face"]], 0), ("known source decode mismatch", expected, s["face"])
+    got = pixel(s["pixel"][0], s["pixel"][1])
+    assert near(got, expected, 2), ("independent PNG decode vs known source UV", s, got, expected)
     seen_faces.add(s["face"])
     seen_islands.add(s["island"])
 assert seen_faces == {0, 1, 2, 3}, seen_faces
 assert seen_islands == {0, 1, 2, 3}, seen_islands
-for item in res["report"]["target_uv"]["islands"]["items"]:
-    assert len(item["samples"]) >= 2, item
+for g in coverage["groups"]:
+    assert g["strict_center_pixels"] >= 2 and g["expected_pixels"] == g["actual_hit_pixels"], g
+    assert g["samples_truncated"] is True and g["sample"] is not None, g
 # Gap centre between the four target islands stays black (no colour bleed/stale fill).
 assert pixel(R // 2, H // 2) == [0, 0, 0], pixel(R // 2, H // 2)
-print("ok: moved PNG readback matches report and all four island colours")
+print("ok: independently decoded moved PNG matches decoded delivery source at known source UVs")
 PY
 
 log "1. Main multi-slot bake, live source UV lock and moved-PNG readback"
@@ -507,8 +625,28 @@ assert uv["checks"]["in_bounds"] is True and uv["checks"]["no_empty_islands"] is
 assert abs(uv["margin"]["border_px"] - 6.4) < 1e-3 and uv["margin"]["island_gap_px"] > 23.0
 assert uv["checks"]["margin_ok"] is True
 assert res["report"]["checks"]["all_ok"] is True
+assert res["report"]["modifiers"]["count"] == 0
+assert "samples" not in res["report"], "no same-buffer self-verification samples"
+assert res["report"]["verification"]["final_png"]["external_decode_required"] is True
+assert res["report"]["verification"]["final_png"]["decoded_within_script"] is False
+assert res["report"]["materials"]["source_uv_sampling"]["layers"][0]["in_range"] is True
+source_images = res["report"]["materials"]["source_images"]
+assert len(source_images) == 2 and all(i["verified_after_bake"] for i in source_images), source_images
+for s in res["report"]["materials"]["slots"]:
+    ic = s["image_checks"]
+    assert ic["source"] == "FILE" and ic["packed"] is False and ic["dirty"] is False and ic["file_kind"] == "file", ic
+    assert ic["file_format"] == "PNG" and ic["depth"] in (24, 32) and ic["colorspace"] == "sRGB", ic
+    assert s["texture_sampling"] == {"projection": "FLAT", "interpolation": "Closest", "extension": "REPEAT"}, s
+cov = uv["coverage"]
+assert cov["checks"]["verified"] is True and cov["checks"]["expected_equals_actual"] is True
+assert cov["totals"]["expected_pixels"] == cov["totals"]["actual_hit_pixels"] == cov["totals"]["raw_alpha_hit_pixels"]
+assert cov["totals"]["missing_hit_pixels"] == 0 and cov["totals"]["unexpected_hit_pixels"] == 0
+assert cov["totals"]["boundary_hit_pixels"] == 0
+assert len(cov["groups"]) == 4 and all(g["expected_pixels"] > 0 and g["expected_pixels"] == g["actual_hit_pixels"] for g in cov["groups"])
 assert res["report"]["output"]["encoding"] == "srgb" and res["report"]["output"]["out_of_range"] == "clamp_linear_0_1"
 assert res["report"]["output"]["bit_depth"] == 8
+assert res["report"]["output"]["output_check_preflight"]["checked"] is True
+assert res["report"]["output"]["output_check_post_bake"]["phase"] == "post_bake"
 before = json.load(open(os.path.join(w, "probe_main_before.json.result")))
 after = json.load(open(os.path.join(w, "probe_main_after.json.result")))
 assert before == after, "basecolor changed or left residue in the live scene"
@@ -520,7 +658,7 @@ os.replace(src, dst)
 assert os.listdir(os.path.join(delivery, "out")) == []
 print("ok: scene restored, no temp/packed residue, PNG moved")
 PY
-python3 "$WORK/check_png.py" "$WORK/panel.json.result" "$MOVED/panel_moved.png" "$CONVERT"
+python3 "$WORK/check_png.py" "$WORK/panel.json.result" "$MOVED/panel_moved.png" "$DELIVERY/tex/pattern.png" "$CONVERT"
 
 log "2. Live 0.18 gray with metallic 1/decoys, uniform parent and clamp policy"
 open_existing "$S_GRAY" "$DELIVERY/panel_delivery.blend"
@@ -558,15 +696,32 @@ close_session "$S_GRAY"
 python3 - "$WORK" "$DELIVERY/out/gray.png" "$DELIVERY/out/clamp.png" "$CONVERT" <<'PY'
 import json, os, subprocess, sys
 w, gray_png, clamp_png, convert = sys.argv[1:5]
+def srgb8(v):
+    v = min(1.0, max(0.0, float(v)))
+    c = 12.92 * v if v <= 0.0031308 else 1.055 * (v ** (1 / 2.4)) - 0.055
+    return int(round(c * 255))
+def png_pixel(raw, R, H, x, y):
+    row = H - 1 - y
+    i = (row * R + x) * 3
+    return list(raw[i:i+3])
 gray = json.load(open(os.path.join(w, "gray.json.result")))
 assert gray["ok"] is True and gray["report"]["materials"]["slots"][0]["base_color_kind"] == "constant"
 assert abs(gray["report"]["materials"]["slots"][0]["default_value"][0] - 0.18) < 1e-6
-assert all(s["srgb8"] == [118, 118, 118] for s in gray["report"]["samples"]), gray["report"]["samples"]
+expected_gray = srgb8(0.18)
+assert expected_gray == 118
+cov_gray = gray["report"]["target_uv"]["coverage"]
+assert cov_gray["checks"]["expected_equals_actual"] is True
+assert cov_gray["totals"]["expected_pixels"] > 0 and cov_gray["totals"]["expected_pixels"] == cov_gray["totals"]["actual_hit_pixels"]
+assert cov_gray["totals"]["missing_hit_pixels"] == 0 and cov_gray["totals"]["unexpected_hit_pixels"] == 0
 raw = subprocess.run([convert, gray_png, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
 R = gray["report"]["output"]["width"]
 assert len(raw) == R * R * 3
 covered = [tuple(raw[i:i+3]) for i in range(0, len(raw), 3) if raw[i:i+3] != b"\x00\x00\x00"]
-assert covered and all(c == (118, 118, 118) for c in covered), covered[:8]
+assert covered and all(c == (expected_gray, expected_gray, expected_gray) for c in covered), covered[:8]
+for s in cov_gray["reference_samples"]:
+    assert s["base_color_kind"] == "constant" and s["source_uv"] is None
+    got = png_pixel(raw, R, R, s["pixel"][0], s["pixel"][1])
+    assert got == [expected_gray, expected_gray, expected_gray], (s, got)
 before = json.load(open(os.path.join(w, "probe_gray_before.json.result")))
 after = json.load(open(os.path.join(w, "probe_gray_after.json.result")))
 assert before == after, "gray run changed the live scene"
@@ -575,14 +730,21 @@ assert clamp["ok"] is True
 assert clamp["derived"]["transform"]["uniform"] is True
 assert clamp["derived"]["transform"]["target_world"]["column_lengths"] == [2, 2, 2]
 assert clamp["derived"]["transform"]["target_world"]["determinant"] == 8
-assert all(s["srgb8"] == [255, 0, 188] for s in clamp["report"]["samples"]), clamp["report"]["samples"]
+expected_clamp = [srgb8(1.2), srgb8(-0.2), srgb8(0.5)]
+assert expected_clamp == [255, 0, 188], expected_clamp
+cov_clamp = clamp["report"]["target_uv"]["coverage"]
+assert cov_clamp["checks"]["expected_equals_actual"] is True
 raw2 = subprocess.run([convert, clamp_png, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
+R2 = clamp["report"]["output"]["width"]
 covered2 = [tuple(raw2[i:i+3]) for i in range(0, len(raw2), 3) if raw2[i:i+3] != b"\x00\x00\x00"]
-assert covered2 and all(c == (255, 0, 188) for c in covered2), covered2[:8]
+assert covered2 and all(c == tuple(expected_clamp) for c in covered2), covered2[:8]
+for s in cov_clamp["reference_samples"]:
+    got = png_pixel(raw2, R2, R2, s["pixel"][0], s["pixel"][1])
+    assert got == expected_clamp, (s, got)
 b2 = json.load(open(os.path.join(w, "probe_clamp_before.json.result")))
 a2 = json.load(open(os.path.join(w, "probe_clamp_after.json.result")))
 assert b2 == a2, "clamp run changed the live scene"
-print("ok: linear 0.18 -> sRGB 118, metallic/emission/decoys isolated, clamp and uniform parent verified")
+print("ok: independently decoded linear 0.18 -> sRGB 118, clamp, metallic/emission/decoys and uniform parent verified")
 PY
 
 log "3. Transform, material, UV and output failures"
@@ -617,6 +779,24 @@ run_fail oob "$(base_params fixture/oob BakeUV 32 0 oob)" UV_OUT_OF_BOUNDS
 run_fail empty_island "$(base_params fixture/empty-island BakeUV 32 0 empty_island)" UV_EMPTY_ISLAND
 run_fail small_margin "$(base_params fixture/panel BakeUV 128 8 small_margin)" UV_MARGIN_TOO_SMALL
 run_fail missing_target_uv "$(base_params fixture/panel MissingUV 64 0 missing_target_uv)" UV_LAYER_NOT_FOUND
+run_fail modifier "$(base_params fixture/modifier BakeUV 64 0 modifier)" UNSUPPORTED_MODIFIER
+run_fail modifier_hidden "$(base_params fixture/modifier-hidden BakeUV 64 0 modifier_hidden)" UNSUPPORTED_MODIFIER
+run_fail muted_link "$(base_params fixture/muted-link BakeUV 64 0 muted_link)" UNSUPPORTED_MATERIAL
+run_fail muted_node "$(base_params fixture/muted-node BakeUV 64 0 muted_node)" UNSUPPORTED_MATERIAL
+run_fail muted_vector "$(base_params fixture/muted-vector BakeUV 64 0 muted_vector)" UNSUPPORTED_MATERIAL
+run_fail bad_sampling "$(base_params fixture/bad-sampling BakeUV 64 0 bad_sampling)" UNSUPPORTED_MATERIAL
+run_fail bad_projection "$(base_params fixture/bad-projection BakeUV 64 0 bad_projection)" UNSUPPORTED_MATERIAL
+run_fail source_uv_range "$(base_params fixture/bad-source-uv-range BakeUV 64 0 source_uv_range)" SOURCE_UV_OUT_OF_RANGE
+run_fail generated_image "$(base_params fixture/bad-generated BakeUV 64 0 generated_image)" UNSUPPORTED_IMAGE
+run_fail degenerate_3d_first "$(base_params fixture/degenerate-3d-first BakeUV 64 0 degenerate_3d_first)" GEOMETRY_DEGENERATE
+run_fail degenerate_3d_last "$(base_params fixture/degenerate-3d-last BakeUV 64 0 degenerate_3d_last)" GEOMETRY_DEGENERATE
+# Output path inspection failures must reject instead of writing blindly.
+run_script "$S_FAIL" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/gray\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$UNCHECK_OUT/escape.png\"}" "$WORK/output_uncheckable.json" "$UNCHECK_ROOT"
+jq -e '.ok == false and .changed == false and .error.code == "OUTPUT_UNCHECKABLE"' "$WORK/output_uncheckable.json.result" >/dev/null || { cat "$WORK/output_uncheckable.json.result" >&2; fail "output outside root must be rejected as uncheckable"; }
+[[ ! -e "$UNCHECK_OUT/escape.png" ]] || fail "uncheckable output was created"
+run_basecolor "$S_FAIL" "{\"op\":\"basecolor\",\"part\":\"fixture/gray\",\"target_uv\":\"BakeUV\",\"resolution\":32,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/no_parent/escape.png\"}" "$WORK/output_parent_missing.json"
+jq -e '.ok == false and .changed == false and .error.code == "OUTPUT_UNCHECKABLE"' "$WORK/output_parent_missing.json.result" >/dev/null || { cat "$WORK/output_parent_missing.json.result" >&2; fail "missing output parent must be rejected as uncheckable"; }
+[[ ! -e "$DELIVERY/out_fail/no_parent/escape.png" ]] || fail "missing-parent output was created"
 # Existing PNG must not be overwritten on validation failure or on OUTPUT_EXISTS.
 printf 'SENTINEL-PNG-BYTES\n' > "$DELIVERY/out_fail/sentinel.png"
 BEFORE_SENTINEL=$(sha256sum "$DELIVERY/out_fail/sentinel.png" | cut -d' ' -f1)
@@ -672,13 +852,277 @@ sm = res("small_margin")
 assert sm["error"]["code"] == "UV_MARGIN_TOO_SMALL"
 mt = res("missing_target_uv")
 assert mt["error"]["code"] == "UV_LAYER_NOT_FOUND"
+mod = res("modifier")
+assert mod["error"]["details"]["count"] == 1 and mod["error"]["details"]["modifiers"][0]["type"] == "SUBSURF", mod["error"]["details"]
+modh = res("modifier_hidden")
+assert modh["error"]["details"]["count"] == 1 and modh["error"]["details"]["modifiers"][0]["show_viewport"] is False, modh["error"]["details"]
+for name, path in (("muted_link", "base_color"), ("muted_vector", "texture_vector")):
+    r = res(name)
+    assert r["error"]["details"]["reason"] == "muted_link" and r["error"]["details"]["path"] == path, r["error"]["details"]
+mn = res("muted_node")
+assert mn["error"]["details"]["reason"] == "muted_node" and "BaseColorTexture" in mn["error"]["details"]["muted_nodes"], mn["error"]["details"]
+bs = res("bad_sampling")
+assert bs["error"]["details"]["reason"] == "unsupported_texture_sampling" and bs["error"]["details"]["interpolation"] == "Linear", bs["error"]["details"]
+bp = res("bad_projection")
+assert bp["error"]["details"]["reason"] == "unsupported_texture_sampling" and bp["error"]["details"]["projection"] == "BOX", bp["error"]["details"]
+suv = res("source_uv_range")
+assert suv["error"]["code"] == "SOURCE_UV_OUT_OF_RANGE" and suv["error"]["details"]["invalid_count"] >= 1, suv["error"]["details"]
+gi = res("generated_image")
+assert gi["error"]["code"] == "UNSUPPORTED_IMAGE" and "source_generated" in gi["error"]["details"]["reasons"], gi["error"]["details"]
+for name, island_idx, face_idx in (("degenerate_3d_first", 0, 0), ("degenerate_3d_last", 6, 6)):
+    d3 = res(name)
+    assert d3["error"]["code"] == "GEOMETRY_DEGENERATE", d3["error"]
+    geom = d3["error"]["details"]["uv"]["geometry"]["degenerate_3d"]
+    assert geom["triangle_count"] == 2 and geom["face_count"] == 1, geom
+    assert geom["faces"] == [face_idx] and geom["islands"] == [island_idx], geom
+    assert geom["samples"] and geom["samples"][0]["slot"] == 0 and geom["samples"][0]["island"] == island_idx, geom
+    assert d3["error"]["details"]["violations"][0]["code"] == "GEOMETRY_DEGENERATE"
+for n in ("output_uncheckable", "output_parent_missing"):
+    p = os.path.join(w, n + ".json.result")
+    if os.path.exists(p):
+        r = json.load(open(p))
+        assert r["ok"] is False and r["changed"] is False and r["error"]["code"] == "OUTPUT_UNCHECKABLE", r
+assert not os.path.exists(os.path.join(w, "uncheck_out", "escape.png"))
+assert not os.path.exists(os.path.join(faildir, "no_parent", "escape.png"))
 before = json.load(open(os.path.join(w, "probe_fail_before.json.result")))
 after = json.load(open(os.path.join(w, "probe_fail_after.json.result")))
 assert before == after, "failure path changed the live scene"
 print("ok: transform/material/UV failures separated and existing PNG preserved")
 PY
 
-log "4. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
+log "4. Hot-cache moved texture, live muted link, dirty/packed images and empty selection restore"
+cat > "$WORK/read_pattern_cache.js" <<'JS'
+const img = D.images.get("Pattern");
+const size = [img.size[0], img.size[1]];
+const px = img.pixels;
+const first = Array.from(px).slice(0, 4);
+return { size: size, first: first, has_data: img.has_data, is_dirty: img.is_dirty };
+JS
+open_existing "$S_HOT" "$HOT/panel_delivery.blend"
+run_script "$S_HOT" "$WORK/read_pattern_cache.js" "{}" "$WORK/hot_read.json"
+run_script "$S_HOT" "$WORK/probe.js" "{}" "$WORK/probe_hot_before.json"
+mv "$HOT/tex/pattern.png" "$HOT/tex/pattern_moved.png"
+run_script "$S_HOT" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$HOT/out/hot.png\"}" "$WORK/hot_after_move.json" "$HOT"
+run_script "$S_HOT" "$WORK/probe.js" "{}" "$WORK/probe_hot_after.json"
+close_session "$S_HOT"
+open_existing "$S_HOT_COLD" "$HOT/panel_delivery.blend"
+run_script "$S_HOT_COLD" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$HOT/out/hot_cold.png\"}" "$WORK/hot_cold.json" "$HOT"
+close_session "$S_HOT_COLD"
+
+cat > "$WORK/mute_live.js" <<'JS'
+const mat = D.materials.get("MatTexA");
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+const input = bsdf.inputs.get("Base Color");
+input.links[0].is_muted = true;
+return { is_muted: input.links[0].is_muted, default_value: Array.from(input.default_value) };
+JS
+open_existing "$S_REVIEW" "$DELIVERY/panel_delivery.blend"
+run_script "$S_REVIEW" "$WORK/mute_live.js" "{}" "$WORK/muted_live_setup.json"
+run_script "$S_REVIEW" "$WORK/probe.js" "{}" "$WORK/probe_muted_before.json"
+run_script "$S_REVIEW" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/muted_live.png\"}" "$WORK/muted_live.json" "$DELIVERY"
+run_script "$S_REVIEW" "$WORK/probe.js" "{}" "$WORK/probe_muted_after.json"
+close_session "$S_REVIEW"
+
+cat > "$WORK/dirty_live.js" <<'JS'
+const img = D.images.get("Pattern");
+const px = img.pixels;
+px[0] = 0.25;
+return { dirty: img.is_dirty, has_data: img.has_data };
+JS
+open_existing "$S_REVIEW" "$DELIVERY/panel_delivery.blend"
+run_script "$S_REVIEW" "$WORK/dirty_live.js" "{}" "$WORK/dirty_live_setup.json"
+run_script "$S_REVIEW" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/dirty_live.png\"}" "$WORK/dirty_live.json" "$DELIVERY"
+close_session "$S_REVIEW"
+
+cat > "$WORK/packed_live.js" <<'JS'
+const img = D.images.get("Pattern");
+const ret = img.pack();
+return { packed: !!img.packed_file, source: img.source, dirty: img.is_dirty, ret_type: typeof ret };
+JS
+open_existing "$S_REVIEW" "$DELIVERY/panel_delivery.blend"
+run_script "$S_REVIEW" "$WORK/packed_live.js" "{}" "$WORK/packed_live_setup.json"
+run_script "$S_REVIEW" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/packed_live.png\"}" "$WORK/packed_live.json" "$DELIVERY"
+close_session "$S_REVIEW"
+
+cat > "$WORK/colorspace_live.js" <<'JS'
+const img = D.images.get("Pattern");
+img.colorspace_settings.name = "Non-Color";
+return { colorspace: img.colorspace_settings.name };
+JS
+open_existing "$S_REVIEW" "$DELIVERY/panel_delivery.blend"
+run_script "$S_REVIEW" "$WORK/colorspace_live.js" "{}" "$WORK/colorspace_live_setup.json"
+run_script "$S_REVIEW" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/colorspace_live.png\"}" "$WORK/colorspace_live.json" "$DELIVERY"
+close_session "$S_REVIEW"
+
+cat > "$WORK/sequence_live.js" <<'JS'
+const img = D.images.get("Pattern");
+img.source = "SEQUENCE";
+return { source: img.source, filepath: img.filepath };
+JS
+open_existing "$S_REVIEW" "$DELIVERY/panel_delivery.blend"
+run_script "$S_REVIEW" "$WORK/sequence_live.js" "{}" "$WORK/sequence_live_setup.json"
+run_script "$S_REVIEW" "$SCRIPT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_fail/sequence_live.png\"}" "$WORK/sequence_live.json" "$DELIVERY"
+close_session "$S_REVIEW"
+
+cat > "$WORK/empty_select.js" <<'JS'
+for (const ob of C.scene.objects) {
+  try { ob.select_set(false); } catch (err) {}
+}
+const panel = D.objects.get("BcPanel");
+C.view_layer.objects.active = panel;
+return {
+  active: C.view_layer.objects.active ? C.view_layer.objects.active.name : null,
+  selected: Array.from(C.scene.objects).filter((o) => o.select_get()).map((o) => o.name).sort()
+};
+JS
+open_existing "$S_SELECT" "$DELIVERY/panel_delivery.blend"
+run_script "$S_SELECT" "$WORK/empty_select.js" "{}" "$WORK/select_setup.json"
+run_script "$S_SELECT" "$WORK/probe.js" "{}" "$WORK/probe_select_before.json"
+rm -f "$DELIVERY/out/select.png"
+run_basecolor "$S_SELECT" "{\"op\":\"basecolor\",\"part\":\"fixture/panel\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":2,\"output\":\"$DELIVERY/out/select.png\"}" "$WORK/select_run.json"
+run_script "$S_SELECT" "$WORK/probe.js" "{}" "$WORK/probe_select_after.json"
+close_session "$S_SELECT"
+[[ -f "$DELIVERY/out/select.png" ]] || fail "empty-selection bake did not produce output"
+rm -f "$DELIVERY/out/select.png"
+
+python3 - "$WORK" "$HOT" "$DELIVERY" <<'PY'
+import json, os, sys
+w, hot, delivery = sys.argv[1:4]
+def load(name):
+    return json.load(open(os.path.join(w, name + ".json.result")))
+hot_read = load("hot_read")
+assert hot_read["size"] == [64, 64] and len(hot_read["first"]) == 4, hot_read
+assert hot_read["has_data"] is True and hot_read["is_dirty"] is False, hot_read
+hot_after = load("hot_after_move")
+assert hot_after["ok"] is False and hot_after["changed"] is False, hot_after
+assert hot_after["error"]["code"] == "MISSING_TEXTURE", hot_after["error"]
+assert hot_after["error"]["details"]["reason"] == "missing_file", hot_after["error"]["details"]
+assert hot_after["error"]["details"]["cached_size"] == [64, 64], hot_after["error"]["details"]
+assert load("probe_hot_before") == load("probe_hot_after"), "hot missing-file failure changed scene"
+hot_cold = load("hot_cold")
+assert hot_cold["ok"] is False and hot_cold["changed"] is False and hot_cold["error"]["code"] == "MISSING_TEXTURE", hot_cold
+assert os.listdir(os.path.join(hot, "out")) == [], os.listdir(os.path.join(hot, "out"))
+
+mute_setup = load("muted_live_setup")
+assert mute_setup["is_muted"] is True and abs(mute_setup["default_value"][0] - 0.5) < 1e-5, mute_setup
+muted = load("muted_live")
+assert muted["ok"] is False and muted["changed"] is False and muted["error"]["code"] == "UNSUPPORTED_MATERIAL", muted
+assert muted["error"]["details"]["reason"] == "muted_link" and muted["error"]["details"]["path"] == "base_color", muted["error"]["details"]
+assert load("probe_muted_before") == load("probe_muted_after"), "muted link failure changed scene state"
+assert not os.path.exists(os.path.join(delivery, "out_fail", "muted_live.png"))
+
+dirty_setup = load("dirty_live_setup")
+assert dirty_setup["dirty"] is True, dirty_setup
+dirty = load("dirty_live")
+assert dirty["ok"] is False and dirty["changed"] is False and dirty["error"]["code"] == "UNSUPPORTED_IMAGE", dirty
+assert "dirty" in dirty["error"]["details"]["reasons"], dirty["error"]["details"]
+assert not os.path.exists(os.path.join(delivery, "out_fail", "dirty_live.png"))
+packed_setup = load("packed_live_setup")
+assert packed_setup["packed"] is True, packed_setup
+packed = load("packed_live")
+assert packed["ok"] is False and packed["changed"] is False and packed["error"]["code"] == "UNSUPPORTED_IMAGE", packed
+assert "packed" in packed["error"]["details"]["reasons"], packed["error"]["details"]
+assert not os.path.exists(os.path.join(delivery, "out_fail", "packed_live.png"))
+colorspace_setup = load("colorspace_live_setup")
+assert colorspace_setup["colorspace"] == "Non-Color", colorspace_setup
+colorspace = load("colorspace_live")
+assert colorspace["error"]["code"] == "UNSUPPORTED_IMAGE" and "colorspace_non-color" in colorspace["error"]["details"]["reasons"], colorspace
+assert not os.path.exists(os.path.join(delivery, "out_fail", "colorspace_live.png"))
+sequence_setup = load("sequence_live_setup")
+assert sequence_setup["source"] == "SEQUENCE", sequence_setup
+sequence = load("sequence_live")
+assert sequence["error"]["code"] == "UNSUPPORTED_IMAGE" and "source_sequence" in sequence["error"]["details"]["reasons"], sequence
+assert not os.path.exists(os.path.join(delivery, "out_fail", "sequence_live.png"))
+
+select_setup = load("select_setup")
+assert select_setup["active"] == "BcPanel" and select_setup["selected"] == [], select_setup
+select_run = load("select_run")
+assert select_run["ok"] is True and select_run["changed"] is False, select_run
+assert load("probe_select_before") == load("probe_select_after"), "empty selection was not restored exactly"
+after = load("probe_select_after")
+assert after["active"] == "BcPanel" and after["selected"] == [], after
+print("ok: hot-cache moved texture rejected, live muted link rejected, dirty/packed rejected, empty selection restored")
+PY
+
+log "5. Legal black/magenta and seven-island coverage beyond display truncation limits"
+open_existing "$S_SPECIAL" "$DELIVERY/panel_delivery.blend"
+rm -f "$DELIVERY/out/seven.png" "$DELIVERY/out/black.png" "$DELIVERY/out/magenta.png"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/seven-islands\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out/seven.png\"}" "$WORK/seven.json"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/black\",\"target_uv\":\"BakeUV\",\"resolution\":64,\"margin_px\":0,\"output\":\"$DELIVERY/out/black.png\"}" "$WORK/black.json"
+run_basecolor "$S_SPECIAL" "{\"op\":\"basecolor\",\"part\":\"fixture/magenta\",\"target_uv\":\"BakeUV\",\"resolution\":64,\"margin_px\":0,\"output\":\"$DELIVERY/out/magenta.png\"}" "$WORK/magenta.json"
+close_session "$S_SPECIAL"
+python3 - "$WORK" "$DELIVERY/out/seven.png" "$DELIVERY/out/black.png" "$DELIVERY/out/magenta.png" "$CONVERT" <<'PY'
+import json, os, subprocess, sys
+w, seven_png, black_png, magenta_png, convert = sys.argv[1:6]
+def load(name):
+    return json.load(open(os.path.join(w, name + ".json.result")))
+def decode_rgb(path):
+    return subprocess.run([convert, path, "-depth", "8", "rgb:-"], check=True, capture_output=True).stdout
+def decode_rgba(path):
+    return subprocess.run([convert, path, "-depth", "8", "rgba:-"], check=True, capture_output=True).stdout
+seven = load("seven")
+assert seven["ok"] is True and seven["changed"] is False and seven["report"]["checks"]["all_ok"] is True
+cov = seven["report"]["target_uv"]["coverage"]
+assert cov["checks"]["verified"] is True and cov["checks"]["expected_equals_actual"] is True
+assert cov["display_truncated"] is True and len(cov["reference_samples"]) == 24, len(cov["reference_samples"])
+assert cov["totals"]["island_count"] == 7 and cov["totals"]["group_count"] == 7
+assert len(cov["groups"]) == 7
+assert all(g["strict_center_pixels"] > 0 and g["expected_pixels"] > 0 for g in cov["groups"])
+assert all(g["expected_pixels"] == g["actual_hit_pixels"] and g["missing_hit_pixels"] == 0 for g in cov["groups"])
+assert all(g["sample"] is not None and g["samples_truncated"] is True for g in cov["groups"])
+assert [g["island"] for g in cov["groups"]] == list(range(7))
+assert cov["totals"]["expected_pixels"] == cov["totals"]["actual_hit_pixels"]
+assert cov["totals"]["raw_alpha_hit_pixels"] == cov["totals"]["expected_pixels"] + cov["totals"]["boundary_hit_pixels"]
+assert cov["totals"]["boundary_hit_pixels"] > 0
+assert cov["totals"]["missing_hit_pixels"] == 0 and cov["totals"]["unexpected_hit_pixels"] == 0
+assert {s["island"] for s in cov["reference_samples"]} == set(range(7))
+assert all(s["base_color_kind"] == "constant" and all(abs(v - 0.18) < 1e-6 for v in s["constant_linear"]) for s in cov["reference_samples"])
+raw = decode_rgb(seven_png)
+R = seven["report"]["output"]["width"]
+assert len(raw) == R * R * 3
+colors = [tuple(raw[i:i+3]) for i in range(0, len(raw), 3)]
+assert all(c in ((0, 0, 0), (118, 118, 118)) for c in colors)
+assert sum(1 for c in colors if c == (118, 118, 118)) == cov["totals"]["raw_alpha_hit_pixels"]
+assert len(cov["reference_samples"]) < cov["totals"]["expected_pixels"]
+
+black = load("black")
+assert black["ok"] is True and black["report"]["checks"]["all_ok"] is True
+covb = black["report"]["target_uv"]["coverage"]
+assert covb["totals"]["expected_pixels"] > 0 and covb["totals"]["expected_pixels"] == covb["totals"]["actual_hit_pixels"]
+assert covb["totals"]["missing_hit_pixels"] == 0 and covb["totals"]["unexpected_hit_pixels"] == 0
+assert all(s["constant_linear"] == [0, 0, 0] for s in covb["reference_samples"])
+black_raw = decode_rgba(black_png)
+Rb = black["report"]["output"]["width"]
+assert len(black_raw) == Rb * Rb * 4
+assert all(black_raw[i:i+3] == b"\x00\x00\x00" and black_raw[i+3] == 255 for i in range(0, len(black_raw), 4))
+assert all(s["pixel"] == [s["pixel"][0], s["pixel"][1]] for s in covb["reference_samples"])
+
+magenta = load("magenta")
+assert magenta["ok"] is True and magenta["report"]["checks"]["all_ok"] is True
+covm = magenta["report"]["target_uv"]["coverage"]
+assert covm["totals"]["expected_pixels"] > 0 and covm["totals"]["expected_pixels"] == covm["totals"]["actual_hit_pixels"]
+assert covm["totals"]["missing_hit_pixels"] == 0 and covm["totals"]["unexpected_hit_pixels"] == 0
+assert all(s["constant_linear"] == [1, 0, 1] for s in covm["reference_samples"])
+mag_raw = decode_rgba(magenta_png)
+Rm = magenta["report"]["output"]["width"]
+assert len(mag_raw) == Rm * Rm * 4
+mag_count = 0
+for i in range(0, len(mag_raw), 4):
+    rgb = tuple(mag_raw[i:i+3])
+    assert mag_raw[i+3] == 255
+    assert rgb in ((0, 0, 0), (255, 0, 255)), rgb
+    if rgb == (255, 0, 255):
+        mag_count += 1
+assert mag_count == covm["totals"]["expected_pixels"], (mag_count, covm["totals"])
+for s in covm["reference_samples"]:
+    x, y = s["pixel"]
+    row = Rm - 1 - y
+    i = (row * Rm + x) * 4
+    assert tuple(mag_raw[i:i+3]) == (255, 0, 255), (s, tuple(mag_raw[i:i+3]))
+print("ok: legal black/magenta independently decode and 7-island full-pixel verdict ignores display truncation")
+PY
+
+log "6. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
 open_existing "$S_REOPEN" "$DELIVERY/panel_delivery.blend"
 run_script "$S_REOPEN" "$WORK/probe.js" "{}" "$WORK/probe_reopen.json"
 close_session "$S_REOPEN"
@@ -690,9 +1134,11 @@ main_before = json.load(open(os.path.join(w, "probe_main_before.json.result")))
 assert reopen["materials"] == main_before["materials"]
 assert reopen["meshes"] == main_before["meshes"]
 assert reopen["objects"] == main_before["objects"]
-assert [i["name"] for i in reopen["images"]] == ["Pattern"], reopen["images"]
-assert reopen["images"][0]["packed"] is False
-assert reopen["images"][0]["filepath"] == "//tex/pattern.png"
+assert [i["name"] for i in reopen["images"]] == ["GeneratedTex", "Pattern"], reopen["images"]
+assert reopen["images"] == main_before["images"]
+assert all(i["packed"] is False for i in reopen["images"])
+pattern = [i for i in reopen["images"] if i["name"] == "Pattern"][0]
+assert pattern["filepath"] == "//tex/pattern.png"
 assert not any("BK_" in n for n in os.listdir(os.path.join(w, "delivery", "out")))
 PY
 sha256sum -c "$WORK/source.sha256" >/dev/null
@@ -702,7 +1148,7 @@ python3 - "$DELIVERY" "$FAILOUT" <<'PY'
 import os, sys
 delivery, failout = sys.argv[1:3]
 out = sorted(os.listdir(os.path.join(delivery, "out")))
-assert out == ["clamp.png", "gray.png"], out
+assert out == ["black.png", "clamp.png", "gray.png", "magenta.png", "seven.png"], out
 assert not any(name.startswith(".") or name.endswith(".tmp") for name in out)
 print("ok: reopen shows only original external Pattern image and output directory has only external PNGs")
 PY

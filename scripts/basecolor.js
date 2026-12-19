@@ -15,7 +15,10 @@ const BK_UV_AREA_EPS = 1e-14;
 const BK_UV_BOUNDS_EPS = 1e-6;
 const BK_ISLAND_UV_TOL = 1e-5;
 const BK_MAX_MARGIN_SAMPLES = 8;
+const BK_MAX_GEOMETRY_SAMPLES = 16;
+const BK_MAX_MISSING_SAMPLES = 8;
 const BK_TRANSFORM_TOL = 1e-5;
+const BK_GEOMETRY_REL_AREA_EPS = 1e-12;
 const BK_MAX_ISLAND_SAMPLES = 4;
 const BK_MAX_READBACK_SAMPLES = 24;
 const bkFloat32Scratch = new Float32Array(1);
@@ -486,6 +489,259 @@ function bkCollectUsedSlots(target) {
   return slots;
 }
 
+function bkValidateModifiers(target, partId) {
+  const modifiers = [];
+  for (const mod of target.modifiers) {
+    modifiers.push({
+      name: String(mod.name || ""),
+      type: String(mod.type || ""),
+      show_viewport: (() => { try { return !!mod.show_viewport; } catch (err) { return null; } })(),
+      show_render: (() => { try { return !!mod.show_render; } catch (err) { return null; } })()
+    });
+  }
+  if (modifiers.length > 0) {
+    throw bkFail("UNSUPPORTED_MODIFIER",
+      "target '" + partId + "' has " + modifiers.length + " modifier(s); the base-color sample bakes the unmodified base mesh only",
+      "Apply or remove modifiers on a copy before base-color baking",
+      { part: partId, count: modifiers.length, modifiers: modifiers });
+  }
+  return modifiers;
+}
+
+function bkValidateLiveLinkState(link, spec, context) {
+  const summary = {
+    slot: context.slot,
+    material: context.material,
+    path: context.path
+  };
+  if (!link) {
+    summary.reason = "missing_link";
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " is missing the " + context.path + " link",
+      "Repair the live node link before baking", summary);
+  }
+  if (link.is_valid !== true) {
+    summary.reason = "invalid_link";
+    summary.is_valid = link.is_valid === undefined ? null : link.is_valid;
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " has an invalid " + context.path + " link",
+      "Repair or reconnect the live node link before baking", summary);
+  }
+  if (link.is_muted === true) {
+    summary.reason = "muted_link";
+    summary.is_muted = true;
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " has a muted " + context.path + " link",
+      "Unmute the live link or remove it explicitly; muted links are not silently bypassed", summary);
+  }
+  const fromNode = link.from_node;
+  const fromSocket = link.from_socket;
+  const toNode = link.to_node;
+  const toSocket = link.to_socket;
+  if (!fromNode || !fromSocket || !toNode || !toSocket) {
+    summary.reason = "invalid_link";
+    summary.endpoint_missing = true;
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " has a dangling " + context.path + " link",
+      "Repair or reconnect the live node link before baking", summary);
+  }
+  summary.from_node = fromNode.name;
+  summary.from_type = fromNode.bl_idname;
+  summary.from_socket = fromSocket.name;
+  summary.to_node = toNode.name;
+  summary.to_socket = toSocket.name;
+  if (fromNode.mute === true || toNode.mute === true) {
+    summary.reason = "muted_node";
+    summary.muted_nodes = [];
+    if (fromNode.mute === true) summary.muted_nodes.push(fromNode.name);
+    if (toNode.mute === true && toNode.name !== fromNode.name) summary.muted_nodes.push(toNode.name);
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " has a muted node on the " + context.path + " chain",
+      "Unmute the shader nodes or remove them from the live chain", summary);
+  }
+  const endpointBad = [];
+  if (spec.toNode && toNode.name !== spec.toNode.name) endpointBad.push("to_node");
+  if (spec.toType && toNode.bl_idname !== spec.toType) endpointBad.push("to_node_type");
+  if (spec.toSocket && toSocket.name !== spec.toSocket) endpointBad.push("to_socket");
+  if (spec.fromSocket && fromSocket.name !== spec.fromSocket) endpointBad.push("from_socket");
+  if (spec.fromType && fromNode.bl_idname !== spec.fromType) endpointBad.push("from_node_type");
+  if (endpointBad.length > 0) {
+    summary.reason = "invalid_link";
+    summary.endpoint_errors = endpointBad;
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + context.material + "' slot " + context.slot + " has an invalid " + context.path + " link endpoint",
+      "Reconnect the live node link to the documented Principled/Image Texture/UV Map sockets", summary);
+  }
+  return link;
+}
+
+function bkInspectImageFile(img, matName, slotIndex) {
+  let source = "", packed = false, dirty = false, isFloat = false;
+  let fileFormat = "", depth = 0, channels = 0, colorspace = "", tileCount = 0;
+  try { source = String(img.source || ""); } catch (err) {}
+  try { packed = !!img.packed_file; } catch (err) {}
+  try { dirty = !!img.is_dirty; } catch (err) {}
+  try { isFloat = !!img.is_float; } catch (err) {}
+  try { fileFormat = String(img.file_format || ""); } catch (err) {}
+  try { depth = Number(img.depth); } catch (err) {}
+  try { channels = Number(img.channels); } catch (err) {}
+  try { colorspace = String(img.colorspace_settings.name || ""); } catch (err) {}
+  try { tileCount = img.tiles ? img.tiles.length : 0; } catch (err) {}
+
+  let filepath = "";
+  let resolvedPath = "";
+  try { filepath = String(img.filepath || ""); } catch (err) {}
+  try { resolvedPath = String(bpy.path.abspath(img.filepath)); } catch (err) { resolvedPath = filepath; }
+  let width = 0, height = 0;
+  try { width = Number(img.size[0]); height = Number(img.size[1]); } catch (err) {}
+
+  const baseReasons = [];
+  if (source !== "FILE") baseReasons.push("source_" + (source ? source.toLowerCase() : "unknown"));
+  if (packed) baseReasons.push("packed");
+  if (dirty) baseReasons.push("dirty");
+  if (baseReasons.length > 0) {
+    throw bkFail("UNSUPPORTED_IMAGE",
+      "material '" + matName + "' slot " + slotIndex + " uses a non-ordinary image '" + img.name + "': " + baseReasons.join(", "),
+      "Use a clean, external, non-packed 8-bit RGB/RGBA sRGB PNG with one tile; the delivery coordinator must freeze it",
+      { slot: slotIndex, material: matName, image: img.name, reasons: baseReasons,
+        source: source, packed: packed, dirty: dirty, file_format: fileFormat,
+        depth: depth, channels: channels, is_float: isFloat,
+        colorspace: colorspace, tiles: tileCount, filepath: filepath,
+        resolved_path: resolvedPath, cached_size: [width, height] });
+  }
+  if (!filepath || !resolvedPath) {
+    throw bkFail("MISSING_TEXTURE",
+      "material '" + matName + "' slot " + slotIndex + " image '" + img.name + "' has no external file path",
+      "Point the Image Texture at a frozen ordinary PNG file",
+      { slot: slotIndex, material: matName, image: img.name, reason: "empty_filepath",
+        filepath: filepath, resolved_path: resolvedPath, cached_size: [width, height] });
+  }
+  let stat = null;
+  try {
+    stat = fs.stat(resolvedPath);
+  } catch (err) {
+    if (err && err.code === "NOT_FOUND") {
+      throw bkFail("MISSING_TEXTURE",
+        "material '" + matName + "' slot " + slotIndex + " image file is missing: " + resolvedPath,
+        "Restore the frozen texture at the resolved path before baking in a live session",
+        { slot: slotIndex, material: matName, image: img.name, reason: "missing_file",
+          filepath: filepath, resolved_path: resolvedPath, cached_size: [width, height] });
+    }
+    throw bkFail("TEXTURE_UNVERIFIABLE",
+      "material '" + matName + "' slot " + slotIndex + " image file could not be inspected: " + resolvedPath,
+      "Pass a script fs root that covers the frozen texture files and allows fs.stat",
+      { slot: slotIndex, material: matName, image: img.name, reason: "stat_error",
+        filepath: filepath, resolved_path: resolvedPath, error_code: err && err.code ? err.code : null,
+        error: String(err && err.message ? err.message : err), cached_size: [width, height] });
+  }
+  if (!stat || stat.kind !== "file") {
+    throw bkFail("UNSUPPORTED_IMAGE",
+      "material '" + matName + "' slot " + slotIndex + " image path is not a regular file: " + resolvedPath,
+      "Use an ordinary external PNG file, not a directory or special path",
+      { slot: slotIndex, material: matName, image: img.name, reasons: ["not_regular_file"],
+        filepath: filepath, resolved_path: resolvedPath, stat: stat });
+  }
+  if (!(Number(stat.bytes) > 0)) {
+    throw bkFail("MISSING_TEXTURE",
+      "material '" + matName + "' slot " + slotIndex + " image file is empty: " + resolvedPath,
+      "Restore a complete frozen texture before baking",
+      { slot: slotIndex, material: matName, image: img.name, reason: "empty_file",
+        filepath: filepath, resolved_path: resolvedPath, stat: stat, cached_size: [width, height] });
+  }
+  const reasons = [];
+  if (fileFormat !== "PNG") reasons.push("file_format_" + (fileFormat ? fileFormat.toLowerCase() : "unknown"));
+  if (isFloat) reasons.push("float_buffer");
+  if (depth !== 24 && depth !== 32) reasons.push("depth_" + String(depth));
+  if (colorspace !== "sRGB") reasons.push("colorspace_" + (colorspace ? colorspace.toLowerCase() : "unknown"));
+  if (tileCount !== 1) reasons.push("tiles_" + String(tileCount));
+  if (reasons.length > 0) {
+    throw bkFail("UNSUPPORTED_IMAGE",
+      "material '" + matName + "' slot " + slotIndex + " uses a non-ordinary image '" + img.name + "': " + reasons.join(", "),
+      "Use a clean, external, non-packed 8-bit RGB/RGBA sRGB PNG with one tile; the delivery coordinator must freeze it",
+      { slot: slotIndex, material: matName, image: img.name, reasons: reasons,
+        source: source, packed: packed, dirty: dirty, file_format: fileFormat,
+        depth: depth, channels: channels, is_float: isFloat,
+        colorspace: colorspace, tiles: tileCount, filepath: filepath,
+        resolved_path: resolvedPath, stat: stat, cached_size: [width, height] });
+  }
+  if (!(width > 0) || !(height > 0)) {
+    throw bkFail("MISSING_TEXTURE",
+      "material '" + matName + "' slot " + slotIndex + " image '" + img.name + "' has no readable pixels",
+      "Repair or reload the frozen texture before baking",
+      { slot: slotIndex, material: matName, image: img.name, reason: "no_readable_pixels",
+        filepath: filepath, resolved_path: resolvedPath, cached_size: [width, height] });
+  }
+  return {
+    name: img.name,
+    source: source,
+    packed: packed,
+    dirty: dirty,
+    file_format: fileFormat,
+    depth: depth,
+    channels: channels,
+    is_float: isFloat,
+    colorspace: colorspace,
+    tiles: tileCount,
+    size: [width, height],
+    filepath: filepath,
+    resolved_path: resolvedPath,
+    stat: {
+      path: String(stat.path || resolvedPath),
+      kind: String(stat.kind || ""),
+      bytes: Number(stat.bytes),
+      modified_at: Number(stat.modified_at)
+    }
+  };
+}
+
+function bkVerifyImageFileUnchanged(imageInfo, matName, slotIndex) {
+  let stat = null;
+  try {
+    stat = fs.stat(imageInfo.resolved_path);
+  } catch (err) {
+    if (err && err.code === "NOT_FOUND") {
+      throw bkFail("MISSING_TEXTURE",
+        "texture for material '" + matName + "' slot " + slotIndex + " disappeared during baking: " + imageInfo.resolved_path,
+        "Restore the frozen texture and bake again",
+        { slot: slotIndex, material: matName, image: imageInfo.name, reason: "missing_after_bake",
+          filepath: imageInfo.filepath, resolved_path: imageInfo.resolved_path,
+          before: imageInfo.stat });
+    }
+    throw bkFail("TEXTURE_UNVERIFIABLE",
+      "texture for material '" + matName + "' slot " + slotIndex + " could not be re-inspected after baking",
+      "Keep the script fs root fixed and readable during the bake",
+      { slot: slotIndex, material: matName, image: imageInfo.name, reason: "stat_error_after_bake",
+        filepath: imageInfo.filepath, resolved_path: imageInfo.resolved_path,
+        error_code: err && err.code ? err.code : null,
+        error: String(err && err.message ? err.message : err), before: imageInfo.stat });
+  }
+  const before = imageInfo.stat;
+  if (!stat || stat.kind !== "file" || !(Number(stat.bytes) > 0)) {
+    throw bkFail("MISSING_TEXTURE",
+      "texture for material '" + matName + "' slot " + slotIndex + " is not a readable file after baking",
+      "Restore the frozen texture and bake again",
+      { slot: slotIndex, material: matName, image: imageInfo.name, reason: "non_file_after_bake",
+        filepath: imageInfo.filepath, resolved_path: imageInfo.resolved_path,
+        before: before, after: stat });
+  }
+  const same =
+    String(stat.path || imageInfo.resolved_path) === before.path &&
+    String(stat.kind) === before.kind &&
+    Number(stat.bytes) === before.bytes &&
+    Number(stat.modified_at) === before.modified_at;
+  if (!same) {
+    throw bkFail("SOURCE_IMAGE_CHANGED",
+      "texture for material '" + matName + "' slot " + slotIndex + " changed while baking: " + imageInfo.resolved_path,
+      "Freeze source files during the bake and retry on a fresh delivery copy",
+      { slot: slotIndex, material: matName, image: imageInfo.name, reason: "file_changed_during_bake",
+        filepath: imageInfo.filepath, resolved_path: imageInfo.resolved_path,
+        before: before, after: { path: String(stat.path || ""), kind: String(stat.kind || ""),
+          bytes: Number(stat.bytes), modified_at: Number(stat.modified_at) } });
+  }
+  return { unchanged: true, path: String(stat.path || imageInfo.resolved_path),
+    kind: String(stat.kind), bytes: Number(stat.bytes), modified_at: Number(stat.modified_at) };
+}
+
 function bkInspectMaterial(mat, slotIndex, meshUvNames) {
   if (!mat.use_nodes || !mat.node_tree) {
     throw bkFail("UNSUPPORTED_MATERIAL",
@@ -519,13 +775,22 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
       { slot: slotIndex, material: mat.name, reason: "inactive_output" });
   }
   const surface = outNode.inputs.get("Surface");
-  if (!surface || !surface.is_linked || !surface.links || surface.links.length !== 1) {
+  const surfaceLinks = surface && surface.links ? Array.from(surface.links) : [];
+  if (!surface || !surface.is_linked || surfaceLinks.length === 0) {
     throw bkFail("UNSUPPORTED_MATERIAL",
-      "material '" + mat.name + "' in slot " + slotIndex + " has no single Surface link",
+      "material '" + mat.name + "' in slot " + slotIndex + " has no Surface link",
       "Connect the active Material Output Surface directly to a Principled BSDF",
       { slot: slotIndex, material: mat.name, reason: "surface_not_linked" });
   }
-  const surfaceLink = surface.links[0];
+  if (surfaceLinks.length !== 1) {
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + mat.name + "' in slot " + slotIndex + " has multiple Surface links",
+      "Keep one unambiguous Surface link to a Principled BSDF",
+      { slot: slotIndex, material: mat.name, reason: "multiple_surface_links", link_count: surfaceLinks.length });
+  }
+  const surfaceLink = bkValidateLiveLinkState(surfaceLinks[0],
+    { toNode: outNode, toSocket: "Surface" },
+    { slot: slotIndex, material: mat.name, path: "surface" });
   const principled = surfaceLink.from_node;
   if (!principled || principled.bl_idname !== "ShaderNodeBsdfPrincipled") {
     throw bkFail("UNSUPPORTED_MATERIAL",
@@ -534,6 +799,13 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
       "Use a direct Principled BSDF Surface connection; mix shaders and other shaders are unsupported",
       { slot: slotIndex, material: mat.name, reason: "non_principled_surface",
         source_type: principled ? principled.bl_idname : null });
+  }
+  if (String(surfaceLink.from_socket.name) !== "BSDF") {
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + mat.name + "' in slot " + slotIndex + " Principled Surface link does not use the BSDF output",
+      "Connect the Principled BSDF output to Material Output Surface",
+      { slot: slotIndex, material: mat.name, reason: "invalid_link", path: "surface",
+        from_socket: String(surfaceLink.from_socket.name) });
   }
   const baseInput = principled.inputs.get("Base Color");
   if (!baseInput) {
@@ -544,7 +816,7 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
   }
   const links = baseInput.links ? Array.from(baseInput.links) : [];
   let base = null;
-  if (links.length === 0) {
+  if (links.length === 0 && !baseInput.is_linked) {
     const rgba = bkReadVectors(baseInput.default_value, 4);
     if (rgba.length < 3 || rgba.slice(0, 3).some((v) => !bkIsFiniteNumber(v))) {
       throw bkFail("UNSUPPORTED_MATERIAL",
@@ -561,17 +833,26 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
       image_name: null,
       image_size: null,
       image_filepath: null,
-      image_resolved_path: null
+      image_resolved_path: null,
+      image_info: null,
+      image_ref: null,
+      projection: null,
+      interpolation: null,
+      extension: null
     };
+  } else if (links.length !== 1) {
+    throw bkFail("UNSUPPORTED_MATERIAL",
+      "material '" + mat.name + "' Base Color has " + links.length + " links and is " +
+        (baseInput.is_linked ? "flagged linked" : "not linked") + "; expected exactly one live link",
+      "Use one unambiguous live Base Color link, or remove the link and use a constant",
+      { slot: slotIndex, material: mat.name, reason: "multiple_base_color_links",
+        link_count: links.length, is_linked: !!baseInput.is_linked });
   } else {
-    if (links.length !== 1) {
-      throw bkFail("UNSUPPORTED_MATERIAL",
-        "material '" + mat.name + "' Base Color has multiple links",
-        "Use one unambiguous Base Color source",
-        { slot: slotIndex, material: mat.name, reason: "multiple_base_color_links" });
-    }
-    const srcNode = links[0].from_node;
-    const srcSocket = links[0].from_socket;
+    const baseLink = bkValidateLiveLinkState(links[0],
+      { toNode: principled, toSocket: "Base Color" },
+      { slot: slotIndex, material: mat.name, path: "base_color" });
+    const srcNode = baseLink.from_node;
+    const srcSocket = baseLink.from_socket;
     if (!srcNode || srcNode.bl_idname !== "ShaderNodeTexImage" || !srcSocket || srcSocket.name !== "Color") {
       throw bkFail("UNSUPPORTED_MATERIAL",
         "material '" + mat.name + "' Base Color is linked from " +
@@ -581,6 +862,9 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
           source_type: srcNode ? srcNode.bl_idname : null,
           source_socket: srcSocket ? srcSocket.name : null });
     }
+    const projection = String(srcNode.projection || "");
+    const interpolation = String(srcNode.interpolation || "");
+    const extension = String(srcNode.extension || "");
     const img = srcNode.image;
     if (!img) {
       throw bkFail("UNSUPPORTED_MATERIAL",
@@ -588,25 +872,26 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
         "Load the source texture into the live image datablock",
         { slot: slotIndex, material: mat.name, reason: "missing_image" });
     }
-    let width = 0, height = 0;
-    try { width = Number(img.size[0]); height = Number(img.size[1]); } catch (err) {}
-    let resolvedPath = img.filepath;
-    try { resolvedPath = bpy.path.abspath(img.filepath); } catch (err) {}
-    if (!(width > 0) || !(height > 0)) {
-      throw bkFail("MISSING_TEXTURE",
-        "material '" + mat.name + "' Base Color image '" + img.name + "' has no readable pixels",
-        "Repair or copy the texture into the delivery directory before baking",
-        { slot: slotIndex, material: mat.name, image: img.name,
-          filepath: img.filepath, resolved_path: resolvedPath });
-    }
+    const imageInfo = bkInspectImageFile(img, mat.name, slotIndex);
     const vectorIn = srcNode.inputs.get("Vector");
-    if (!vectorIn || !vectorIn.is_linked || !vectorIn.links || vectorIn.links.length !== 1) {
+    const vectorLinks = vectorIn && vectorIn.links ? Array.from(vectorIn.links) : [];
+    if (!vectorIn || !vectorIn.is_linked || vectorLinks.length === 0) {
       throw bkFail("AMBIGUOUS_SOURCE_UV",
         "material '" + mat.name + "' image texture '" + srcNode.name + "' uses an implicit texture coordinate",
         "Connect its Vector input to an explicit ShaderNodeUVMap source layer",
         { slot: slotIndex, material: mat.name, node: srcNode.name, reason: "implicit_source_uv" });
     }
-    const vecNode = vectorIn.links[0].from_node;
+    if (vectorLinks.length !== 1) {
+      throw bkFail("AMBIGUOUS_SOURCE_UV",
+        "material '" + mat.name + "' image texture Vector has multiple links",
+        "Connect exactly one explicit ShaderNodeUVMap to the Image Texture Vector input",
+        { slot: slotIndex, material: mat.name, node: srcNode.name, reason: "multiple_source_uv_links",
+          link_count: vectorLinks.length });
+    }
+    const vectorLink = bkValidateLiveLinkState(vectorLinks[0],
+      { toNode: srcNode, toSocket: "Vector" },
+      { slot: slotIndex, material: mat.name, path: "texture_vector" });
+    const vecNode = vectorLink.from_node;
     if (!vecNode || vecNode.bl_idname !== "ShaderNodeUVMap") {
       throw bkFail("UNSUPPORTED_MATERIAL",
         "material '" + mat.name + "' image texture Vector is driven by " +
@@ -614,6 +899,13 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
         "Connect the Image Texture Vector directly from a UV Map node",
         { slot: slotIndex, material: mat.name, reason: "unsupported_uv_source",
           source_type: vecNode ? vecNode.bl_idname : null });
+    }
+    if (String(vectorLink.from_socket.name) !== "UV") {
+      throw bkFail("UNSUPPORTED_MATERIAL",
+        "material '" + mat.name + "' image texture Vector link does not use the UV Map UV output",
+        "Connect the UV Map UV output to the Image Texture Vector input",
+        { slot: slotIndex, material: mat.name, reason: "invalid_link", path: "texture_vector",
+          from_socket: String(vectorLink.from_socket.name) });
     }
     const uvName = String(vecNode.uv_map || "");
     if (uvName.length === 0) {
@@ -628,6 +920,13 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
         "Add the source UV layer or correct the UV Map node",
         { slot: slotIndex, material: mat.name, source_uv: uvName, uv_layers: meshUvNames });
     }
+    if (projection !== "FLAT" || interpolation !== "Closest" || extension !== "REPEAT") {
+      throw bkFail("UNSUPPORTED_MATERIAL",
+        "material '" + mat.name + "' slot " + slotIndex + " Image Texture sampling is outside the provable first-sample range",
+        "Use FLAT projection, Closest interpolation and REPEAT extension with source UVs in [0,1]",
+        { slot: slotIndex, material: mat.name, reason: "unsupported_texture_sampling",
+          projection: projection, interpolation: interpolation, extension: extension });
+    }
     base = {
       kind: "image_texture",
       default_value: null,
@@ -635,9 +934,14 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
       texture_node: srcNode.name,
       uv_node: vecNode.name,
       image_name: img.name,
-      image_size: [width, height],
+      image_size: imageInfo.size,
       image_filepath: img.filepath,
-      image_resolved_path: resolvedPath
+      image_resolved_path: imageInfo.resolved_path,
+      image_info: imageInfo,
+      image_ref: img,
+      projection: projection,
+      interpolation: interpolation,
+      extension: extension
     };
   }
   return {
@@ -647,6 +951,78 @@ function bkInspectMaterial(mat, slotIndex, meshUvNames) {
     principled_node: principled.name,
     base: base
   };
+}
+
+function bkValidateSourceUvRange(me, slotPlans) {
+  const uvNames = [];
+  for (let i = 0; i < slotPlans.length; i++) {
+    const plan = slotPlans[i];
+    if (plan.base.kind === "image_texture" && uvNames.indexOf(plan.base.source_uv) === -1) {
+      uvNames.push(plan.base.source_uv);
+    }
+  }
+  if (uvNames.length === 0) return { ok: true, layers: [] };
+  const layerReports = [];
+  const invalid = [];
+  let invalidCount = 0;
+  for (let ui = 0; ui < uvNames.length; ui++) {
+    const uvName = uvNames[ui];
+    const layerIndex = bkFindUvLayer(me, uvName);
+    const uvData = bkReadUvLayerData(me, layerIndex);
+    const slots = [];
+    for (let i = 0; i < slotPlans.length; i++) {
+      const plan = slotPlans[i];
+      if (plan.base.kind === "image_texture" && plan.base.source_uv === uvName && slots.indexOf(plan.slot) === -1) {
+        slots.push(plan.slot);
+      }
+    }
+    let checkedLoops = 0;
+    let usedFaces = 0;
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (let fi = 0; fi < me.polygons.length; fi++) {
+      const slot = me.polygons[fi].material_index;
+      if (slots.indexOf(slot) === -1) continue;
+      usedFaces++;
+      const start = me.polygons[fi].loop_start;
+      const total = me.polygons[fi].loop_total;
+      for (let k = 0; k < total; k++) {
+        const l = start + k;
+        const u = uvData[2 * l], v = uvData[2 * l + 1];
+        checkedLoops++;
+        if (bkIsFiniteNumber(u)) {
+          if (u < minU) minU = u;
+          if (u > maxU) maxU = u;
+        }
+        if (bkIsFiniteNumber(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+        const bad = !bkIsFiniteNumber(u) || !bkIsFiniteNumber(v) || u < 0 || u > 1 || v < 0 || v > 1;
+        if (bad) {
+          invalidCount++;
+          if (invalid.length < BK_MAX_MARGIN_SAMPLES) {
+            invalid.push({ layer: uvName, slot: slot, face: fi, loop: l,
+              uv: [bkClean(u), bkClean(v)] });
+          }
+        }
+      }
+    }
+    layerReports.push({
+      layer: uvName,
+      slots: slots,
+      faces: usedFaces,
+      checked_loops: checkedLoops,
+      bounds: { min: [bkClean(minU), bkClean(minV)], max: [bkClean(maxU), bkClean(maxV)] },
+      in_range: invalidCount === 0
+    });
+  }
+  if (invalidCount > 0) {
+    throw bkFail("SOURCE_UV_OUT_OF_RANGE",
+      invalidCount + " used source UV coordinate(s) are non-finite or outside [0,1]",
+      "Keep used source UVs finite inside [0,1] for Closest/REPEAT sampling; this first sample narrows the provable sampling range",
+      { invalid_count: invalidCount, samples: invalid, layers: layerReports });
+  }
+  return { ok: true, layers: layerReports };
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +1351,288 @@ function bkSegmentDist2(a, b) {
   return Math.min(d1, d2, d3, d4);
 }
 
-function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
+function bkBigFloorDiv(a, b) {
+  let q = a / b;
+  const r = a % b;
+  if (r < 0n) q -= 1n;
+  return q;
+}
+
+function bkBigCeilDiv(a, b) {
+  return -bkBigFloorDiv(-a, b);
+}
+
+function bkTriangleExactRowRange(tr, j, resolution, scale) {
+  const S = 1n << BigInt(scale);
+  const D = BigInt(2 * resolution);
+  const Y = BigInt(2 * j + 1) * S;
+  let low = 0n;
+  let high = BigInt(resolution - 1);
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const XA = tr.ccwX[ei], YA = tr.ccwY[ei];
+    const XB = tr.ccwX[ej], YB = tr.ccwY[ej];
+    const dx = XB - XA;
+    const dy = YB - YA;
+    const A = dx * (Y - D * YA) - dy * (S - D * XA);
+    const B = -2n * S * dy;
+    if (B === 0n) {
+      if (A <= 0n) return null;
+    } else if (B > 0n) {
+      const bound = bkBigFloorDiv(-A, B) + 1n;
+      if (bound > low) low = bound;
+    } else {
+      const bound = bkBigCeilDiv(A, -B) - 1n;
+      if (bound < high) high = bound;
+    }
+    if (low > high) return null;
+  }
+  if (low < 0n) low = 0n;
+  const maxI = BigInt(resolution - 1);
+  if (high > maxI) high = maxI;
+  if (low > high) return null;
+  return [Number(low), Number(high)];
+}
+
+function bkTriangleExactCellRowRange(tr, j, resolution, scale) {
+  const S = 1n << BigInt(scale);
+  const D = BigInt(2 * resolution);
+  const Y = BigInt(2 * j + 1) * S;
+  const minX = tr.exX[0] < tr.exX[1] ? (tr.exX[0] < tr.exX[2] ? tr.exX[0] : tr.exX[2]) : (tr.exX[1] < tr.exX[2] ? tr.exX[1] : tr.exX[2]);
+  const maxX = tr.exX[0] > tr.exX[1] ? (tr.exX[0] > tr.exX[2] ? tr.exX[0] : tr.exX[2]) : (tr.exX[1] > tr.exX[2] ? tr.exX[1] : tr.exX[2]);
+  const minY = tr.exY[0] < tr.exY[1] ? (tr.exY[0] < tr.exY[2] ? tr.exY[0] : tr.exY[2]) : (tr.exY[1] < tr.exY[2] ? tr.exY[1] : tr.exY[2]);
+  const maxY = tr.exY[0] > tr.exY[1] ? (tr.exY[0] > tr.exY[2] ? tr.exY[0] : tr.exY[2]) : (tr.exY[1] > tr.exY[2] ? tr.exY[1] : tr.exY[2]);
+  if (!(BigInt(2 * j + 2) * S > D * minY) || !(BigInt(2 * j) * S < D * maxY)) return null;
+  let low = 0n;
+  let high = BigInt(resolution - 1);
+  function apply(A, B) {
+    if (B === 0n) {
+      if (A <= 0n) return false;
+    } else if (B > 0n) {
+      const bound = bkBigFloorDiv(-A, B) + 1n;
+      if (bound > low) low = bound;
+    } else {
+      const bound = bkBigCeilDiv(A, -B) - 1n;
+      if (bound < high) high = bound;
+    }
+    return low <= high;
+  }
+  if (!apply(2n * S - D * minX, 2n * S)) return null;
+  if (!apply(D * maxX, -2n * S)) return null;
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const XA = tr.ccwX[ei], YA = tr.ccwY[ei];
+    const XB = tr.ccwX[ej], YB = tr.ccwY[ej];
+    const dx = XB - XA;
+    const dy = YB - YA;
+    const absSum = (dx < 0n ? -dx : dx) + (dy < 0n ? -dy : dy);
+    const A = dx * (Y - D * YA) - dy * (S - D * XA) + S * absSum;
+    const B = -2n * S * dy;
+    if (!apply(A, B)) return null;
+  }
+  if (low < 0n) low = 0n;
+  const maxI = BigInt(resolution - 1);
+  if (high > maxI) high = maxI;
+  if (low > high) return null;
+  return [Number(low), Number(high)];
+}
+
+function bkTriangleCellOverlapMode(tr, i, j, resolution, scale) {
+  const S = 1n << BigInt(scale);
+  const R = BigInt(resolution);
+  const tx = [tr.exX[0] * R, tr.exX[1] * R, tr.exX[2] * R];
+  const ty = [tr.exY[0] * R, tr.exY[1] * R, tr.exY[2] * R];
+  const x0 = BigInt(i) * S, x1 = BigInt(i + 1) * S;
+  const y0 = BigInt(j) * S, y1 = BigInt(j + 1) * S;
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  let touching = false;
+  function separated(aMin, aMax, bMin, bMax) {
+    if (aMax < bMin || bMax < aMin) return true;
+    if (aMax === bMin || bMax === aMin) touching = true;
+    return false;
+  }
+  let minTx = tx[0], maxTx = tx[0], minTy = ty[0], maxTy = ty[0];
+  for (let k = 1; k < 3; k++) {
+    if (tx[k] < minTx) minTx = tx[k];
+    if (tx[k] > maxTx) maxTx = tx[k];
+    if (ty[k] < minTy) minTy = ty[k];
+    if (ty[k] > maxTy) maxTy = ty[k];
+  }
+  if (separated(minTx, maxTx, x0, x1)) return 0;
+  if (separated(minTy, maxTy, y0, y1)) return 0;
+  for (let ei = 0; ei < 3; ei++) {
+    const ej = (ei + 1) % 3;
+    const dx = tx[ej] - tx[ei];
+    const dy = ty[ej] - ty[ei];
+    const t0 = dx * ty[0] - dy * tx[0];
+    const t1 = dx * ty[1] - dy * tx[1];
+    const t2 = dx * ty[2] - dy * tx[2];
+    let tMin = t0 < t1 ? t0 : t1;
+    let tMax = t0 > t1 ? t0 : t1;
+    if (t2 < tMin) tMin = t2;
+    if (t2 > tMax) tMax = t2;
+    const c0 = dx * corners[0][1] - dy * corners[0][0];
+    const c1 = dx * corners[1][1] - dy * corners[1][0];
+    const c2 = dx * corners[2][1] - dy * corners[2][0];
+    const c3 = dx * corners[3][1] - dy * corners[3][0];
+    let cMin = c0 < c1 ? c0 : c1;
+    let cMax = c0 > c1 ? c0 : c1;
+    if (c2 < cMin) cMin = c2;
+    if (c2 > cMax) cMax = c2;
+    if (c3 < cMin) cMin = c3;
+    if (c3 > cMax) cMax = c3;
+    if (separated(tMin, tMax, cMin, cMax)) return 0;
+  }
+  return touching ? 2 : 1;
+}
+
+function bkBuildCoverageReport(plan, actual) {
+  const groups = plan.groups;
+  const groupReports = [];
+  const islandReports = [];
+  for (let i = 0; i < plan.islandCount; i++) {
+    islandReports.push({
+      index: i,
+      expected_pixels: 0,
+      strict_center_pixels: 0,
+      actual_hit_pixels: actual ? 0 : null,
+      missing_hit_pixels: actual ? 0 : null,
+      slots: [],
+      groups: [],
+      expected_equals_actual: actual ? true : null
+    });
+  }
+  const slotMap = new Map();
+  let totalExpected = 0;
+  let totalStrict = 0;
+  let totalActual = 0;
+  let totalMissing = 0;
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const actualHits = actual ? actual.groupActual[gi] : null;
+    const missingHits = actual ? actual.groupMissing[gi] : null;
+    totalExpected += g.expected_pixels;
+    totalStrict += g.strict_center_pixels;
+    if (actual) {
+      totalActual += actualHits;
+      totalMissing += missingHits;
+    }
+    const islandRow = islandReports[g.island];
+    islandRow.expected_pixels += g.expected_pixels;
+    islandRow.strict_center_pixels += g.strict_center_pixels;
+    if (islandRow.slots.indexOf(g.slot) === -1) islandRow.slots.push(g.slot);
+    islandRow.groups.push(gi);
+    if (actual) {
+      islandRow.actual_hit_pixels += actualHits;
+      islandRow.missing_hit_pixels += missingHits;
+      if (actualHits !== g.expected_pixels || missingHits !== 0) islandRow.expected_equals_actual = false;
+    }
+    let slotRow = slotMap.get(g.slot);
+    if (!slotRow) {
+      slotRow = {
+        slot: g.slot,
+        expected_pixels: 0,
+        strict_center_pixels: 0,
+        actual_hit_pixels: actual ? 0 : null,
+        missing_hit_pixels: actual ? 0 : null,
+        groups: [],
+        islands: [],
+        expected_equals_actual: actual ? true : null
+      };
+      slotMap.set(g.slot, slotRow);
+    }
+    slotRow.expected_pixels += g.expected_pixels;
+    slotRow.strict_center_pixels += g.strict_center_pixels;
+    slotRow.groups.push(gi);
+    if (slotRow.islands.indexOf(g.island) === -1) slotRow.islands.push(g.island);
+    if (actual) {
+      slotRow.actual_hit_pixels += actualHits;
+      slotRow.missing_hit_pixels += missingHits;
+      if (actualHits !== g.expected_pixels || missingHits !== 0) slotRow.expected_equals_actual = false;
+    }
+    groupReports.push({
+      island: g.island,
+      slot: g.slot,
+      faces: g.faces,
+      triangles: g.triangles,
+      expected_pixels: g.expected_pixels,
+      strict_center_pixels: g.strict_center_pixels,
+      actual_hit_pixels: actualHits,
+      missing_hit_pixels: missingHits,
+      expected_equals_actual: actual ? (actualHits === g.expected_pixels && missingHits === 0) : null,
+      samples_displayed: g._samples.length,
+      samples_truncated: g.expected_pixels > g._samples.length,
+      sample: g._samples.length > 0 ? g._samples[0] : null
+    });
+  }
+  const slotReports = Array.from(slotMap.values()).sort((a, b) => a.slot - b.slot);
+  for (let i = 0; i < islandReports.length; i++) {
+    islandReports[i].slots.sort((a, b) => a - b);
+  }
+  const referenceSamples = plan.referenceSamples;
+  const displayTruncated = totalExpected > referenceSamples.length;
+  return {
+    policy: {
+      geometric_coverage: "exact positive-area float32 target-UV triangle/pixel-cell coverage via integer half-plane ranges",
+      strict_centers: "exact float32 pixel centers are reported separately and use reference_samples",
+      hit_mask: "unexpanded margin=0 CPU Cycles EMIT alpha > 0.5",
+      boundary_hits: "margin=0 hits on pixel cells touching triangle closure without positive-area overlap are allowed and reported separately; dilation is never used for coverage",
+      dilation_excluded: true,
+      all_covered_pixels_checked: true,
+      display_only: "reference_samples and missing_examples are display lists; verdict uses all pixels, islands and slots"
+    },
+    resolution: plan.resolution,
+    display_limits: {
+      per_island_slot: BK_MAX_ISLAND_SAMPLES,
+      total_reference_samples: BK_MAX_READBACK_SAMPLES,
+      missing_examples: BK_MAX_MISSING_SAMPLES
+    },
+    display_truncated: displayTruncated,
+    reference_samples_truncated: displayTruncated,
+    reference_samples: referenceSamples,
+    totals: {
+      canvas_pixels: plan.resolution * plan.resolution,
+      expected_pixels: totalExpected,
+      strict_center_pixels: totalStrict,
+      actual_hit_pixels: actual ? totalActual : null,
+      missing_hit_pixels: actual ? totalMissing : null,
+      raw_alpha_hit_pixels: actual ? actual.rawHits : null,
+      boundary_hit_pixels: actual ? actual.boundaryHits : null,
+      unexpected_hit_pixels: actual ? actual.unexpected : null,
+      island_count: plan.islandCount,
+      group_count: groups.length,
+      slot_count: slotReports.length
+    },
+    islands: islandReports,
+    slots: slotReports,
+    groups: groupReports,
+    checks: actual ? {
+      complete: true,
+      verified: true,
+      expected_equals_actual: totalMissing === 0 && actual.unexpected === 0 && actual.conflicts === 0,
+      unexpanded_hits: true,
+      dilation_excluded: true
+    } : {
+      complete: true,
+      verified: false,
+      expected_equals_actual: false,
+      unexpanded_hits: false,
+      dilation_excluded: true
+    },
+    hit_mask: actual ? {
+      type: "EMIT",
+      device: "CPU",
+      margin_px: 0,
+      criterion: "alpha > 0.5",
+      dilation_excluded: true
+    } : null,
+    missing_examples: actual ? actual.missingExamples : [],
+    missing_examples_truncated: actual ? totalMissing > actual.missingExamples.length : false,
+    unexpected_hit_examples: actual ? actual.unexpectedExamples : []
+  };
+}
+
+function bkValidateTargetUv(me, targetUv, resolution, marginPx, slotPlans) {
   const layerIndex = bkFindUvLayer(me, targetUv);
   if (layerIndex < 0) {
     throw bkFail("UV_LAYER_NOT_FOUND",
@@ -1001,21 +1658,52 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
   }
   const triLoops = new Int32Array(ntri * 3);
   const triPoly = new Int32Array(ntri);
+  const triVerts = new Int32Array(ntri * 3);
   lt.foreach_get("loops", triLoops);
   lt.foreach_get("polygon_index", triPoly);
+  lt.foreach_get("vertices", triVerts);
+  const nv = me.vertices.length;
+  const vertCoords = new Float64Array(nv * 3);
+  if (nv > 0) me.vertices.foreach_get("co", vertCoords);
   const tris = new Array(ntri);
+  const geomDegenerate = new Uint8Array(ntri);
+  const geomTwiceArea = new Float64Array(ntri);
+  const geomMaxEdge2 = new Float64Array(ntri);
   const degenerateFaces = new Set();
   let degCount = 0;
   for (let ti = 0; ti < ntri; ti++) {
     const l0 = triLoops[3 * ti], l1 = triLoops[3 * ti + 1], l2 = triLoops[3 * ti + 2];
     const poly = triPoly[ti];
+    const v0i = triVerts[3 * ti], v1i = triVerts[3 * ti + 1], v2i = triVerts[3 * ti + 2];
     if (l0 < 0 || l1 < 0 || l2 < 0 || l0 >= topo.nl || l1 >= topo.nl || l2 >= topo.nl ||
-        poly < 0 || poly >= topo.nf) {
+        poly < 0 || poly >= topo.nf || v0i < 0 || v1i < 0 || v2i < 0 ||
+        v0i >= nv || v1i >= nv || v2i >= nv) {
       throw bkFail("UV_CHECK_INCOMPLETE",
-        "loop triangle " + ti + " has invalid loop or polygon indices",
+        "loop triangle " + ti + " has invalid loop, vertex or polygon indices",
         "Repair the mesh before base-color baking",
-        { triangle: ti, loops: [l0, l1, l2], polygon: poly });
+        { triangle: ti, loops: [l0, l1, l2], vertices: [v0i, v1i, v2i], polygon: poly });
     }
+
+    const ax = vertCoords[3 * v0i], ay = vertCoords[3 * v0i + 1], az = vertCoords[3 * v0i + 2];
+    const bx = vertCoords[3 * v1i], by = vertCoords[3 * v1i + 1], bz = vertCoords[3 * v1i + 2];
+    const cx = vertCoords[3 * v2i], cy = vertCoords[3 * v2i + 1], cz = vertCoords[3 * v2i + 2];
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const e3x = cx - bx, e3y = cy - by, e3z = cz - bz;
+    const crossX = e1y * e2z - e1z * e2y;
+    const crossY = e1z * e2x - e1x * e2z;
+    const crossZ = e1x * e2y - e1y * e2x;
+    const twiceArea = Math.sqrt(crossX * crossX + crossY * crossY + crossZ * crossZ);
+    const e1sq = e1x * e1x + e1y * e1y + e1z * e1z;
+    const e2sq = e2x * e2x + e2y * e2y + e2z * e2z;
+    const e3sq = e3x * e3x + e3y * e3y + e3z * e3z;
+    const maxEdge2 = Math.max(e1sq, e2sq, e3sq);
+    const geomBad = !bkIsFiniteNumber(maxEdge2) || !bkIsFiniteNumber(twiceArea) ||
+      !(maxEdge2 > 0) || !(twiceArea > BK_GEOMETRY_REL_AREA_EPS * maxEdge2);
+    if (geomBad) geomDegenerate[ti] = 1;
+    geomTwiceArea[ti] = twiceArea;
+    geomMaxEdge2[ti] = maxEdge2;
+
     const u0 = uvData[2 * l0], v0 = uvData[2 * l0 + 1];
     const u1 = uvData[2 * l1], v1 = uvData[2 * l1 + 1];
     const u2 = uvData[2 * l2], v2 = uvData[2 * l2 + 1];
@@ -1031,11 +1719,13 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
       tris[ti] = null;
       continue;
     }
+    const ccwX = exSign > 0 ? exX : [exX[0], exX[2], exX[1]];
+    const ccwY = exSign > 0 ? exY : [exY[0], exY[2], exY[1]];
     tris[ti] = {
-      ti: ti, poly: poly,
+      ti: ti, poly: poly, l0: l0, l1: l1, l2: l2,
       u0: u0, v0: v0, u1: u1, v1: v1, u2: u2, v2: v2,
       signedArea: signedUv, ua: uvA,
-      exX: exX, exY: exY, exSign: exSign,
+      exX: exX, exY: exY, exSign: exSign, ccwX: ccwX, ccwY: ccwY,
       minU: Math.min(u0, u1, u2), maxU: Math.max(u0, u1, u2),
       minV: Math.min(v0, v1, v2), maxV: Math.max(v0, v1, v2)
     };
@@ -1095,13 +1785,14 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
   for (let i = 0; i < islandCount; i++) {
     islands[i] = {
       index: i, faces: 0, triangles: 0,
-      minU: Infinity, maxU: -Infinity, minV: Infinity, maxV: -Infinity,
-      samples: []
+      minU: Infinity, maxU: -Infinity, minV: Infinity, maxV: -Infinity
     };
   }
+  const faceSlot = new Int32Array(topo.nf);
   for (let fi = 0; fi < topo.nf; fi++) {
     const isl = islands[islandOfFace[fi]];
     isl.faces++;
+    faceSlot[fi] = me.polygons[fi].material_index;
     const start = topo.polyStart[fi], total = topo.polyTotal[fi];
     for (let k = 0; k < total; k++) {
       const u = uvData[2 * (start + k)], v = uvData[2 * (start + k) + 1];
@@ -1111,9 +1802,55 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
       if (v > isl.maxV) isl.maxV = v;
     }
   }
+
+  const planBySlot = new Map();
+  for (let i = 0; i < slotPlans.length; i++) planBySlot.set(slotPlans[i].slot, slotPlans[i]);
+  const groupMap = new Map();
+  const groups = [];
+  function ensureGroup(islandIndex, slotIndex) {
+    const key = islandIndex + ":" + slotIndex;
+    let gid = groupMap.get(key);
+    if (gid === undefined) {
+      gid = groups.length;
+      groupMap.set(key, gid);
+      groups.push({
+        island: islandIndex, slot: slotIndex, faces: 0, triangles: 0,
+        expected_pixels: 0, strict_center_pixels: 0, _samples: [], _fallback: []
+      });
+    }
+    return gid;
+  }
+  for (let fi = 0; fi < topo.nf; fi++) {
+    const gid = ensureGroup(islandOfFace[fi], faceSlot[fi]);
+    groups[gid].faces++;
+  }
+
+  let geomCount = 0;
+  const geomFaceSet = new Set();
+  const geomIslandSet = new Set();
+  const geomSamples = [];
+  for (let ti = 0; ti < ntri; ti++) {
+    if (!geomDegenerate[ti]) continue;
+    geomCount++;
+    const poly = triPoly[ti];
+    const islandIndex = islandOfFace[poly];
+    const slotIndex = faceSlot[poly];
+    geomFaceSet.add(poly);
+    geomIslandSet.add(islandIndex);
+    if (geomSamples.length < BK_MAX_GEOMETRY_SAMPLES) {
+      geomSamples.push({
+        triangle: ti, face: poly, island: islandIndex, slot: slotIndex,
+        twice_area: bkClean(geomTwiceArea[ti]),
+        max_edge_squared: bkClean(geomMaxEdge2[ti])
+      });
+    }
+  }
+
   const islandSegments = new Array(islandCount);
   for (let i = 0; i < islandCount; i++) islandSegments[i] = [];
   const candidates = [];
+  const triGroup = new Int32Array(ntri);
+  triGroup.fill(-1);
   for (let ti = 0; ti < ntri; ti++) {
     const tr = tris[ti];
     if (tr === null) continue;
@@ -1123,17 +1860,174 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
     islandSegments[isl.index].push([tr.u1, tr.v1, tr.u2, tr.v2]);
     islandSegments[isl.index].push([tr.u2, tr.v2, tr.u0, tr.v0]);
     candidates.push(tr);
+    const gid = ensureGroup(islandOfFace[tr.poly], faceSlot[tr.poly]);
+    triGroup[ti] = gid;
+    groups[gid].triangles++;
+  }
+
+  // Exact strict pixel-center coverage (UV center census and reference samples).
+  for (let gi = 0; gi < groups.length; gi++) {
+    groups[gi].expected_pixels = 0;
+    groups[gi].strict_center_pixels = 0;
+    groups[gi]._samples = [];
+    groups[gi]._fallback = [];
+  }
+  for (let ti = 0; ti < ntri; ti++) {
+    const tr = tris[ti];
+    if (tr === null) continue;
+    const gid = triGroup[ti];
+    if (gid < 0) continue;
+    const g = groups[gid];
+    const minJ = Math.max(0, Math.floor(tr.minV * resolution - 0.5) - 1);
+    const maxJ = Math.min(resolution - 1, Math.ceil(tr.maxV * resolution - 0.5) + 1);
+    for (let j = minJ; j <= maxJ; j++) {
+      const range = bkTriangleExactRowRange(tr, j, resolution, exactScale);
+      if (!range) continue;
+      for (let i = range[0]; i <= range[1]; i++) {
+        g.strict_center_pixels++;
+        if (g._fallback.length < BK_MAX_ISLAND_SAMPLES) g._fallback.push({ pixel: [i, j], triangle: ti });
+      }
+    }
+  }
+
+  // Exact positive-area triangle/pixel-cell coverage matching CPU bake texel coverage.
+  const pixelCount = resolution * resolution;
+  const expectedTri = new Int32Array(pixelCount);
+  expectedTri.fill(-1);
+  let conflictCount = 0;
+  for (let ti = 0; ti < ntri; ti++) {
+    const tr = tris[ti];
+    if (tr === null) continue;
+    const minJ = Math.max(0, Math.floor(tr.minV * resolution) - 1);
+    const maxJ = Math.min(resolution - 1, Math.ceil(tr.maxV * resolution) + 1);
+    for (let j = minJ; j <= maxJ; j++) {
+      const range = bkTriangleExactCellRowRange(tr, j, resolution, exactScale);
+      if (!range) continue;
+      for (let i = range[0]; i <= range[1]; i++) {
+        const idx = j * resolution + i;
+        const existing = expectedTri[idx];
+        if (existing !== -1) {
+          if (triGroup[existing] !== triGroup[ti]) conflictCount++;
+        } else {
+          expectedTri[idx] = ti;
+        }
+      }
+    }
+  }
+  for (let idx = 0; idx < pixelCount; idx++) {
+    const ti = expectedTri[idx];
+    if (ti < 0) continue;
+    const gid = triGroup[ti];
+    if (gid < 0) continue;
+    groups[gid].expected_pixels++;
+  }
+
+  for (let ti = 0; ti < ntri; ti++) {
+    const tr = tris[ti];
+    if (tr === null) continue;
+    const gid = triGroup[ti];
+    if (gid < 0) continue;
+    const g = groups[gid];
+    if (g._samples.length >= BK_MAX_ISLAND_SAMPLES) continue;
     const local = bkTriangleSampleCenters(tr, resolution, exactScale, BK_MAX_ISLAND_SAMPLES);
-    for (let si = 0; si < local.length && isl.samples.length < BK_MAX_ISLAND_SAMPLES; si++) {
+    for (let si = 0; si < local.length && g._samples.length < BK_MAX_ISLAND_SAMPLES; si++) {
       const p = local[si];
+      const idx = p.pixel[1] * resolution + p.pixel[0];
+      if (expectedTri[idx] !== ti) continue;
       let dup = false;
-      for (let k = 0; k < isl.samples.length; k++) {
-        if (isl.samples[k].pixel[0] === p.pixel[0] && isl.samples[k].pixel[1] === p.pixel[1]) {
+      for (let k = 0; k < g._samples.length; k++) {
+        if (g._samples[k].pixel[0] === p.pixel[0] && g._samples[k].pixel[1] === p.pixel[1]) {
           dup = true;
           break;
         }
       }
-      if (!dup) isl.samples.push(p);
+      if (!dup) g._samples.push({ pixel: [p.pixel[0], p.pixel[1]], triangle: ti });
+    }
+  }
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    for (let fi = 0; fi < g._fallback.length && g._samples.length < BK_MAX_ISLAND_SAMPLES; fi++) {
+      const entry = g._fallback[fi];
+      const i = entry.pixel[0], j = entry.pixel[1];
+      let dup = false;
+      for (let k = 0; k < g._samples.length; k++) {
+        if (g._samples[k].pixel[0] === i && g._samples[k].pixel[1] === j) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) g._samples.push({ pixel: [i, j], triangle: entry.triangle });
+    }
+  }
+
+  const sourceUvCache = new Map();
+  function getSourceUvData(name) {
+    let data = sourceUvCache.get(name);
+    if (!data) {
+      const idx = bkFindUvLayer(me, name);
+      data = idx >= 0 ? bkReadUvLayerData(me, idx) : null;
+      sourceUvCache.set(name, data);
+    }
+    return data;
+  }
+  function makeCoverageSample(islandIndex, slotIndex, entry) {
+    const tr = tris[entry.triangle];
+    const i = entry.pixel[0], j = entry.pixel[1];
+    const pu = (i + 0.5) / resolution, pv = (j + 0.5) / resolution;
+    const plan = planBySlot.get(slotIndex) || null;
+    let kind = null, material = null, imageName = null;
+    let sourceLayer = null, sourceUv = null, constantLinear = null;
+    if (plan) {
+      kind = plan.base.kind;
+      material = plan.material;
+      if (kind === "constant") {
+        const d = plan.base.default_value;
+        constantLinear = [bkClean(d[0]), bkClean(d[1]), bkClean(d[2])];
+      } else if (kind === "image_texture") {
+        sourceLayer = plan.base.source_uv;
+        imageName = plan.base.image_name;
+        const srcData = getSourceUvData(sourceLayer);
+        if (srcData) {
+          const denom = (tr.v1 - tr.v2) * (tr.u0 - tr.u2) + (tr.u2 - tr.u1) * (tr.v0 - tr.v2);
+          if (denom !== 0) {
+            const w0 = ((tr.v1 - tr.v2) * (pu - tr.u2) + (tr.u2 - tr.u1) * (pv - tr.v2)) / denom;
+            const w1 = ((tr.v2 - tr.v0) * (pu - tr.u2) + (tr.u0 - tr.u2) * (pv - tr.v2)) / denom;
+            const w2 = 1 - w0 - w1;
+            const su = w0 * srcData[2 * tr.l0] + w1 * srcData[2 * tr.l1] + w2 * srcData[2 * tr.l2];
+            const sv = w0 * srcData[2 * tr.l0 + 1] + w1 * srcData[2 * tr.l1 + 1] + w2 * srcData[2 * tr.l2 + 1];
+            sourceUv = [bkClean(su), bkClean(sv)];
+          }
+        }
+      }
+    }
+    return {
+      island: islandIndex,
+      slot: slotIndex,
+      face: tr.poly,
+      triangle: tr.ti,
+      pixel: [i, j],
+      target_uv: [bkClean(pu), bkClean(pv)],
+      base_color_kind: kind,
+      source_uv_layer: sourceLayer,
+      source_uv: sourceUv,
+      constant_linear: constantLinear,
+      material: material,
+      image: imageName
+    };
+  }
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const out = [];
+    for (let si = 0; si < g._samples.length; si++) {
+      out.push(makeCoverageSample(g.island, g.slot, g._samples[si]));
+    }
+    g._samples = out;
+  }
+  const referenceSamples = [];
+  for (let round = 0; round < BK_MAX_ISLAND_SAMPLES && referenceSamples.length < BK_MAX_READBACK_SAMPLES; round++) {
+    for (let gi = 0; gi < groups.length && referenceSamples.length < BK_MAX_READBACK_SAMPLES; gi++) {
+      const g = groups[gi];
+      if (g._samples.length > round) referenceSamples.push(g._samples[round]);
     }
   }
 
@@ -1238,22 +2132,58 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
   }
   overlapFacesCount = overlapFaceSet.size;
   overlapIslandPairs = overlapIslandSet.size;
+
+  const islandExpected = new Int32Array(islandCount);
+  const islandStrict = new Int32Array(islandCount);
+  const emptyGroups = [];
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    islandExpected[g.island] += g.expected_pixels;
+    islandStrict[g.island] += g.strict_center_pixels;
+    if (g.strict_center_pixels === 0) emptyGroups.push({ island: g.island, slot: g.slot });
+  }
   const emptyIslands = [];
   for (let i = 0; i < islandCount; i++) {
-    if (islands[i].samples.length === 0) emptyIslands.push(i);
+    if (islandStrict[i] === 0) emptyIslands.push(i);
   }
+  const coveragePlan = {
+    resolution: resolution,
+    islandCount: islandCount,
+    groups: groups,
+    referenceSamples: referenceSamples,
+    planBySlot: planBySlot,
+    triGroup: triGroup,
+    expectedTri: expectedTri,
+    conflictCount: conflictCount
+  };
+  const coverageReport = bkBuildCoverageReport(coveragePlan, null);
   const checks = {
-    complete: true,
+    complete: conflictCount === 0,
+    nondegenerate_geometry: geomCount === 0,
     no_degenerate_uv: degCount === 0,
     in_bounds: oobFaces.size === 0,
     no_overlap: overlapPairs === 0,
     margin_ok: marginOk,
-    no_empty_islands: emptyIslands.length === 0
+    no_empty_islands: emptyIslands.length === 0 && emptyGroups.length === 0,
+    coverage_planned: conflictCount === 0,
+    coverage_ok: false
   };
   const report = {
     layer: targetUv,
     resolution: resolution,
     triangles: ntri,
+    geometry: {
+      degenerate_3d: {
+        triangle_count: geomCount,
+        face_count: geomFaceSet.size,
+        island_count: geomIslandSet.size,
+        faces: Array.from(geomFaceSet).sort((a, b) => a - b),
+        islands: Array.from(geomIslandSet).sort((a, b) => a - b),
+        samples: geomSamples,
+        samples_truncated: geomCount > geomSamples.length,
+        relative_area_epsilon: BK_GEOMETRY_REL_AREA_EPS
+      }
+    },
     degenerate_uv: degCount,
     degenerate_uv_faces: Array.from(degenerateFaces).sort((a, b) => a - b),
     out_of_bounds: {
@@ -1275,18 +2205,18 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
       count: islandCount,
       empty_count: emptyIslands.length,
       empty: emptyIslands,
+      empty_groups: emptyGroups,
       items: islands.map((isl) => ({
         index: isl.index,
         faces: isl.faces,
         triangles: isl.triangles,
+        expected_pixels: islandExpected[isl.index],
+        strict_center_pixels: islandStrict[isl.index],
+        slots: groups.filter((g) => g.island === isl.index).map((g) => g.slot).sort((a, b) => a - b),
         bounds: {
           min: [bkClean(isl.minU), bkClean(isl.minV)],
           max: [bkClean(isl.maxU), bkClean(isl.maxV)]
-        },
-        samples: isl.samples.map((s) => ({
-          triangle: s.triangle, face: s.face,
-          pixel: s.pixel, uv: [bkClean(s.uv[0]), bkClean(s.uv[1])]
-        }))
+        }
       }))
     },
     margin: {
@@ -1297,9 +2227,107 @@ function bkValidateTargetUv(me, targetUv, resolution, marginPx) {
       required_px: marginPx,
       tolerance_px: bkClean(marginTolPx)
     },
+    coverage: coverageReport,
     checks: checks
   };
-  return { report: report, topo: topo, islands: islands, tris: tris, candidateCount: candidates.length, scale: exactScale };
+  return {
+    report: report, topo: topo, islands: islands, tris: tris,
+    candidateCount: candidates.length, scale: exactScale,
+    coveragePlan: coveragePlan, faceSlot: faceSlot, islandOfFace: islandOfFace,
+    resolution: resolution
+  };
+}
+
+function bkVerifyBakeCoverage(uvReport, hitMask) {
+  const plan = uvReport.coveragePlan;
+  const resolution = plan.resolution;
+  const pixelCount = resolution * resolution;
+  const groups = plan.groups;
+  const groupActual = new Int32Array(groups.length);
+  const groupMissing = new Int32Array(groups.length);
+  const missingExamples = [];
+  const unexpectedExamples = [];
+  let rawHits = 0, actualTotal = 0, missingTotal = 0, boundaryHits = 0, unexpected = 0;
+  for (let idx = 0; idx < pixelCount; idx++) {
+    const hit = hitMask[idx] === 1;
+    if (hit) rawHits++;
+    const ti = plan.expectedTri[idx];
+    if (ti >= 0) {
+      const gid = plan.triGroup[ti];
+      if (hit) {
+        groupActual[gid]++;
+        actualTotal++;
+      } else {
+        groupMissing[gid]++;
+        missingTotal++;
+        if (missingExamples.length < BK_MAX_MISSING_SAMPLES) {
+          const tr = uvReport.tris[ti];
+          const i = idx % resolution, j = Math.floor(idx / resolution);
+          missingExamples.push({
+            pixel: [i, j],
+            island: groups[gid].island,
+            slot: groups[gid].slot,
+            face: tr.poly,
+            triangle: ti,
+            target_uv: [bkClean((i + 0.5) / resolution), bkClean((j + 0.5) / resolution)]
+          });
+        }
+      }
+      continue;
+    }
+    if (!hit) continue;
+    const i = idx % resolution, j = Math.floor(idx / resolution);
+    const cellMinU = i / resolution, cellMaxU = (i + 1) / resolution;
+    const cellMinV = j / resolution, cellMaxV = (j + 1) / resolution;
+    let positiveTri = -1, boundaryTri = -1;
+    for (let t = 0; t < uvReport.tris.length; t++) {
+      const tr = uvReport.tris[t];
+      if (tr === null) continue;
+      if (cellMaxU < tr.minU - 1e-9 || cellMinU > tr.maxU + 1e-9 ||
+          cellMaxV < tr.minV - 1e-9 || cellMinV > tr.maxV + 1e-9) continue;
+      const mode = bkTriangleCellOverlapMode(tr, i, j, resolution, uvReport.scale);
+      if (mode === 1) {
+        positiveTri = tr.ti;
+        break;
+      }
+      if (mode === 2 && boundaryTri < 0) boundaryTri = tr.ti;
+    }
+    if (positiveTri < 0 && boundaryTri >= 0) {
+      boundaryHits++;
+    } else {
+      unexpected++;
+      if (unexpectedExamples.length < BK_MAX_MISSING_SAMPLES) {
+        unexpectedExamples.push({
+          pixel: [i, j],
+          target_uv: [bkClean((i + 0.5) / resolution), bkClean((j + 0.5) / resolution)],
+          positive_triangle: positiveTri >= 0 ? positiveTri : null,
+          boundary_touch_triangle: boundaryTri >= 0 ? boundaryTri : null
+        });
+      }
+    }
+  }
+  const actual = {
+    rawHits: rawHits,
+    boundaryHits: boundaryHits,
+    unexpected: unexpected,
+    conflicts: plan.conflictCount,
+    groupActual: groupActual,
+    groupMissing: groupMissing,
+    missingExamples: missingExamples,
+    unexpectedExamples: unexpectedExamples
+  };
+  const report = bkBuildCoverageReport(plan, actual);
+  const ok = missingTotal === 0 && unexpected === 0 && plan.conflictCount === 0 &&
+    report.checks.expected_equals_actual;
+  return {
+    ok: ok,
+    actual_hit_pixels: actualTotal,
+    missing_hit_pixels: missingTotal,
+    boundary_hit_pixels: boundaryHits,
+    unexpected_hit_pixels: unexpected,
+    raw_alpha_hit_pixels: rawHits,
+    report: report
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,12 +2388,68 @@ function bkLinearToSrgb(v) {
   return 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
 }
 
-function bkOutputExists(path) {
+function bkOutputDirname(path) {
+  const s = String(path);
+  const slash = s.lastIndexOf("/");
+  if (slash < 0) return ".";
+  if (slash === 0) return "/";
+  return s.slice(0, slash);
+}
+
+function bkValidateNewOutput(outputPath, phase) {
+  let outStat = null;
   try {
-    return { checked: true, exists: !!fs.exists(path) };
+    outStat = fs.stat(outputPath);
   } catch (err) {
-    return { checked: false, exists: false };
+    if (!(err && err.code === "NOT_FOUND")) {
+      throw bkFail("OUTPUT_UNCHECKABLE",
+        "cannot inspect output path '" + outputPath + "': " +
+          String(err && err.message ? err.message : err),
+        "Pass a script fs root that covers the new output path and its existing parent directory",
+        { output: outputPath, phase: phase, reason: "stat_error",
+          error_code: err && err.code ? err.code : null,
+          error: String(err && err.message ? err.message : err) });
+    }
+    outStat = null;
   }
+  if (outStat) {
+    if (String(outStat.kind) !== "file") {
+      throw bkFail("OUTPUT_INVALID",
+        "output path exists but is not a regular file: " + outputPath,
+        "Use a new external .png file path",
+        { output: outputPath, phase: phase, stat: outStat });
+    }
+    throw bkFail("OUTPUT_EXISTS",
+      "output PNG already exists: " + outputPath,
+      "Use a new external PNG path in a new output directory; failures never overwrite an existing PNG",
+      { output: outputPath, phase: phase });
+  }
+  const parent = bkOutputDirname(outputPath);
+  let parentStat = null;
+  try {
+    parentStat = fs.stat(parent);
+  } catch (err) {
+    throw bkFail("OUTPUT_UNCHECKABLE",
+      "cannot inspect output directory '" + parent + "': " +
+        String(err && err.message ? err.message : err),
+      "Create the parent directory inside the script fs root before baking; output existence must be checkable",
+      { output: outputPath, parent: parent, phase: phase, reason: "parent_stat_error",
+        error_code: err && err.code ? err.code : null,
+        error: String(err && err.message ? err.message : err) });
+  }
+  if (!parentStat || String(parentStat.kind) !== "dir") {
+    throw bkFail("OUTPUT_UNCHECKABLE",
+      "output parent is not an inspectable directory: " + parent,
+      "Create the parent directory inside the script fs root before baking",
+      { output: outputPath, parent: parent, phase: phase, reason: "parent_not_directory", stat: parentStat });
+  }
+  return {
+    output: outputPath,
+    parent: String(parentStat.path || parent),
+    checked: true,
+    exists: false,
+    phase: phase
+  };
 }
 
 async function bkRunBaseColor(rawParams) {
@@ -1376,6 +2460,7 @@ async function bkRunBaseColor(rawParams) {
     throw bkFail("EMPTY_MESH", "target part '" + p.part + "' has no faces or loops",
       "Choose a MESH part with faces");
   }
+  const modifierReport = bkValidateModifiers(target, p.part);
   const transformReport = bkValidateTransform(target, p.part);
   const uvNames = bkUvLayerNames(me);
   const targetUvIndex = bkFindUvLayer(me, p.target_uv);
@@ -1392,8 +2477,14 @@ async function bkRunBaseColor(rawParams) {
     const plan = bkInspectMaterial(s.material, s.index, uvNames);
     slotPlans.push(plan);
   }
-  const uvReport = bkValidateTargetUv(me, p.target_uv, p.resolution, p.margin_px);
+  const sourceUvRange = bkValidateSourceUvRange(me, slotPlans);
+  const uvReport = bkValidateTargetUv(me, p.target_uv, p.resolution, p.margin_px, slotPlans);
   const failures = [];
+  if (!uvReport.report.checks.nondegenerate_geometry) failures.push({
+    code: "GEOMETRY_DEGENERATE",
+    message: uvReport.report.geometry.degenerate_3d.triangle_count + " degenerate 3D mesh-space triangle(s)",
+    details: uvReport.report.geometry.degenerate_3d
+  });
   if (uvReport.report.degenerate_uv > 0) failures.push({
     code: "UV_DEGENERATE",
     message: uvReport.report.degenerate_uv + " degenerate target UV triangle(s)",
@@ -1414,35 +2505,33 @@ async function bkRunBaseColor(rawParams) {
     message: "target UV minimum margin " + uvReport.report.margin.min_px + "px is below required " + p.margin_px + "px",
     details: uvReport.report.margin
   });
-  if (uvReport.report.islands.empty_count > 0) failures.push({
+  if (!uvReport.report.checks.no_empty_islands) failures.push({
     code: "UV_EMPTY_ISLAND",
-    message: uvReport.report.islands.empty_count + " target UV island(s) have no strict pixel center",
-    details: { empty: uvReport.report.islands.empty, islands: uvReport.report.islands.count }
+    message: uvReport.report.islands.empty_count + " target UV island(s) and " +
+      uvReport.report.islands.empty_groups.length + " island/slot group(s) have no strict pixel center",
+    details: { empty: uvReport.report.islands.empty, empty_groups: uvReport.report.islands.empty_groups,
+      islands: uvReport.report.islands.count }
   });
   if (!uvReport.report.checks.complete) failures.push({
     code: "UV_CHECK_INCOMPLETE",
-    message: "target UV validation did not complete",
+    message: "target UV/geometry validation did not complete",
     details: uvReport.report.checks
   });
   if (failures.length > 0) {
     const primary = failures[0];
     throw bkFail(primary.code, primary.message,
-      "Repair the target UV layer before base-color baking",
+      "Repair the target geometry/UV layer before base-color baking",
       {
         violations: failures,
         checks: uvReport.report.checks,
         uv: uvReport.report,
         target_uv: p.target_uv,
-        slots: slotPlans
+        slots: slotPlans,
+        modifiers: modifierReport,
+        source_uv_range: sourceUvRange
       });
   }
-  const exists = bkOutputExists(p.output);
-  if (exists.checked && exists.exists) {
-    throw bkFail("OUTPUT_EXISTS",
-      "output PNG already exists: " + p.output,
-      "Use a new external PNG path in a new output directory; failures never overwrite an existing PNG",
-      { output: p.output });
-  }
+  const outputPreflight = bkValidateNewOutput(p.output, "preflight");
 
   const sourceUvs = [];
   for (let i = 0; i < slotPlans.length; i++) {
@@ -1487,6 +2576,7 @@ async function bkRunBaseColor(rawParams) {
       const tempMat = bkMakeTempMaterial(liveMat, plan, bakeImg);
       created.materials.push(tempMat);
       if (plan.slot < tempMesh.materials.length) tempMesh.materials[plan.slot] = tempMat;
+      const info = plan.base.image_info;
       slotTargetSummary.push({
         slot: plan.slot,
         material: plan.material,
@@ -1496,6 +2586,26 @@ async function bkRunBaseColor(rawParams) {
         image_size: plan.base.image_size,
         image_filepath: plan.base.image_filepath,
         image_resolved_path: plan.base.image_resolved_path,
+        image_checks: info ? {
+          source: info.source,
+          packed: info.packed,
+          dirty: info.dirty,
+          file_format: info.file_format,
+          depth: info.depth,
+          channels: info.channels,
+          is_float: info.is_float,
+          colorspace: info.colorspace,
+          tiles: info.tiles,
+          file_path: info.stat.path,
+          file_kind: info.stat.kind,
+          file_bytes: info.stat.bytes,
+          file_modified_at: info.stat.modified_at
+        } : null,
+        texture_sampling: info ? {
+          projection: plan.base.projection,
+          interpolation: plan.base.interpolation,
+          extension: plan.base.extension
+        } : null,
         default_value: plan.base.default_value,
         target_image_node: "BK_BaseColorTarget",
         target_image: bakeImg.name
@@ -1522,51 +2632,67 @@ async function bkRunBaseColor(rawParams) {
       try { bpy.ops.object.mode_set({ mode: "OBJECT" }); } catch (err) {}
     }
     C.view_layer.update();
-    const operatorResult = bpy.ops.object.bake({
+    const pixelCount = p.resolution * p.resolution;
+    const hitOperatorResult = bpy.ops.object.bake({
       type: "EMIT",
-      margin: p.margin_px,
+      margin: 0,
       use_clear: true,
       target: "IMAGE_TEXTURES",
       use_selected_to_active: false
     });
-    const resultList = Array.from(operatorResult || []);
-    if (resultList.indexOf("FINISHED") === -1) {
+    const hitResultList = Array.from(hitOperatorResult || []);
+    if (hitResultList.indexOf("FINISHED") === -1) {
       throw bkFail("BAKE_FAILED",
-        "Cycles CPU EMIT bake did not return FINISHED (got " + bkFormatValue(resultList) + ")",
+        "Cycles CPU EMIT unexpanded hit bake did not return FINISHED (got " + bkFormatValue(hitResultList) + ")",
         "Check the temporary emission material graph and Cycles CPU availability",
-        { operator_result: resultList });
+        { operator_result: hitResultList, phase: "unexpanded_hit_mask" });
     }
-    const pixelCount = p.resolution * p.resolution;
-    const linear = new Float32Array(bakeImg.pixels);
-    const readbackSamples = [];
-    for (let i = 0; i < uvReport.report.islands.items.length && readbackSamples.length < BK_MAX_READBACK_SAMPLES; i++) {
-      const item = uvReport.report.islands.items[i];
-      for (let si = 0; si < item.samples.length && readbackSamples.length < BK_MAX_READBACK_SAMPLES; si++) {
-        const s = item.samples[si];
-        const x = s.pixel[0], y = s.pixel[1];
-        const idx = (y * p.resolution + x) * 4;
-        const a = linear[idx + 3];
-        if (!(a > 0.5)) {
-          throw bkFail("BAKE_FAILED",
-            "baked image is empty at island " + item.index + " sample " + x + "," + y,
-            "Check material support and that every island contains covered texels",
-            { island: item.index, pixel: s.pixel, alpha: a });
-        }
-        const lr = linear[idx], lg = linear[idx + 1], lb = linear[idx + 2];
-        readbackSamples.push({
-          island: item.index,
-          face: s.face,
-          pixel: s.pixel,
-          uv: s.uv,
-          linear: [bkClean(lr), bkClean(lg), bkClean(lb)],
-          srgb8: [
-            Math.round(bkLinearToSrgb(lr) * 255),
-            Math.round(bkLinearToSrgb(lg) * 255),
-            Math.round(bkLinearToSrgb(lb) * 255)
-          ]
+    let hitLinear = new Float32Array(bakeImg.pixels);
+    const hitMask = new Uint8Array(pixelCount);
+    for (let i = 0; i < pixelCount; i++) {
+      hitMask[i] = hitLinear[4 * i + 3] > 0.5 ? 1 : 0;
+    }
+    hitLinear = null;
+    const coverageResult = bkVerifyBakeCoverage(uvReport, hitMask);
+    uvReport.report.coverage = coverageResult.report;
+    uvReport.report.checks.coverage_ok = coverageResult.ok;
+    if (!coverageResult.ok) {
+      throw bkFail("BAKE_COVERAGE_FAILED",
+        "unexpanded CPU EMIT hits do not match exact geometric coverage",
+        "Check unsupported geometry/material sampling and inspect coverage.missing_examples/unexpected_hit_examples",
+        {
+          checks: coverageResult.report.checks,
+          totals: coverageResult.report.totals,
+          coverage: coverageResult.report,
+          target_uv: uvReport.report
         });
+    }
+    let finalResultList = hitResultList;
+    if (p.margin_px > 0) {
+      const finalOperatorResult = bpy.ops.object.bake({
+        type: "EMIT",
+        margin: p.margin_px,
+        use_clear: true,
+        target: "IMAGE_TEXTURES",
+        use_selected_to_active: false
+      });
+      finalResultList = Array.from(finalOperatorResult || []);
+      if (finalResultList.indexOf("FINISHED") === -1) {
+        throw bkFail("BAKE_FAILED",
+          "Cycles CPU EMIT dilated bake did not return FINISHED (got " + bkFormatValue(finalResultList) + ")",
+          "Check the temporary emission material graph and Cycles CPU availability",
+          { operator_result: finalResultList, phase: "final_margin_bake", margin_px: p.margin_px });
       }
     }
+    for (let i = 0; i < slotPlans.length; i++) {
+      const plan = slotPlans[i];
+      if (plan.base.image_info) {
+        bkVerifyImageFileUnchanged(plan.base.image_info, plan.material, plan.slot);
+      }
+    }
+    const outputPostBake = bkValidateNewOutput(p.output, "post_bake");
+
+    const linear = new Float32Array(bakeImg.pixels);
     const encoded = new Float32Array(pixelCount * 4);
     for (let i = 0; i < pixelCount; i++) {
       encoded[4 * i] = bkLinearToSrgb(linear[4 * i]);
@@ -1579,12 +2705,46 @@ async function bkRunBaseColor(rawParams) {
     outImg.pixels.foreach_set(encoded);
     created.images.push(outImg);
 
+    const sourceImages = [];
+    for (let i = 0; i < slotTargetSummary.length; i++) {
+      const row = slotTargetSummary[i];
+      if (!row.image_checks) continue;
+      sourceImages.push({
+        slot: row.slot,
+        material: row.material,
+        source_uv: row.source_uv,
+        image: row.image,
+        file_path: row.image_checks.file_path,
+        file_bytes: row.image_checks.file_bytes,
+        file_modified_at: row.image_checks.file_modified_at,
+        file_format: row.image_checks.file_format,
+        depth: row.image_checks.depth,
+        colorspace: row.image_checks.colorspace,
+        sampling: row.texture_sampling,
+        verified_after_bake: true
+      });
+    }
+    const allOk =
+      coverageResult.ok &&
+      uvReport.report.checks.nondegenerate_geometry &&
+      uvReport.report.checks.complete &&
+      uvReport.report.checks.no_degenerate_uv &&
+      uvReport.report.checks.in_bounds &&
+      uvReport.report.checks.no_overlap &&
+      uvReport.report.checks.margin_ok &&
+      uvReport.report.checks.no_empty_islands &&
+      sourceUvRange.ok &&
+      modifierReport.length === 0 &&
+      uvReport.report.coverage.checks.expected_equals_actual;
     const result = {
       report: {
         transform: transformReport,
+        modifiers: { count: modifierReport.length, items: modifierReport },
         materials: {
           slots: slotTargetSummary,
           source_uvs: sourceUvs,
+          source_images: sourceImages,
+          source_uv_sampling: sourceUvRange,
           supported: true,
           live_graph_read: true
         },
@@ -1598,21 +2758,48 @@ async function bkRunBaseColor(rawParams) {
           out_of_range: "clamp_linear_0_1",
           alpha: "opaque",
           channels: "RGBA",
-          background: "black"
+          background: "black",
+          external_decode_required: true,
+          decoded_within_script: false,
+          output_check_preflight: outputPreflight,
+          output_check_post_bake: outputPostBake
         },
-        samples: readbackSamples,
+        verification: {
+          final_png: {
+            decoded_within_script: false,
+            external_decode_required: true,
+            note: "all_ok covers live graph, geometry, UV and unexpanded hit coverage; decode this PNG independently for constants and known source UVs"
+          },
+          scene_restore: {
+            checked_within_script: false,
+            external_snapshot_required: true
+          },
+          coverage: {
+            geometric: "exact strict float32 target-UV pixel centers",
+            actual_hits: "margin=0 CPU Cycles EMIT alpha > 0.5",
+            dilation_excluded: true,
+            all_covered_pixels_checked: true
+          }
+        },
         checks: {
           complete: true,
           supported_materials: true,
+          supported_images: true,
+          source_images_verified_after_bake: true,
+          modifiers_ok: modifierReport.length === 0,
           source_uvs_locked: true,
+          source_uv_sampling_ok: sourceUvRange.ok,
           transform_ok: true,
-          uv_complete: true,
+          nondegenerate_geometry: uvReport.report.checks.nondegenerate_geometry,
+          uv_complete: uvReport.report.checks.complete,
           no_degenerate_uv: uvReport.report.checks.no_degenerate_uv,
           in_bounds: uvReport.report.checks.in_bounds,
           no_overlap: uvReport.report.checks.no_overlap,
           margin_ok: uvReport.report.checks.margin_ok,
           no_empty_islands: uvReport.report.checks.no_empty_islands,
-          all_ok: true
+          coverage_complete: coverageResult.ok,
+          coverage_expected_actual_match: uvReport.report.coverage.checks.expected_equals_actual,
+          all_ok: allOk
         }
       }
     };
@@ -1645,6 +2832,9 @@ async function bkRunBaseColor(rawParams) {
     result.derived = {
       target_uv: p.target_uv,
       source_uvs: sourceUvs,
+      source_uv_sampling: sourceUvRange,
+      source_images: sourceImages,
+      modifiers: modifierReport,
       slots: slotTargetSummary,
       transform: transformReport,
       bake: {
@@ -1653,28 +2843,31 @@ async function bkRunBaseColor(rawParams) {
         type: "EMIT",
         resolution: p.resolution,
         margin_px: p.margin_px,
-        operator_result: resultList,
+        hit_mask_margin_px: 0,
+        hit_mask_operator_result: hitResultList,
+        operator_result: finalResultList,
         target_image: bakeImg.name,
-        source_graph_restored: true
+        dilation_excluded_from_coverage: true,
+        scene_restore_external_check_required: true
       },
       output: {
         path: save.path,
         bytes: save.bytes,
         format: save.format,
-        elapsed_ms: save.elapsed_ms
+        elapsed_ms: save.elapsed_ms,
+        check_preflight: outputPreflight,
+        check_post_bake: outputPostBake,
+        final_png_decode_required: true
       }
     };
     return result;
   } finally {
-    try { if (prevActive) C.view_layer.objects.active = prevActive; } catch (err) {}
     try {
       for (const ob of C.scene.objects) {
-        let should = prevSelected.indexOf(ob) !== -1;
+        const should = prevSelected.indexOf(ob) !== -1;
         try { ob.select_set(should); } catch (err) {}
       }
-      if (prevActive) {
-        try { prevActive.select_set(prevSelected.indexOf(prevActive) !== -1 || prevSelected.length === 0); } catch (err) {}
-      }
+      try { C.view_layer.objects.active = prevActive ? prevActive : null; } catch (err) {}
     } catch (err) {}
     for (let i = created.objects.length - 1; i >= 0; i--) {
       try { D.objects.remove(created.objects[i], true); } catch (err) {}
