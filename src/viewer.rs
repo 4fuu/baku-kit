@@ -7,7 +7,7 @@
 //! CLI invocations and a running server share no in-memory manifest state.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 const MANIFEST_FILE: &str = "manifest.json";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -70,13 +71,38 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Comparison image URLs and overlay opacity stored in the manifest.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
     pub left: String,
     pub right: String,
     pub overlay: String,
     pub difference: String,
     pub opacity: f64,
+}
+
+impl Comparison {
+    fn validate(&self) -> Result<(), String> {
+        for (key, url) in [
+            ("left", &self.left),
+            ("right", &self.right),
+            ("overlay", &self.overlay),
+            ("difference", &self.difference),
+        ] {
+            if !is_safe_relative_url(url) {
+                return Err(format!(
+                    "comparison field '{key}' must be a safe relative URL"
+                ));
+            }
+        }
+        if !valid_opacity(self.opacity) {
+            return Err("comparison field 'opacity' must be between 0 and 1".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn valid_opacity(opacity: f64) -> bool {
+    opacity.is_finite() && (0.0..=1.0).contains(&opacity)
 }
 
 /// Completed local comparison images to copy into the viewer directory.
@@ -90,119 +116,35 @@ pub struct ComparisonFiles {
 }
 
 /// Publication state stored atomically in `manifest.json`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub scene: String,
     pub sequence: u64,
     pub head: String,
     pub displayed: String,
     pub glb: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<Comparison>,
 }
 
 impl Manifest {
-    fn to_json(&self) -> Value {
-        let mut object = Map::new();
-        object.insert("scene".to_string(), json!(self.scene));
-        object.insert("sequence".to_string(), json!(self.sequence));
-        object.insert("head".to_string(), json!(self.head));
-        object.insert("displayed".to_string(), json!(self.displayed));
-        object.insert("glb".to_string(), json!(self.glb));
-        if let Some(error) = &self.error {
-            object.insert("error".to_string(), json!(error));
-        }
-        if let Some(comparison) = &self.comparison {
-            let mut value = Map::new();
-            value.insert("left".to_string(), json!(comparison.left));
-            value.insert("right".to_string(), json!(comparison.right));
-            value.insert("overlay".to_string(), json!(comparison.overlay));
-            value.insert("difference".to_string(), json!(comparison.difference));
-            value.insert("opacity".to_string(), json!(comparison.opacity));
-            object.insert("comparison".to_string(), Value::Object(value));
-        }
-        Value::Object(object)
-    }
-
-    fn from_json(value: &Value) -> Result<Self, String> {
-        let object = value
-            .as_object()
-            .ok_or_else(|| "manifest must be a JSON object".to_string())?;
-        let scene = required_string(object, "scene")?;
-        if scene.is_empty() {
+    fn validate(&self) -> Result<(), String> {
+        if self.scene.is_empty() {
             return Err("field 'scene' must not be empty".to_string());
         }
-        let sequence = object
-            .get("sequence")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "field 'sequence' must be an unsigned integer".to_string())?;
-        let head = required_string(object, "head")?;
-        if head.is_empty() {
+        if self.head.is_empty() {
             return Err("field 'head' must not be empty".to_string());
         }
-        let displayed = required_string(object, "displayed")?;
-        let glb = required_string(object, "glb")?;
-        if !glb.is_empty() && !is_safe_relative_url(glb) {
+        if !self.glb.is_empty() && !is_safe_relative_url(&self.glb) {
             return Err("field 'glb' must be an empty or safe relative URL".to_string());
         }
-        let error = match object.get("error") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(error)) => Some(error.clone()),
-            Some(_) => return Err("field 'error' must be a string when present".to_string()),
-        };
-        let comparison = match object.get("comparison") {
-            None | Some(Value::Null) => None,
-            Some(value) => Some(Comparison::from_json(value)?),
-        };
-        Ok(Self {
-            scene: scene.to_string(),
-            sequence,
-            head: head.to_string(),
-            displayed: displayed.to_string(),
-            glb: glb.to_string(),
-            error,
-            comparison,
-        })
-    }
-}
-
-impl Comparison {
-    fn from_json(value: &Value) -> Result<Self, String> {
-        let object = value
-            .as_object()
-            .ok_or_else(|| "field 'comparison' must be an object".to_string())?;
-        let mut urls = Vec::with_capacity(4);
-        for key in ["left", "right", "overlay", "difference"] {
-            let url = required_string(object, key)?;
-            if !is_safe_relative_url(url) {
-                return Err(format!(
-                    "comparison field '{key}' must be a safe relative URL"
-                ));
-            }
-            urls.push(url.to_string());
+        if let Some(comparison) = &self.comparison {
+            comparison.validate()?;
         }
-        let opacity = object
-            .get("opacity")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| "comparison field 'opacity' must be a number".to_string())?;
-        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-            return Err("comparison field 'opacity' must be between 0 and 1".to_string());
-        }
-        Ok(Self {
-            left: urls.remove(0),
-            right: urls.remove(0),
-            overlay: urls.remove(0),
-            difference: urls.remove(0),
-            opacity,
-        })
+        Ok(())
     }
-}
-
-fn required_string<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    object
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("field '{key}' must be a string"))
 }
 
 /// Publishes completed scene frames and comparisons into one viewer directory.
@@ -448,7 +390,7 @@ fn check_freshness(current: Option<&Manifest>, sequence: u64, head: &str) -> Res
 }
 
 fn validate_comparison_files(files: &ComparisonFiles) -> Result<(), Error> {
-    if !files.opacity.is_finite() || !(0.0..=1.0).contains(&files.opacity) {
+    if !valid_opacity(files.opacity) {
         return Err(Error::InvalidInput(format!(
             "comparison opacity must be a finite number between 0 and 1; got {}",
             files.opacity
@@ -521,8 +463,25 @@ fn unique_token() -> String {
     format!("{:x}-{:x}-{:x}", nanos, std::process::id(), counter)
 }
 
-fn path_absent(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+fn create_unique_dir(parent: &Path) -> Result<(String, PathBuf), Error> {
+    for _ in 0..4 {
+        let token = unique_token();
+        let dir = parent.join(&token);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((token, dir)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(io_error(format!(
+                    "Could not create {}: {err}",
+                    dir.display()
+                )))
+            }
+        }
+    }
+    Err(io_error(format!(
+        "Could not allocate a unique asset directory in {}",
+        parent.display()
+    )))
 }
 
 fn publish_glb_copy(
@@ -533,23 +492,17 @@ fn publish_glb_copy(
     let glb_dir = dir.join("glb");
     fs::create_dir_all(&glb_dir)
         .map_err(|err| io_error(format!("Could not create {}: {err}", glb_dir.display())))?;
-    let (token, final_path, staging_path) = loop {
-        let token = unique_token();
-        let final_path = glb_dir.join(format!("{token}.glb"));
-        let staging_path = glb_dir.join(format!(".tmp-{token}"));
-        if path_absent(&final_path) && path_absent(&staging_path) {
-            break (token, final_path, staging_path);
-        }
-    };
-    copy_file_staged(source, &staging_path, &final_path, "GLB")?;
+    let token = unique_token();
+    let final_path = glb_dir.join(format!("{token}.glb"));
+    copy_file_atomic(source, &glb_dir, &final_path, "GLB")?;
     created.add_file(final_path);
     sync_dir_best_effort(&glb_dir);
     Ok(format!("glb/{token}.glb"))
 }
 
-fn copy_file_staged(
+fn copy_file_atomic(
     source: &Path,
-    staging: &Path,
+    staging_dir: &Path,
     final_path: &Path,
     label: &str,
 ) -> Result<(), Error> {
@@ -559,30 +512,29 @@ fn copy_file_staged(
             source.display()
         ))
     })?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(staging)
-        .map_err(|err| io_error(format!("Could not create {}: {err}", staging.display())))?;
+    let mut temp = NamedTempFile::new_in(staging_dir).map_err(|err| {
+        io_error(format!(
+            "Could not create temporary {label} file in {}: {err}",
+            staging_dir.display()
+        ))
+    })?;
     let copy_result = (|| -> io::Result<()> {
-        io::copy(&mut input, &mut output)?;
-        output.sync_all()
+        io::copy(&mut input, temp.as_file_mut())?;
+        temp.as_file().sync_all()
     })();
-    drop(output);
     if let Err(err) = copy_result {
-        let _ = fs::remove_file(staging);
         return Err(io_error(format!(
             "Could not copy {label} from {}: {err}",
             source.display()
         )));
     }
-    if let Err(err) = fs::rename(staging, final_path) {
-        let _ = fs::remove_file(staging);
-        return Err(io_error(format!(
-            "Could not publish {label} at {}: {err}",
-            final_path.display()
-        )));
-    }
+    temp.persist_noclobber(final_path).map_err(|err| {
+        io_error(format!(
+            "Could not publish {label} at {}: {}",
+            final_path.display(),
+            err.error
+        ))
+    })?;
     Ok(())
 }
 
@@ -598,20 +550,8 @@ fn publish_comparison_copy(
             comparisons_dir.display()
         ))
     })?;
-    let (token, final_dir, staging_dir) = loop {
-        let token = unique_token();
-        let final_dir = comparisons_dir.join(&token);
-        let staging_dir = comparisons_dir.join(format!(".tmp-{token}"));
-        if path_absent(&final_dir) && path_absent(&staging_dir) {
-            break (token, final_dir, staging_dir);
-        }
-    };
-    fs::create_dir(&staging_dir).map_err(|err| {
-        io_error(format!(
-            "Could not create comparison staging directory {}: {err}",
-            staging_dir.display()
-        ))
-    })?;
+    let (token, final_dir) = create_unique_dir(&comparisons_dir)?;
+    created.add_dir(final_dir.clone());
 
     let sources = [
         ("left.png", &files.left),
@@ -619,46 +559,14 @@ fn publish_comparison_copy(
         ("overlay.png", &files.overlay),
         ("difference.png", &files.difference),
     ];
-    let copy_result = (|| -> Result<(), Error> {
-        for (name, source) in sources {
-            let mut input = File::open(source).map_err(|err| {
-                io_error(format!(
-                    "Could not open comparison image {}: {err}",
-                    source.display()
-                ))
-            })?;
-            let target = staging_dir.join(name);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|err| io_error(format!("Could not create {}: {err}", target.display())))?;
-            let result = (|| -> io::Result<()> {
-                io::copy(&mut input, &mut output)?;
-                output.sync_all()
-            })();
-            drop(output);
-            if let Err(err) = result {
-                return Err(io_error(format!(
-                    "Could not copy comparison image {}: {err}",
-                    source.display()
-                )));
-            }
-        }
-        Ok(())
-    })();
-    if let Err(err) = copy_result {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err);
+    for (name, source) in sources {
+        copy_file_atomic(
+            source,
+            &final_dir,
+            &final_dir.join(name),
+            "comparison image",
+        )?;
     }
-    if let Err(err) = fs::rename(&staging_dir, &final_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(io_error(format!(
-            "Could not publish comparison assets at {}: {err}",
-            final_dir.display()
-        )));
-    }
-    created.add_dir(final_dir);
     sync_dir_best_effort(&comparisons_dir);
     Ok(Comparison {
         left: format!("comparisons/{token}/left.png"),
@@ -670,7 +578,7 @@ fn publish_comparison_copy(
 }
 
 fn write_manifest_atomic(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
-    let mut bytes = serde_json::to_vec(&manifest.to_json())
+    let mut bytes = serde_json::to_vec(manifest)
         .map_err(|err| io_error(format!("Could not encode viewer manifest: {err}")))?;
     bytes.push(b'\n');
     fs::create_dir_all(dir).map_err(|err| {
@@ -680,35 +588,29 @@ fn write_manifest_atomic(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
         ))
     })?;
     let path = dir.join(MANIFEST_FILE);
-    let temp = dir.join(format!(".manifest.tmp-{}", unique_token()));
-    let write_result = (|| -> Result<(), Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|err| io_error(format!("Could not create {}: {err}", temp.display())))?;
-        let result = (|| -> io::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()
-        })();
-        drop(file);
-        if let Err(err) = result {
-            return Err(io_error(format!(
-                "Could not write viewer manifest temp {}: {err}",
-                temp.display()
-            )));
-        }
-        fs::rename(&temp, &path).map_err(|err| {
-            io_error(format!(
-                "Could not replace viewer manifest {}: {err}",
-                path.display()
-            ))
-        })
+    let mut temp = NamedTempFile::new_in(dir).map_err(|err| {
+        io_error(format!(
+            "Could not create temporary viewer manifest in {}: {err}",
+            dir.display()
+        ))
+    })?;
+    let write_result = (|| -> io::Result<()> {
+        temp.as_file_mut().write_all(&bytes)?;
+        temp.as_file().sync_all()
     })();
     if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(err);
+        return Err(io_error(format!(
+            "Could not write temporary viewer manifest in {}: {err}",
+            dir.display()
+        )));
     }
+    temp.persist(&path).map_err(|err| {
+        io_error(format!(
+            "Could not replace viewer manifest {}: {}",
+            path.display(),
+            err.error
+        ))
+    })?;
     sync_dir_best_effort(dir);
     Ok(())
 }
@@ -731,12 +633,13 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, Error> {
             )))
         }
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
         Error::CorruptManifest(format!("{} is not valid JSON: {err}", path.display()))
     })?;
-    Manifest::from_json(&value)
-        .map(Some)
-        .map_err(|message| Error::CorruptManifest(format!("{}: {message}", path.display())))
+    manifest
+        .validate()
+        .map_err(|message| Error::CorruptManifest(format!("{}: {message}", path.display())))?;
+    Ok(Some(manifest))
 }
 
 fn load_scene_manifest(dir: &Path, scene: &str) -> Result<Option<Manifest>, Error> {
@@ -814,7 +717,7 @@ impl Server {
     }
 
     pub fn origin(&self) -> String {
-        format!("http://127.0.0.1:{}", self.addr.port())
+        format!("http://{}", self.local_addr())
     }
 
     /// Serve the page, uncached manifest and generated assets until stopped.
@@ -1152,33 +1055,8 @@ fn write_http_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::net::Shutdown;
-    use std::sync::atomic::AtomicU64;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "bk-viewer-{label}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn write_file(path: &Path, bytes: &[u8]) {
         if let Some(parent) = path.parent() {
@@ -1344,9 +1222,19 @@ mod tests {
         }
     }
 
+    fn run_promptly<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(operation());
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("operation did not return promptly")
+    }
+
     #[test]
     fn serves_missing_state_page_manifest_and_generated_assets_only() {
-        let temp = TempDir::new("http");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let session_dir = root.join("viewer");
         let html = b"<!doctype html><html><body>viewer page</body></html>";
@@ -1524,7 +1412,7 @@ mod tests {
 
     #[test]
     fn publisher_enforces_sequence_failure_retry_rollback_and_comparisons() {
-        let temp = TempDir::new("state");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let session_dir = root.join("viewer");
         let sources = root.join("sources");
@@ -1862,11 +1750,29 @@ mod tests {
             Publisher::open(&missing_field_dir, "chair").unwrap_err(),
             Error::CorruptManifest(_)
         ));
+        let unsafe_url_dir = root.join("unsafe-url");
+        write_file(
+            &unsafe_url_dir.join(MANIFEST_FILE),
+            br#"{"scene":"chair","sequence":1,"head":"rev-1","displayed":"rev-1","glb":"../secret.glb"}"#,
+        );
+        assert!(matches!(
+            Publisher::open(&unsafe_url_dir, "chair").unwrap_err(),
+            Error::CorruptManifest(_)
+        ));
+        let bad_opacity_dir = root.join("bad-opacity");
+        write_file(
+            &bad_opacity_dir.join(MANIFEST_FILE),
+            br#"{"scene":"chair","sequence":1,"head":"rev-1","displayed":"rev-1","glb":"glb/a.glb","comparison":{"left":"comparisons/a/left.png","right":"comparisons/a/right.png","overlay":"comparisons/a/overlay.png","difference":"comparisons/a/difference.png","opacity":1.5}}"#,
+        );
+        assert!(matches!(
+            Publisher::open(&bad_opacity_dir, "chair").unwrap_err(),
+            Error::CorruptManifest(_)
+        ));
     }
 
     #[test]
     fn publish_empty_clears_frame_and_supports_sequence_zero() {
-        let temp = TempDir::new("empty");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let session_dir = root.join("viewer");
         let glb_source = root.join("frame.glb");
@@ -1951,8 +1857,93 @@ mod tests {
     }
 
     #[test]
+    fn write_errors_return_promptly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("frame.glb");
+        write_file(&source, b"GLB-FRAME");
+
+        let blocked_glb = root.join("blocked-glb");
+        let publisher = Publisher::open(&blocked_glb, "chair").unwrap();
+        write_file(&blocked_glb.join("glb"), b"not a directory");
+        let source_path = source.clone();
+        let result =
+            run_promptly(move || publisher.publish_scene(1, "rev-000001", &source_path, None));
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        assert!(!blocked_glb.join(MANIFEST_FILE).exists());
+
+        let blocked_comparisons = root.join("blocked-comparisons");
+        let publisher = Publisher::open(&blocked_comparisons, "chair").unwrap();
+        write_file(&blocked_comparisons.join("comparisons"), b"not a directory");
+        let (comparison, _) = comparison_sources(&root.join("write-error-comparison"), "ERR", 0.5);
+        let source_path = source.clone();
+        let result = run_promptly(move || {
+            publisher.publish_scene(1, "rev-000001", &source_path, Some(comparison))
+        });
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        assert!(!blocked_comparisons.join(MANIFEST_FILE).exists());
+        assert_eq!(
+            fs::read_dir(blocked_comparisons.join("glb"))
+                .unwrap()
+                .count(),
+            0,
+            "failed comparison publish must clean up its copied GLB"
+        );
+
+        let blocked_manifest = root.join("blocked-manifest");
+        fs::create_dir_all(blocked_manifest.join(MANIFEST_FILE)).unwrap();
+        let manifest = Manifest {
+            scene: "chair".to_string(),
+            sequence: 1,
+            head: "rev-000001".to_string(),
+            displayed: String::new(),
+            glb: String::new(),
+            error: None,
+            comparison: None,
+        };
+        let result = run_promptly(move || write_manifest_atomic(&blocked_manifest, &manifest));
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        let entries: Vec<_> = fs::read_dir(root.join("blocked-manifest"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(MANIFEST_FILE)]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly = root.join("readonly");
+            let publisher = Publisher::open(&readonly, "chair").unwrap();
+            let source_path = source.clone();
+            publisher
+                .publish_scene(1, "rev-000001", &source_path, None)
+                .unwrap();
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = readonly.join(".probe");
+            let restricted = fs::write(&probe, b"x").is_err();
+            if !restricted {
+                let _ = fs::remove_file(&probe);
+            }
+            let result = if restricted {
+                let publisher = publisher.clone();
+                run_promptly(move || publisher.publish_failure(2, "rev-000002", "failed"))
+            } else {
+                Ok(publisher
+                    .publish_failure(2, "rev-000002", "failed")
+                    .unwrap())
+            };
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+            if restricted {
+                assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn separate_publisher_instances_update_running_server_with_immutable_assets() {
-        let temp = TempDir::new("running");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let session_dir = root.join("viewer");
         let html = b"<html>viewer</html>";
@@ -2129,7 +2120,7 @@ mod tests {
 
     #[test]
     fn concurrent_http_reads_see_atomic_manifest_and_complete_immutable_assets() {
-        let temp = TempDir::new("concurrent");
+        let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let session_dir = root.join("viewer");
         let html = b"<html>concurrent</html>";
