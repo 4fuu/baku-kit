@@ -802,28 +802,20 @@ return {
 "#;
 
 fn assert_lit_png_contrast(path: &Path) {
-    let decoder = png::Decoder::new(fs::File::open(path).unwrap());
-    let mut reader = decoder.read_info().expect("PNG header");
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buffer).expect("PNG frame");
-    assert_eq!((info.width, info.height), (160, 120));
-    let channels = match info.color_type {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        other => panic!("unexpected PNG color type {other:?}"),
-    };
+    let frame =
+        image::load_from_memory_with_format(&fs::read(path).unwrap(), image::ImageFormat::Png)
+            .expect("PNG frame")
+            .into_rgb8();
+    assert_eq!(frame.dimensions(), (160, 120));
     let (mut max_channel, mut min_channel, mut bright) = (0u8, 255u8, 0usize);
     let mut colors = std::collections::BTreeSet::new();
-    for pixel in buffer[..info.buffer_size()].chunks_exact(channels) {
-        let rgb = &pixel[..channels.min(3)];
+    for image::Rgb(rgb) in frame.pixels() {
         let high = *rgb.iter().max().unwrap();
         let low = *rgb.iter().min().unwrap();
         max_channel = max_channel.max(high);
         min_channel = min_channel.min(low);
         bright += usize::from(high >= 32);
-        colors.insert(rgb.to_vec());
+        colors.insert(*rgb);
     }
     assert!(
         max_channel >= 64 && max_channel - min_channel >= 32 && bright >= 100 && colors.len() >= 4,

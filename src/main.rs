@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+pub mod images;
 mod runtime;
 
 use clap::{error::ErrorKind, ArgAction, Args, Parser, Subcommand};
