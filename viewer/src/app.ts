@@ -21,7 +21,13 @@ import {
   type Manifest,
   type ResolvedComparison,
 } from './manifest';
-import { disposeObject3D, type GltfAssociations, type ModelInfo, type PartInfo } from './model-index';
+import {
+  disposeObject3D,
+  restoreSelectedPartId,
+  type GltfAssociations,
+  type ModelInfo,
+  type PartInfo,
+} from './model-index';
 import { ManifestPoller, PollError, type PollFailureMeta, type PollSuccessMeta } from './poller';
 import {
   SceneView,
@@ -605,11 +611,16 @@ export class ViewerApp {
         }
 
         try {
+          const previousSelection = this.selectedPartId ? this.findPart(this.selectedPartId) : undefined;
+          const selectionIdentity = previousSelection
+            ? { id: previousSelection.id, name: previousSelection.name, bkId: previousSelection.bkId }
+            : null;
           const info = this.view.setModel(outcome.value.root, target.revision, outcome.value.associations);
           this.modelInfo = info;
           this.modelReady = { url, revision: target.revision };
           this.expandedIds = new Set(info.parts.filter((part) => part.childIds.length > 0).map((part) => part.id));
-          this.selectedPartId = null;
+          this.selectedPartId = restoreSelectedPartId(info.parts, selectionIdentity);
+          this.view.selectPart(this.selectedPartId);
           this.loadTarget = null;
           this.loadError = null;
           this.loadProgress = 1;

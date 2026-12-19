@@ -7,7 +7,7 @@ import {
   Mesh,
   MeshStandardMaterial,
 } from 'three';
-import { buildModelIndex, getPartByBkId, readBkId, triangleCountForGeometry } from '../src/model-index';
+import { buildModelIndex, getPartByBkId, readBkId, restoreSelectedPartId, triangleCountForGeometry } from '../src/model-index';
 
 function mesh(
   name: string,
@@ -228,6 +228,60 @@ describe('bk_id extras and Blender dimensions', () => {
     expect(legsPart?.totalTriangles).toBe(24);
     expect(legsPart?.dimensions.width).toBeCloseTo(0.54, 6);
     expect(info.dimensions.height).toBeCloseTo(0.4, 6);
+  });
+
+  it('restores selection by bk_id when a refreshed model reorders parts or changes labels', () => {
+    const build = (reordered: boolean, label: string) => {
+      const scene = new Group();
+      scene.name = 'Scene';
+      const root = new Group();
+      root.name = 'Chair';
+      root.userData.bk_id = 'chair-root';
+      const seat = mesh('Seat', new BoxGeometry(0.44, 0.07, 0.42), { bkId: 'seat_cushion' });
+      seat.userData.bk_label = label;
+      const leg = mesh('Leg', new BoxGeometry(0.04, 0.4, 0.04), { bkId: 'leg_fl' });
+      if (reordered) {
+        root.add(leg, seat);
+      } else {
+        root.add(seat, leg);
+      }
+      scene.add(root);
+      return buildModelIndex(scene);
+    };
+    const before = build(false, 'Seat Cushion');
+    const selected = getPartByBkId(before, 'seat_cushion');
+    expect(selected?.id).toBe('part-1');
+    const previous = { id: selected!.id, name: selected!.name, bkId: selected!.bkId };
+    const after = build(true, 'Seat Cushion - Long Refreshed Upholstery Label');
+    const refreshed = getPartByBkId(after, 'seat_cushion');
+    expect(refreshed?.id).toBe('part-2');
+    expect(restoreSelectedPartId(after.parts, previous)).toBe(refreshed?.id);
+    expect(getPartByBkId(after, 'seat_cushion')?.name).toBe('Seat Cushion - Long Refreshed Upholstery Label');
+  });
+
+  it('clears selection when bk_id identity disappears or is replaced', () => {
+    const scene = new Group();
+    const seat = mesh('Seat', new BoxGeometry(0.44, 0.07, 0.42), { bkId: 'seat_cushion' });
+    scene.add(seat);
+    const info = buildModelIndex(scene);
+    const selected = getPartByBkId(info, 'seat_cushion')!;
+    expect(restoreSelectedPartId(info.parts, null)).toBeNull();
+    expect(restoreSelectedPartId(info.parts, { id: selected.id, name: selected.name, bkId: 'other_part' })).toBeNull();
+  });
+
+  it('restores parts without bk_id only when id and name still match', () => {
+    const build = (name: string, bkId?: string) => {
+      const scene = new Group();
+      scene.add(mesh(name, new BoxGeometry(0.1, 0.1, 0.1), bkId ? { bkId } : {}));
+      return buildModelIndex(scene);
+    };
+    const before = build('Notes');
+    const selected = before.parts[0]!;
+    expect(selected.bkId).toBeNull();
+    const previous = { id: selected.id, name: selected.name, bkId: selected.bkId };
+    expect(restoreSelectedPartId(build('Notes').parts, previous)).toBe(selected.id);
+    expect(restoreSelectedPartId(build('Renamed Notes').parts, previous)).toBeNull();
+    expect(restoreSelectedPartId(build('Notes', 'notes').parts, previous)).toBeNull();
   });
 
   it('counts indexed and non-indexed triangles', () => {
