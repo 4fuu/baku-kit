@@ -1,166 +1,132 @@
 # Mesh selection and editing
 
-Phase 2 extends the stateless `scripts/edit.js` contract used by `bk select` and `bk edit`. This page documents the first review sample only; the remaining Phase 2 selectors and edits stay gated until the sample interface is reviewed. The sample lives in `scripts/edit.js`, and `tests/mesh.sh` runs it directly against Baku 0.7.5.
+The mesh script in `scripts/edit.js` provides selection previews and mesh edits for Baku 0.7.5 `script.run` calls. It extends the Phase 1 `edit` actions with material and geometric selection, selection algebra, saved selections, deformers, topology tools, remeshing and sculpting.
 
-## Conventions kept from Phase 1
+The script exposes its JSON action contract directly:
 
-- Targets are unique non-empty string `bk_id` values on `MESH` parts. Numeric IDs and duplicate IDs remain rejected.
-- Coordinates, bounds, thickness, depth and distances are metres. A `METRIC` scene multiplies mesh values by `scale_length` for world results and divides requested world lengths before applying local mesh operations.
-- Selection descriptors keep the existing `{by:"...", ...}` shape and are normalized in the response. `{by:"part"}` remains the implicit selection when omitted.
-- Successful responses keep `{ok, action, read_only, changed, target, selection, summary, samples, result?}`. `summary` describes the pre-edit selection; `result.after` reports post-edit geometry. Vertex samples stay capped at 8.
-- Rejected inputs and previews return `{ok:false, changed:false, error:{code,message,hint}}` and must not change geometry, selection flags or history.
-
-## Review sample: `material` selection
-
-```json
-{"by":"material","material":"Copper"}
+```sh
+BA="${BK_BA:-ba}"
+"$BA" --session demo script.run --path ./scripts/edit.js --params '{"action":"preview","target":"seat","selection":{"by":"material","material":"Copper"}}'
 ```
 
-`material` accepts either a non-empty material slot name or a zero-based non-negative integer slot index. Faces match when their polygon `material_index` points at that slot. Matching faces contribute all of their vertices and edges; connected neighbours outside those faces are not included, including for multi-face selections. Empty slots do not match.
+`bk select` forwards `--selection` JSON to this selection engine. Other commands and their parity across CLI surfaces depend on the CLI action allowlist for the installed build.
 
-| Input | Result |
-| --- | --- |
-| `{"by":"material","material":"Copper"}` | Matches slots whose material name is `Copper` |
-| `{"by":"material","material":1}` | Matches polygon material slot index `1` when the slot is non-empty |
-| `{"by":"material"}` or empty string/negative/fractional slot | `INVALID_SELECTION` |
-| Unknown field or extra key | `INVALID_PARAMS` |
-| Missing material name or empty/out-of-range slot | `EMPTY_SELECTION` with a material-specific hint |
+## Shared conventions
 
-A preview does not mutate the scene or the object's selection flags.
+- Targets are unique non-empty string `bk_id` values on `MESH` objects in the active scene. Missing IDs return `TARGET_NOT_FOUND`, ambiguous IDs return `DUPLICATE_TARGET_ID`, and non-string IDs never match.
+- Coordinates, bounds, lengths, radii, offsets and distances are metres. In a `METRIC` scene, `unit_settings.scale_length` converts raw mesh and transform values to world metres, and edit parameters are converted back before touching local mesh data.
+- Selection objects use a `by` discriminator and are returned normalized. `{by:"part"}` is the default when selection is omitted.
+- Successful responses use `{ok:true, action, read_only, changed, target, selection, summary, samples, result?}`. `summary` describes the selected geometry before the edit with selected/total counts for vertices, edges and faces, world bounds, vertex centroid and scene scale. `samples.vertices` is capped at 8 entries. `result.after` reports post-edit topology and world bounds.
+- Failed calls return `{ok:false, action, read_only, changed:false, target?, error:{code,message,hint,details?}}`. Validation, preview and rejected edits do not mutate geometry, selection flags or saved selections.
+- A target world transform with a zero-scale local axis is rejected for every selection and edit action with `INVALID_TARGET`. `error.details.zero_scale_axes` lists the collapsed axes (`X`, `Y`, `Z`). Restore nonzero scale on every axis before selecting or editing.
 
-## Review sample: `inset`
+## Selection reference
 
-```json
-{
-  "action": "inset",
-  "target": "enclosure/bracket",
-  "selection": {"by":"material","material":"Copper"},
-  "thickness": 0.06,
-  "depth": -0.04
-}
-```
+| Selector | Options | Explicit domain and matching rule |
+| --- | --- | --- |
+| `part` | none | Whole part. Uses faces when present, otherwise edges or vertices. |
+| `region` | `min`, `max`, optional `space: "world"\|"local"` (default `world`) | Vertices inside the box in metres. |
+| `normal` | `normal`, optional `min_dot` in `[-1,1]` (default `0.7`), optional `space` | Faces whose direction dot product meets `min_dot`. |
+| `edge_angle` | `min_degrees` in `(0,180]` | Two-face edges whose local dihedral angle is at least the threshold. |
+| `connectivity` | `seed`, optional `space`, optional `max_seed_distance` > 0 | Connected vertex island containing the nearest vertex to `seed`. |
+| `material` | `material`: non-empty slot name or non-negative integer slot index | Faces assigned to matching non-empty material slots. |
+| `boundary` | none | Edges used by exactly one face. |
+| `curvature` | `min` and/or `max` in `1/m²` | Closed interior vertices by absolute Gaussian curvature from interior corner angles and world triangulated area. Boundary, non-manifold and degenerate-incidence vertices are excluded. |
+| `length` | `min` and/or `max` in metres | Edges by world edge length. |
+| `area` | `min` and/or `max` in square metres | Faces by world area summed from real triangulation, so concave faces match Blender area. |
+| `edge_ring` | `seed`, optional `space`, optional `max_seed_distance` | Quad-opposite edge ring containing the edge nearest `seed`. |
+| `combine` | `op: "union"\|"intersect"\|"difference"`, `selections` of 2 to 32 selectors | Boolean operation on one explicit domain. All operands must share the same domain: faces, edges or vertices. |
+| `invert` | `selection` | Complement inside the child selector's explicit domain. |
+| `saved` | `name` | Resolves a selector previously stored on the target by `save_selection`. |
 
-| Option | Requirement | Default | Meaning |
-| --- | --- | --- | --- |
-| `selection` | Optional face-producing selector | `{by:"part"}` | Faces to inset, with their vertices and edges resolved by the existing selectors |
-| `thickness` | Finite number `> 0`, metres | Required | Inset width from the selected face boundary |
-| `depth` | Finite number, metres | `0` | Offset along the face normal; negative recesses |
-| `individual` | Boolean | `false` | `false` insets the selected region as one; `true` insets each face separately |
+Boolean selection operations run on the explicit primitive domain first, then derive supporting lower-dimensional geometry. Face selections derive their edges and vertices. Edge selections derive endpoint vertices and no faces. Vertex selections derive edges whose endpoints are selected and faces whose corners are all selected.
 
-The target needs a uniform, unsheared world transform so both world-metre options convert exactly to local mesh units. Non-uniform or sheared object/parent transforms fail with `UNSUPPORTED_INSET_TRANSFORM`; a singular transform fails with `INVALID_TARGET`. Vertex-only selections fail with `SELECTION_NOT_APPLICABLE`.
-
-The response adds `result.thickness`, `result.depth`, `result.individual`, `result.selected_faces` and `result.after` with `vertices`, `edges`, `faces` and world-metre `bounds`. Baku's native `mesh.bmesh_ops` inset operation updates the existing mesh, preserving material assignments and material slots. Object selection flags are restored after the edit.
-
-## Measured asymmetric fixture
-
-`tests/mesh.sh` builds an asymmetric stepped L-bracket with a 6-vertex footprint in both the bottom and top rings (12 vertices, 18 edges, 8 faces). Material slot `Steel` covers seven faces; slot `Copper` covers only the top face. The scene is metric at `scale_length: 0.01`, and the bracket has a uniform `0.5` object scale, a 90-degree Z rotation and a translation, so every world coordinate and length exercises metric and transform conversion. The part ID is `enclosure/bracket`.
-
-The top ring in object-local centimetres starts at `(0,0)` with footprint points `(80,0)`, `(80,28)`, `(35,28)`, `(35,50)` and `(0,50)`. After the 90-degree rotation and scale, its world top plane is `z = 0.25` m, with bounds `min [0.05, -0.2, 0.25]`, `max [0.3, 0.2, 0.25]`.
-
-### Request: material selection preview
+For example, when `Steel` covers 7 of a part's 8 faces, inverting `Steel` complements in the face domain and derives one face, 6 edges and 6 vertices, matching the remaining material slot's face closure.
 
 ```json
-{
-  "action": "preview",
-  "target": "enclosure/bracket",
-  "selection": {"by": "material", "material": "Copper"}
-}
+{"by":"invert","selection":{"by":"material","material":"Steel"}}
 ```
-
-Measured response (numbers rounded to six decimals here; tests assert tolerances):
 
 ```json
-{
-  "ok": true,
-  "action": "preview",
-  "read_only": true,
-  "changed": false,
-  "target": {
-    "id": "enclosure/bracket",
-    "label": "AsymmetricBracket",
-    "name": "AsymmetricBracket",
-    "type": "MESH"
-  },
-  "selection": {"by": "material", "material": "Copper"},
-  "summary": {
-    "vertices": {"selected": 6, "total": 12},
-    "edges": {"selected": 6, "total": 18},
-    "faces": {"selected": 1, "total": 8},
-    "bounds": {
-      "min": [0.05, -0.2, 0.25],
-      "max": [0.3, 0.2, 0.25]
-    },
-    "location": [0.17, -0.008333, 0.25],
-    "scale": 0.01
-  },
-  "samples": {
-    "vertices": [
-      {"index": 6, "location": [0.3, -0.2, 0.25]},
-      {"index": 7, "location": [0.3, 0.2, 0.25]},
-      {"index": 8, "location": [0.16, 0.2, 0.25]},
-      {"index": 9, "location": [0.16, -0.025, 0.25]},
-      {"index": 10, "location": [0.05, -0.025, 0.25]},
-      {"index": 11, "location": [0.05, -0.2, 0.25]}
-    ]
-  }
-}
+{"by":"combine","op":"difference","selections":[{"by":"area","min":0.07},{"by":"material","material":"Copper"}]}
 ```
 
-Slot index `1` returns the same summary and samples with `"selection":{"by":"material","material":1}`. Slot `0` and name `"Steel"` select 7 faces, 12 vertices and 18 edges.
+Threshold fields are optional individually, but `curvature`, `length` and `area` require at least one of `min` or `max`. Unknown fields return `INVALID_PARAMS`, invalid types or ranges return `INVALID_SELECTION`, mixed-domain `combine` operands return `INVALID_SELECTION`, and no matching geometry returns `EMPTY_SELECTION`.
 
-### Request: inset the selected Copper face
+### Saved selections
+
+Save a normalized selector on a target object with `save_selection`:
 
 ```json
-{
-  "action": "inset",
-  "target": "enclosure/bracket",
-  "selection": {"by": "material", "material": "Copper"},
-  "thickness": 0.06,
-  "depth": -0.04
-}
+{"action":"save_selection","target":"enclosure/bracket","name":"non-steel","selection":{"by":"invert","selection":{"by":"material","material":"Steel"}}}
 ```
 
-The measured response repeats the preview's `target`, `selection`, `summary`, `samples` and envelope with `"action":"inset"`, `"read_only":false`, `"changed":true`. Its `result` is:
+The response includes `result.name`, `result.selection` and the sorted `result.saved` names. The data is stored on the target object in the `bk_selections` JSON property and survives save and reopen. Saved selectors resolve recursively against the current mesh and can be combined or inverted.
+
+Saving or overwriting a name validates the resulting reference graph before writing. Cycles such as `A -> A` or `B -> A -> B` return `INVALID_SELECTION`, report the cycle path, and leave all existing saved selections unchanged. Missing saved names return `SAVED_SELECTION_NOT_FOUND`.
+
+## Edit reference
+
+Phase 1 actions `transform`, `bevel`, `extrude`, `mirror` and `boolean` keep their existing contracts in [modeling.md](modeling.md). The additional actions below use the same envelope, selection and metric conventions.
+
+| Action | Main options | Behavior |
+| --- | --- | --- |
+| `inset` | `thickness` > 0 m, `depth` default `0` m, `individual` default `false`, optional face selection | Inserts a border ring on the selected face region or on each face separately. Requires a uniform, unsheared world transform (`UNSUPPORTED_INSET_TRANSFORM` otherwise). A closed region with no boundary edges and `depth:0, individual:false` would be a no-op and is rejected with `INVALID_OPTION` before copy-on-write. It never switches to individual mode automatically. Adjacent quads produce 8 faces as one region and 10 faces with `individual:true`. |
+| `subdivide` | `cuts` `1..64` default `1`, `smoothness` `0..1` default `0`, `use_grid_fill` default `true`, optional selection | Locally subdivides edges from the selection. Face selections use their boundary edges; vertex-only selections with no edges fail with `SELECTION_NOT_APPLICABLE`. |
+| `smooth` | `iterations` `1..64` default `1`, `factor` `(0,1]` default `0.5`, optional vertex selection | Laplacian relaxation of selected vertices. |
+| `weld` | `distance` > 0 m, optional vertex selection | Merges selected vertices within the world distance. Requires a uniform, unsheared transform (`UNSUPPORTED_WELD_TRANSFORM` otherwise). Rejects a distance that contains no selected vertex pair before modifying the mesh. |
+| `bend` | `angle_deg` nonzero, `|angle|<=360`, `axis` default `[1,0,0]`, `around` default `[0,0,1]`, optional `origin` | Bends selected vertices into a circular arc in the plane perpendicular to `around`. `axis` is projected perpendicular to `around`; parallel axes return `INVALID_OPTION`. Span along the projected axis determines arc radius `span / |angle_rad|`. Default `origin` is the selected vertices' centroid. |
+| `twist` | `angle_deg` nonzero, `|angle|<=3600`, `axis` default `[0,0,1]`, optional `origin` | Distributes the total twist linearly along the selected extent on `axis`. |
+| `taper` | `axis` default `[0,0,1]`, `start_scale` default `1`, `end_scale` default `1`, optional `origin` | Scales cross-sections perpendicular to `axis` linearly from `start_scale` to `end_scale` across the selection span. Both scales must be positive and at least one must differ from `1`. |
+| `lattice` | `divisions` `[nx,ny,nz]` (2 to 16 each, product <= 4096, default `[2,2,2]`), `offsets`, optional `min` and `max` | Trilinearly interpolates control-point offsets inside a world box. `offsets` contains one `[dx,dy,dz]` in metres per control point, ordered x-fastest, then y, then z. The box defaults to selected world bounds and coordinates are clamped to it. |
+| `conform` | `surface` unique `bk_id`, `mode: "nearest"\|"axis"` default `nearest`, `axis` default `[0,0,1]` for axis mode, `offset` default `0` m, optional vertex selection | Projects selected vertices onto the surface mesh's base triangles. Nearest mode picks the closest point; axis mode casts rays along `axis` and skips misses. `offset` moves results along the hit triangle normal. Fails if no selected vertex hits or nothing moves. |
+| `bridge` | `selection` edge-domain selector | Joins exactly two closed boundary loops with equal vertex counts. Boundary edges must each have one adjacent face. Loops are aligned to minimize pairing distance with consistent winding. Existing materials, smooth flags, UV layers and mesh custom properties are preserved; new bridge faces inherit material/smooth flags from the adjacent loop-A face and start with `(0,0)` UVs. |
+| `loop_cut` | `selection` edge-domain selector, `cuts` `1..32` default `1`, `slide` in `(-0.5,0.5)` default `0` | Inserts `cuts` edge loops across quad face strips from an edge ring such as `{by:"edge_ring",...}`. Each touched quad must have exactly two opposite selected edges. Cut positions are `(j + slide) / (cuts + 1)`. Materials, smooth flags and interpolated UVs are preserved. |
+| `remesh` | `voxel_size` > 0 m, `mode: "dual_contour"\|"surface_nets"` default `dual_contour`, `preserve_sharp` default `true`, `adaptivity` `0..1` default `0` | Whole-part voxel remesh. Converts voxel size to millimetres for Baku `mesh.remesh`, transfers material indices and attributes, and keeps material slots and object transforms. Partial selections return `SELECTION_NOT_APPLICABLE`. |
+| `sculpt` | `strokes`: 1 to 128 stroke objects | Applies ordered Baku sculpt strokes using world-space coordinates and radii in metres. Supported ops: `inflate`, `deflate`, `crease`, `ridge`, `flatten`, `pinch`, `grab`, `smooth`, `clay`. Each stroke requires `radius` and exactly one of `at` or `curve`. Non-grab ops require `strength`; `grab` requires `delta` and rejects `delta` on other ops. Optional fields: `falloff` (`smooth`, `sphere`, `sharp`, `constant`), `mirror` (`none`, `x`, `y`, `z`), `mask_group`, `preserve_volume`, `topology_aware`. Strength is in metres for `inflate`, `deflate`, `crease`, `ridge`, `clay` and dimensionless `0..1` for `flatten`, `pinch`, `smooth`. |
+
+### Example edits
+
+Local subdivision of one cube face:
 
 ```json
-{
-  "result": {
-    "thickness": 0.06,
-    "depth": -0.04,
-    "individual": false,
-    "selected_faces": 1,
-    "after": {
-      "vertices": 18,
-      "edges": 30,
-      "faces": 14,
-      "bounds": {
-        "min": [0.05, -0.2, 0.1],
-        "max": [0.3, 0.2, 0.25]
-      }
-    }
-  }
-}
+{"action":"subdivide","target":"cube","selection":{"by":"normal","normal":[0,0,1],"min_dot":0.9},"cuts":1}
 ```
 
-## Verification evidence
+One centered loop cut around a cube:
 
-Run from the repository root with Baku 0.7.5 on `PATH` or `BK_BA` set as described in [runtime.md](runtime.md):
+```json
+{"action":"loop_cut","target":"cube","selection":{"by":"edge_ring","seed":[0.5,0.5,0]},"cuts":1,"slide":0}
+```
+
+Metric lattice corner pull:
+
+```json
+{"action":"lattice","target":"cube","divisions":[2,2,2],"offsets":[[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0.2,0,0]]}
+```
+
+World-space sculpt stroke on a transformed part:
+
+```json
+{"action":"sculpt","target":"sculpt","strokes":[{"op":"inflate","at":[1,2,0.5],"radius":0.4,"strength":0.1}]}
+```
+
+## Validation and rebuild limits
+
+- Custom deformers (`bend`, `twist`, `taper`, `lattice`, `conform`) change vertex coordinates through the target's invertible world transform and preserve topology, materials and UVs.
+- Rebuilt topology actions (`bridge`, `loop_cut`) reject targets with vertex groups, shape keys, user mesh attributes or custom normals using action-specific `UNSUPPORTED_*_DATA` errors. They preserve material slots, per-face material indices, smooth flags, UV layers and mesh custom properties.
+- `bevel`, `inset` and `weld` require a uniform, unsheared world transform so metre widths are isotropic and exact. Non-uniform or sheared transforms return `UNSUPPORTED_BEVEL_TRANSFORM`, `UNSUPPORTED_INSET_TRANSFORM` or `UNSUPPORTED_WELD_TRANSFORM`.
+- `conform` projects to the surface part's base mesh triangles, without applying surface modifiers. `remesh` and `sculpt` use Baku's native mesh commands.
+- Selection and editing operate on base mesh data. Evaluated modifiers, array expansion and instancing are outside this script.
+- A closed region with no boundary edges cannot produce an inset ring at zero depth. Use `individual:true` for per-face insets or a nonzero `depth` for a recessed/extruded face.
+
+## Verification
+
+Run the script tests against Baku 0.7.5:
 
 ```sh
 bash tests/mesh.sh
 bash tests/edit.sh
 ```
 
-`tests/mesh.sh` verified through direct Baku `script.run` execution, not parameter acceptance alone:
-
-- Material preview by name and by slot matched 1 face / 6 vertices / 6 edges for `Copper`, and 7 faces / 12 vertices / 18 edges for `Steel`, with world bounds and centroids in metres.
-- Rejected previews, invalid inset options, a non-face selection, and a non-uniformly scaled target returned structured errors; snapshot diff and object selection state were unchanged.
-- Inset changed topology from 12 vertices / 18 edges / 8 faces to 18 / 30 / 14 and kept the outer world bounds; a region preview around `z = 0.21` selected one inner face with world bounds `min [0.11, -0.14, 0.21]`, `max [0.24, 0.14, 0.21]`, proving a 0.04 m recess and 0.06 m world inset on the metric fixture.
-- After inset, `Copper` selected 7 faces (the inner top plus six border faces) and `Steel` remained 7 faces with corrected total counts of 14. Baku inspection reported no suspect normals, degenerate faces or non-manifold edges.
-- Saving to a `.blend`, shutting down the session, reopening in another session and repeating the `Copper` preview returned the same summary and selection.
-
-## Deferred until review
-
-The rest of the Phase 2 mesh work is intentionally not included in this first sample: boundary, curvature, length and area selection, combined/inverted/saved selections, bridge, bend, twist, taper, lattice deformation, conform-to-surface, edge-loop editing, local subdivide, smooth, weld, remesh and sculpt.
-
-Rust CLI wiring is owned separately and is unchanged in this branch. `src/modeling.rs` still limits the `bk edit` action parser to the Phase 1 actions, so `bk edit inset ...` will be rejected by the CLI parser until that owner adds `inset` to the action allowlist. `bk select` already forwards selection JSON to `scripts/edit.js`, so the material selector becomes available through the existing CLI path after rebuilding; this branch verified both features directly against Baku 0.7.5 to keep ownership boundaries intact.
+`tests/mesh.sh` executes the actions through Baku `script.run` and checks world-metre geometry, topology counts, material/UV preservation, rejections without scene or mesh-data mutation, saved-selection persistence and cycle protection. `tests/edit.sh` covers the Phase 1 edit regressions.
