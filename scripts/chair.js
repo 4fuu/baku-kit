@@ -124,6 +124,7 @@ function bkFace(geo, indices, materialIndex) {
 // Closed rounded box built as a cube grid projected onto the Minkowski sum of
 // an inner box and a sphere (same construction as Baku's cloth studio example).
 function bkAddRoundedBox(geo, hx, hy, hz, radius, seg, materialIndex, deformFn) {
+  const base = geo.vertices.length;
   const r = Math.min(radius, hx, hy, hz);
   const ax = hx - r, ay = hy - r, az = hz - r;
   const points = [];
@@ -132,7 +133,7 @@ function bkAddRoundedBox(geo, hx, hy, hz, radius, seg, materialIndex, deformFn) 
   function vert(i, j, k) {
     const key = i + "," + j + "," + k;
     const hit = lookup.get(key);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) return base + hit;
     const raw = [(2 * i / seg - 1) * hx, (2 * j / seg - 1) * hy, (2 * k / seg - 1) * hz];
     const core = [
       Math.max(-ax, Math.min(ax, raw[0])),
@@ -147,7 +148,7 @@ function bkAddRoundedBox(geo, hx, hy, hz, radius, seg, materialIndex, deformFn) 
     const idx = points.length;
     points.push(p);
     lookup.set(key, idx);
-    return idx;
+    return base + idx;
   }
 
   function quad(a, b, c, d) { bkFace(geo, [a, b, c, d], materialIndex); }
@@ -864,17 +865,18 @@ function bkAddBackrestFrame(geo, bg) {
 
   // Two wishbone arms from the hinge barrel up behind the shell.
   const armEndU = 0.43;
+  const armEmbed = 0.002;
   for (const sx of [-1, 1]) {
     const x0 = sx * 0.23 * bg.halfW;
     const x1 = sx * 0.30 * bg.halfW;
     const z1 = 0.075;
-    const y1 = bg.backY(x1, z1 - bg.zCenter) + 0.011;
+    const y1 = bg.backY(x1, z1 - bg.zCenter) + (0.0115 - 0.0020 / 3) - armEmbed;
     const x2 = sx * 0.37 * bg.halfW;
     const z2 = cradleZ - 0.040;
-    const y2 = bg.backY(x2, z2 - bg.zCenter) + 0.011;
+    const y2 = bg.backY(x2, z2 - bg.zCenter) + (0.0115 - 0.0040 / 3) - armEmbed;
     const x3 = sx * armEndU * bg.halfW;
     const z3 = cradleZ;
-    const y3 = bg.backY(x3, cradleZRel) + 0.0105;
+    const y3 = bg.backY(x3, cradleZRel) + (0.0115 - 0.0020) - armEmbed;
     const controls = [
       [x0, 0.0, 0.0],
       [x1, y1, z1],
@@ -1001,7 +1003,7 @@ function bkBuild(rawParams) {
   const apronCenterZ = (apronTop + apronBottom) / 2;
   const legTopZ = apronBottom + 0.012;
   const hingeY = seatDepth / 2 + 0.004;
-  const hingeZ = H - 0.060;
+  const hingeZ = H - 0.070;
   const angleRad = p.backrest_angle * Math.PI / 180;
   const bg = bkBackrestGeometry(W);
 
@@ -1159,6 +1161,9 @@ function bkBuild(rawParams) {
   // Seat apron/frame.
   const apronGeo = bkNewGeo();
   bkAddRoundedBox(apronGeo, apronWidth / 2, apronDepth / 2, apronThickness / 2, 0.022, 8, 0, (pt) => [pt[0], pt[1], pt[2] + apronCenterZ]);
+  // Rear hinge rail: part of the apron frame; the backrest hinge and arms
+  // overlap this solid rail at every recline angle so the back physically joins the seat.
+  bkAddRoundedBox(apronGeo, 0.085, 0.021, 0.015, 0.010, 6, 0, (pt) => [pt[0], pt[1] + apronDepth / 2 - 0.001, pt[2] + hingeZ]);
   addObject({
     name: NAME.apron,
     meshName: NAME.apron + "_Mesh",
