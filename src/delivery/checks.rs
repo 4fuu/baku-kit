@@ -4082,6 +4082,27 @@ mod tests {
             json!({"role": "material_control", "path": "renders/material-control.png", "sha256": material_a_sha, "bytes": 1004, "format": "PNG", "width": 1024, "height": 1024}),
         ];
         files.push(json!({"role": "evidence", "path": "renders/product-closeup.json", "sha256": evidence_sha, "bytes": 38_946, "format": "JSON"}));
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
+        let camera_location = [0.2 * unit, -0.2 * unit, 0.2 * unit];
+        let camera_matrix = [
+            inv_sqrt2,
+            -inv_sqrt6,
+            unit,
+            camera_location[0],
+            inv_sqrt2,
+            inv_sqrt6,
+            -unit,
+            camera_location[1],
+            0.0,
+            2.0 * inv_sqrt6,
+            unit,
+            camera_location[2],
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ];
         let camera = json!({
             "name": "BK_Studio_Camera",
             "type": "PERSP",
@@ -4096,9 +4117,9 @@ mod tests {
             "shift_y": 0.0,
             "margin_factor": 1.35,
             "target_m": [0.0, 0.0, 0.0],
-            "location_m": [0.2 * unit, -0.2 * unit, 0.2 * unit],
-            "rotation_euler": [0.9553, 0.0, std::f64::consts::FRAC_PI_4],
-            "matrix_world": [1.0, 0.0, 0.0, 0.2 * unit, 0.0, 1.0, 0.0, -0.2 * unit, 0.0, 0.0, 1.0, 0.2 * unit, 0.0, 0.0, 0.0, 1.0],
+            "location_m": camera_location,
+            "rotation_euler": [(2.0_f64).sqrt().atan2(1.0), 0.0, std::f64::consts::FRAC_PI_4],
+            "matrix_world": camera_matrix,
             "distance_m": 0.2,
             "frame_width_m": 0.144,
             "pixels_per_meter": 1024.0 / 0.144,
@@ -4232,7 +4253,11 @@ mod tests {
             "dimensions_m": [0.04, 0.06, 0.08], "center_m": [0.0, 0.0, 0.0], "radius_m": radius,
             "vertices": 24, "triangles": glb_triangles,
             "material_slots": slots, "material_slots_restored": slots,
-            "used_materials": [{"name": "ShellPaint", "opaque": true, "raw_material_index": 0}]
+            "used_materials": [{
+                "name": "ShellPaint", "opaque": true, "material_index": 0,
+                "raw_material_index": 0, "raw_material_name": "ShellPaint",
+                "double_sided": true, "default_surface": false
+            }]
         });
         json!({
             "format": "studio_render",
@@ -4396,6 +4421,38 @@ mod tests {
                     json!([0.0, 0.0, 1.0]);
             },
             |binding: &mut Value| {
+                for index in [0usize, 1, 2, 4, 5, 6, 8, 9, 10] {
+                    binding["outputs"]["render"]["effective_camera"]["matrix_world"][index] =
+                        json!(0.0);
+                }
+            },
+            |binding: &mut Value| {
+                let matrix = binding["outputs"]["render"]["effective_camera"]["matrix_world"]
+                    .as_array_mut()
+                    .unwrap();
+                let angle = 0.4_f64;
+                let (sin, cos) = angle.sin_cos();
+                for row in 0..3 {
+                    let right = matrix[row * 4].as_f64().unwrap();
+                    let up = matrix[row * 4 + 1].as_f64().unwrap();
+                    matrix[row * 4] = json!(cos * right + sin * up);
+                    matrix[row * 4 + 1] = json!(-sin * right + cos * up);
+                }
+            },
+            |binding: &mut Value| {
+                let slots = json!({
+                    "data_materials": ["ShellPaint", "GhostPaint"],
+                    "data_name": "ShellMesh",
+                    "slot_count": 2,
+                    "slots": [
+                        {"index": 0, "link": "DATA", "material": "ShellPaint"},
+                        {"index": 1, "link": "DATA", "material": "GhostPaint"}
+                    ]
+                });
+                binding["outputs"]["render"]["target"]["material_slots"] = slots.clone();
+                binding["outputs"]["render"]["target"]["material_slots_restored"] = slots;
+            },
+            |binding: &mut Value| {
                 binding["outputs"]["render"]["effective_camera"]["direction_source"] =
                     json!([-1.0, 1.0, 1.0]);
             },
@@ -4460,6 +4517,43 @@ mod tests {
                 mutated["outputs"]["render"]
             );
         }
+
+        let mut zeroed_camera = binding.clone();
+        for index in [0usize, 1, 2, 4, 5, 6, 8, 9, 10] {
+            zeroed_camera["outputs"]["render"]["effective_camera"]["matrix_world"][index] =
+                json!(0.0);
+        }
+        assert_product_gate_rejects(&zeroed_camera, &parts, "invalid_render_camera");
+
+        let mut wrong_roll_camera = binding.clone();
+        {
+            let matrix = wrong_roll_camera["outputs"]["render"]["effective_camera"]["matrix_world"]
+                .as_array_mut()
+                .unwrap();
+            let angle = 0.4_f64;
+            let (sin, cos) = angle.sin_cos();
+            for row in 0..3 {
+                let right = matrix[row * 4].as_f64().unwrap();
+                let up = matrix[row * 4 + 1].as_f64().unwrap();
+                matrix[row * 4] = json!(cos * right + sin * up);
+                matrix[row * 4 + 1] = json!(-sin * right + cos * up);
+            }
+        }
+        assert_product_gate_rejects(&wrong_roll_camera, &parts, "invalid_render_camera");
+
+        let mut unreferenced_slot = binding.clone();
+        let two_slots = json!({
+            "data_materials": ["ShellPaint", "GhostPaint"],
+            "data_name": "ShellMesh",
+            "slot_count": 2,
+            "slots": [
+                {"index": 0, "link": "DATA", "material": "ShellPaint"},
+                {"index": 1, "link": "DATA", "material": "GhostPaint"}
+            ]
+        });
+        unreferenced_slot["outputs"]["render"]["target"]["material_slots"] = two_slots.clone();
+        unreferenced_slot["outputs"]["render"]["target"]["material_slots_restored"] = two_slots;
+        assert_product_gate_rejects(&unreferenced_slot, &parts, "invalid_render_target");
 
         let mut wrong_measurement = product_record(&binding, &parts);
         wrong_measurement.measured = Some(json!(6));

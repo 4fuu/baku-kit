@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use super::formats::{GlbMaterialReference, GlbNode};
 use super::profiles::PINNED_BAKU_COMMIT;
 use super::sha256;
 
@@ -95,6 +96,560 @@ pub(super) fn direction_unit() -> [f64; 3] {
         RENDER_DIRECTION_SOURCE[1] * scale,
         RENDER_DIRECTION_SOURCE[2] * scale,
     ]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let length = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / length, v[1] / length, v[2] / length]
+}
+
+fn fixed_camera_axes() -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let view = direction_unit();
+    let forward = [-view[0], -view[1], -view[2]];
+    let right = normalize(cross(forward, [0.0, 0.0, 1.0]));
+    let up = normalize(cross(right, forward));
+    (right, up, view)
+}
+
+fn validate_fixed_camera_pose(
+    matrix: &[f64; 16],
+    location: &[f64; 3],
+    rotation: &[f64; 3],
+    status: &'static str,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return Err(err(
+            status,
+            format!("{label}.matrix_world must contain only finite numbers"),
+        ));
+    }
+    let (right, up, view) = fixed_camera_axes();
+    let expected = [
+        right[0],
+        up[0],
+        view[0],
+        location[0],
+        right[1],
+        up[1],
+        view[1],
+        location[1],
+        right[2],
+        up[2],
+        view[2],
+        location[2],
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
+    for index in [0usize, 1, 2, 4, 5, 6, 8, 9, 10] {
+        if !close(matrix[index], expected[index], 1e-5) {
+            return Err(err(
+                status,
+                format!(
+                    "{label}.matrix_world basis or roll differs from the fixed isometric camera convention"
+                ),
+            ));
+        }
+    }
+    for index in [3usize, 7, 11] {
+        if !close(matrix[index], location[index / 4], 1e-4) {
+            return Err(err(
+                status,
+                format!("{label}.matrix_world translation does not match its camera location"),
+            ));
+        }
+    }
+    for index in [12usize, 13, 14, 15] {
+        if !close(matrix[index], expected[index], 1e-9) {
+            return Err(err(
+                status,
+                format!("{label}.matrix_world homogeneous row must be [0, 0, 0, 1]"),
+            ));
+        }
+    }
+    let expected_rotation = [
+        (2.0_f64).sqrt().atan2(1.0),
+        0.0,
+        std::f64::consts::FRAC_PI_4,
+    ];
+    if (0..3).any(|axis| !close(rotation[axis], expected_rotation[axis], 1e-4)) {
+        return Err(err(
+            status,
+            format!("{label}.rotation_euler differs from the fixed isometric camera orientation"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedMaterialSlot {
+    slot_index: u64,
+    material_index: Option<u64>,
+    material_name: Option<String>,
+    double_sided: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedUsedMaterial {
+    slot_index: u64,
+    material_index: Option<u64>,
+    material_name: Option<String>,
+    double_sided: bool,
+}
+
+fn expected_material_slots(references: &[GlbMaterialReference]) -> Vec<ExpectedMaterialSlot> {
+    if !references
+        .iter()
+        .any(|reference| reference.material_index.is_some())
+    {
+        return Vec::new();
+    }
+    let mut slots: Vec<ExpectedMaterialSlot> = Vec::new();
+    for reference in references {
+        if !slots
+            .iter()
+            .any(|slot| slot.material_index == reference.material_index)
+        {
+            slots.push(ExpectedMaterialSlot {
+                slot_index: slots.len() as u64,
+                material_index: reference.material_index,
+                material_name: reference.material_name.clone(),
+                double_sided: reference.double_sided,
+            });
+        }
+    }
+    slots
+}
+
+fn expected_used_materials(slots: &[ExpectedMaterialSlot]) -> Vec<ExpectedUsedMaterial> {
+    if slots.is_empty() {
+        return vec![ExpectedUsedMaterial {
+            slot_index: 0,
+            material_index: None,
+            material_name: None,
+            double_sided: false,
+        }];
+    }
+    slots
+        .iter()
+        .map(|slot| ExpectedUsedMaterial {
+            slot_index: slot.slot_index,
+            material_index: slot.material_index,
+            material_name: slot.material_name.clone(),
+            double_sided: slot.double_sided,
+        })
+        .collect()
+}
+
+fn validate_material_slots_value(
+    value: &Value,
+    expected: &[ExpectedMaterialSlot],
+    status: &'static str,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    let slots = object(value, status, label)?;
+    exact_keys(
+        slots,
+        &["data_materials", "data_name", "slot_count", "slots"],
+        status,
+        label,
+    )?;
+    let _ = text(slots, "data_name", status, label)?;
+    let slot_count = uint(slots, "slot_count", status, label)?;
+    let data_materials = array(slots, "data_materials", status, label)?;
+    let slot_values = array(slots, "slots", status, label)?;
+    if slot_count != expected.len() as u64
+        || slot_values.len() != expected.len()
+        || data_materials.len() != expected.len()
+    {
+        return Err(err(
+            status,
+            format!(
+                "{label} does not match the actual final GLB target primitive material references"
+            ),
+        ));
+    }
+    for (index, expected_slot) in expected.iter().enumerate() {
+        let slot = object(
+            &slot_values[index],
+            status,
+            &format!("{label}.slots[{index}]"),
+        )?;
+        exact_keys(
+            slot,
+            &["index", "link", "material"],
+            status,
+            &format!("{label}.slots[{index}]"),
+        )?;
+        if uint(slot, "index", status, &format!("{label}.slots[{index}]"))?
+            != expected_slot.slot_index
+            || text(slot, "link", status, &format!("{label}.slots[{index}]"))? != "DATA"
+        {
+            return Err(err(
+                status,
+                format!("{label}.slots[{index}] index or link is inconsistent with raw GLB slots"),
+            ));
+        }
+        let material = field(slot, "material", status, &format!("{label}.slots[{index}]"))?;
+        let data_material = &data_materials[index];
+        if material != data_material {
+            return Err(err(
+                status,
+                format!("{label}.slots[{index}] material differs from data_materials"),
+            ));
+        }
+        match &expected_slot.material_name {
+            Some(name) => {
+                if material.as_str() != Some(name.as_str()) {
+                    return Err(err(
+                        status,
+                        format!(
+                            "{label}.slots[{index}] material name differs from the final GLB primitive reference"
+                        ),
+                    ));
+                }
+            }
+            None => {
+                if !material.is_null()
+                    && material.as_str().is_none_or(|name| name.trim().is_empty())
+                {
+                    return Err(err(
+                        status,
+                        format!(
+                            "{label}.slots[{index}] unnamed raw material has an invalid slot name"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_used_material_entry(
+    used: &Map<String, Value>,
+    expected: &ExpectedUsedMaterial,
+    status: &'static str,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    boolean(used, "opaque", true, status, label)?;
+    if uint(used, "material_index", status, label)? != expected.slot_index {
+        return Err(err(
+            status,
+            format!("{label}.material_index does not match the final GLB primitive slot"),
+        ));
+    }
+    let raw_index = field(used, "raw_material_index", status, label)?;
+    match expected.material_index {
+        Some(index) => {
+            if raw_index.as_u64() != Some(index) {
+                return Err(err(
+                    status,
+                    format!(
+                        "{label}.raw_material_index does not match the final GLB target primitive reference"
+                    ),
+                ));
+            }
+        }
+        None => {
+            if !raw_index.is_null() {
+                return Err(err(
+                    status,
+                    format!("{label}.raw_material_index must be null for the default surface"),
+                ));
+            }
+        }
+    }
+    let raw_name = field(used, "raw_material_name", status, label)?;
+    let name = field(used, "name", status, label)?;
+    match &expected.material_name {
+        Some(expected_name) => {
+            if raw_name.as_str() != Some(expected_name.as_str())
+                || name.as_str() != Some(expected_name.as_str())
+            {
+                return Err(err(
+                    status,
+                    format!(
+                        "{label} material name does not match the final GLB target primitive reference"
+                    ),
+                ));
+            }
+        }
+        None => {
+            if !raw_name.is_null()
+                || (!name.is_null() && name.as_str().is_none_or(|text| text.trim().is_empty()))
+            {
+                return Err(err(
+                    status,
+                    format!("{label} has an invalid name for an unnamed raw material"),
+                ));
+            }
+        }
+    }
+    if used.get("double_sided").and_then(Value::as_bool) != Some(expected.double_sided) {
+        return Err(err(
+            status,
+            format!("{label}.double_sided does not match the final GLB target primitive reference"),
+        ));
+    }
+    if used.get("default_surface").and_then(Value::as_bool)
+        != Some(expected.material_index.is_none())
+    {
+        return Err(err(
+            status,
+            format!(
+                "{label}.default_surface does not match the final GLB target primitive reference"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_normalized_target_materials(
+    target: &Map<String, Value>,
+    status: &'static str,
+) -> Result<(), (&'static str, String)> {
+    let slots = field(target, "material_slots", status, "target")?;
+    let slots = object(slots, status, "target.material_slots")?;
+    exact_keys(
+        slots,
+        &["data_materials", "data_name", "slot_count", "slots"],
+        status,
+        "target.material_slots",
+    )?;
+    let _ = text(slots, "data_name", status, "target.material_slots")?;
+    let slot_count = uint(slots, "slot_count", status, "target.material_slots")?;
+    let data_materials = array(slots, "data_materials", status, "target.material_slots")?;
+    let slot_values = array(slots, "slots", status, "target.material_slots")?;
+    if slot_count != slot_values.len() as u64 || data_materials.len() != slot_values.len() {
+        return Err(err(
+            status,
+            "target.material_slots slot_count, slots and data_materials disagree",
+        ));
+    }
+    let mut slot_names: Vec<Option<String>> = Vec::new();
+    for (index, value) in slot_values.iter().enumerate() {
+        let label = format!("target.material_slots.slots[{index}]");
+        let slot = object(value, status, &label)?;
+        exact_keys(slot, &["index", "link", "material"], status, &label)?;
+        if uint(slot, "index", status, &label)? != index as u64
+            || text(slot, "link", status, &label)? != "DATA"
+        {
+            return Err(err(
+                status,
+                format!("{label} must be a sequential DATA slot"),
+            ));
+        }
+        let material = field(slot, "material", status, &label)?;
+        if material != &data_materials[index] {
+            return Err(err(
+                status,
+                format!("{label}.material differs from data_materials"),
+            ));
+        }
+        let name = match material {
+            Value::Null => None,
+            Value::String(name) if !name.trim().is_empty() => Some(name.clone()),
+            _ => {
+                return Err(err(
+                    status,
+                    format!("{label}.material must be null or a non-empty name"),
+                ))
+            }
+        };
+        slot_names.push(name);
+    }
+    let used = array(target, "used_materials", status, "target")?;
+    if slot_count == 0 {
+        if !used.is_empty() {
+            return Err(err(
+                status,
+                "target.used_materials must be empty when the target has no material slots",
+            ));
+        }
+        return Ok(());
+    }
+    if used.len() != slot_values.len() {
+        return Err(err(
+            status,
+            "target.used_materials must cover every target material slot exactly once",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (position, value) in used.iter().enumerate() {
+        let label = format!("target.used_materials[{position}]");
+        let used = object(value, status, &label)?;
+        boolean(used, "opaque", true, status, &label)?;
+        let slot_index = uint(used, "material_index", status, &label)? as usize;
+        if slot_index >= slot_values.len() || !seen.insert(slot_index) {
+            return Err(err(
+                status,
+                format!("{label}.material_index is invalid or duplicated"),
+            ));
+        }
+        let slot_name = &slot_names[slot_index];
+        let name = field(used, "name", status, &label)?;
+        if let Some(expected_name) = slot_name {
+            if name.as_str() != Some(expected_name.as_str()) {
+                return Err(err(
+                    status,
+                    format!("{label}.name differs from target material slot {slot_index}"),
+                ));
+            }
+        } else if !name.is_null() && name.as_str().is_none_or(|name| name.trim().is_empty()) {
+            return Err(err(
+                status,
+                format!("{label}.name is invalid for material slot {slot_index}"),
+            ));
+        }
+        let raw_index = field(used, "raw_material_index", status, &label)?;
+        let raw_name = field(used, "raw_material_name", status, &label)?;
+        match raw_index {
+            Value::Null => {
+                if !raw_name.is_null()
+                    || used.get("default_surface").and_then(Value::as_bool) != Some(true)
+                {
+                    return Err(err(
+                        status,
+                        format!("{label} default surface fields are inconsistent"),
+                    ));
+                }
+            }
+            Value::Number(_) => {
+                if raw_index.as_u64().is_none()
+                    || used.get("default_surface").and_then(Value::as_bool) != Some(false)
+                {
+                    return Err(err(
+                        status,
+                        format!("{label}.raw_material_index or default_surface is invalid"),
+                    ));
+                }
+                if let Some(expected_name) = slot_name {
+                    if !raw_name.is_null() && raw_name.as_str() != Some(expected_name.as_str()) {
+                        return Err(err(
+                            status,
+                            format!("{label}.raw_material_name differs from target material slot"),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(err(
+                    status,
+                    format!("{label}.raw_material_index must be an integer or null"),
+                ))
+            }
+        }
+        if field(used, "double_sided", status, &label)?
+            .as_bool()
+            .is_none()
+        {
+            return Err(err(status, format!("{label}.double_sided must be boolean")));
+        }
+    }
+    if seen.len() != slot_values.len() {
+        return Err(err(
+            status,
+            "target.used_materials does not cover every material slot",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_target_materials_against_glb(
+    target: &Map<String, Value>,
+    opacity: &Map<String, Value>,
+    node: &GlbNode,
+    target_id: &str,
+    target_status: &'static str,
+    opacity_status: &'static str,
+) -> Result<(), (&'static str, String)> {
+    if node.material_references.is_empty()
+        || node
+            .material_references
+            .iter()
+            .map(|reference| reference.triangles)
+            .sum::<u64>()
+            != node.triangles
+    {
+        return Err(err(
+            target_status,
+            "Final staged GLB target node primitive material references are incomplete",
+        ));
+    }
+    let expected_slots = expected_material_slots(&node.material_references);
+    let expected_used = expected_used_materials(&expected_slots);
+    let slots = field(target, "material_slots", target_status, "target")?;
+    validate_material_slots_value(
+        slots,
+        &expected_slots,
+        target_status,
+        "target.material_slots",
+    )?;
+    let slots_restored = field(target, "material_slots_restored", target_status, "target")?;
+    validate_material_slots_value(
+        slots_restored,
+        &expected_slots,
+        target_status,
+        "target.material_slots_restored",
+    )?;
+    let used = array(target, "used_materials", target_status, "target")?;
+    if used.len() != expected_used.len() {
+        return Err(err(
+            target_status,
+            "target.used_materials does not match the final GLB target primitive references",
+        ));
+    }
+    for (index, expected) in expected_used.iter().enumerate() {
+        let label = format!("target.used_materials[{index}]");
+        let entry = object(&used[index], target_status, &label)?;
+        validate_used_material_entry(entry, expected, target_status, &label)?;
+    }
+    let opacity_used = array(opacity, "target_used_materials", opacity_status, "opacity")?;
+    if opacity_used != used {
+        return Err(err(
+            opacity_status,
+            "opacity.target_used_materials does not match target.used_materials",
+        ));
+    }
+    let visible = array(opacity, "visible_materials", opacity_status, "opacity")?;
+    let mut target_visible: Vec<(Option<u64>, &Map<String, Value>)> = Vec::new();
+    for (index, entry) in visible.iter().enumerate() {
+        let label = format!("opacity.visible_materials[{index}]");
+        let entry = object(entry, opacity_status, &label)?;
+        if entry.get("object_id").and_then(Value::as_str) == Some(target_id) {
+            let material_index = entry.get("material_index").and_then(Value::as_u64);
+            target_visible.push((material_index, entry));
+        }
+    }
+    if target_visible.len() != expected_used.len() {
+        return Err(err(
+            opacity_status,
+            "opacity.visible_materials target record count does not match the final GLB target primitive references",
+        ));
+    }
+    for (index, expected) in expected_used.iter().enumerate() {
+        let (material_index, entry) = target_visible[index];
+        let label = format!("opacity.visible_materials[target:{index}]");
+        if material_index != Some(expected.slot_index) {
+            return Err(err(
+                opacity_status,
+                format!("{label}.material_index does not match the final GLB primitive slot"),
+            ));
+        }
+        validate_used_material_entry(entry, expected, opacity_status, &label)?;
+    }
+    Ok(())
 }
 
 fn err(status: &'static str, message: impl Into<String>) -> (&'static str, String) {
@@ -366,6 +921,21 @@ fn compute_binding(
             "Final staged GLB changed before product rendering verification",
         ));
     }
+    let glb = super::formats::parse_glb(&glb_path).map_err(|error| {
+        err(
+            "invalid_render_target",
+            format!(
+                "Final staged GLB could not be parsed for product render material binding: {}",
+                error.message
+            ),
+        )
+    })?;
+    if glb.bytes != glb_bytes || glb.triangles != glb_triangles {
+        return Err(err(
+            "invalid_render_target",
+            "Final staged GLB parsed bytes or triangles differ from the render input binding",
+        ));
+    }
 
     let evidence_abs = staging.join(RENDER_EVIDENCE_PATH);
     let evidence_meta = fs::symlink_metadata(&evidence_abs).map_err(|error| {
@@ -473,6 +1043,26 @@ fn compute_binding(
             "Studio target triangle count does not match the final GLB",
         ));
     }
+    let mut actual_target_nodes = glb
+        .nodes
+        .iter()
+        .filter(|node| node.id.as_ref().and_then(Value::as_str) == Some(target_id.as_str()));
+    let actual_target_node = actual_target_nodes.next().ok_or_else(|| {
+        err(
+            TARGET,
+            format!("Final staged GLB has no target part id '{target_id}'"),
+        )
+    })?;
+    if actual_target_nodes.next().is_some()
+        || !actual_target_node.has_mesh
+        || actual_target_node.name != target_name
+        || actual_target_node.triangles != target_triangles
+    {
+        return Err(err(
+            TARGET,
+            "Final staged GLB target node identity, mesh state or triangles differ from Studio target",
+        ));
+    }
     let bounds = child(target, "bounds_m", TARGET, "target")?;
     let min = numbers3(
         field(bounds, "min", TARGET, "target.bounds_m")?,
@@ -528,16 +1118,6 @@ fn compute_binding(
         ));
     }
     let used_materials = array(target, "used_materials", TARGET, "target")?;
-    for used in used_materials {
-        let used = object(used, TARGET, "target.used_materials[]")?;
-        boolean(used, "opaque", true, TARGET, "target.used_materials[]")?;
-        uint(
-            used,
-            "raw_material_index",
-            TARGET,
-            "target.used_materials[]",
-        )?;
-    }
 
     // Reopened GLB inspection proves one unique MESH target with matching triangles.
     let reopen = child(evidence, "reopen", EVIDENCE, "evidence")?;
@@ -657,6 +1237,14 @@ fn compute_binding(
             "evidence.opacity.visible_materials[]",
         )?;
     }
+    validate_target_materials_against_glb(
+        target,
+        opacity,
+        actual_target_node,
+        target_id.as_str(),
+        TARGET,
+        MATERIAL,
+    )?;
     let culling = child(evidence, "culling", EVIDENCE, "evidence")?;
     if text(culling, "policy", "wrong_render_checks", "evidence.culling")?
         != "raw_primitive_double_sided_default_false"
@@ -1003,21 +1591,13 @@ fn compute_binding(
             .filter(|value| value.is_finite())
             .ok_or_else(|| err(CAMERA, "Studio camera matrix contains a non-finite value"))?;
     }
-    for index in [3usize, 7, 11] {
-        let axis = index / 4;
-        if !close(matrix_values[index], cam_location[axis], 1e-4) {
-            return Err(err(
-                CAMERA,
-                "Studio camera matrix translation does not match its effective location",
-            ));
-        }
-    }
-    if !close(matrix_values[15], 1.0, 1e-9) {
-        return Err(err(
-            CAMERA,
-            "Studio camera matrix has an invalid homogeneous row",
-        ));
-    }
+    validate_fixed_camera_pose(
+        &matrix_values,
+        &cam_location,
+        &cam_rotation,
+        CAMERA,
+        "Studio locked camera",
+    )?;
     let locked_lights = array(
         locked_params,
         "lights",
@@ -2716,7 +3296,7 @@ pub(super) fn validate_render_output(
         CAMERA,
         "effective_camera.location_m",
     )?;
-    let _rotation = numbers3(
+    let rotation = numbers3(
         field(camera, "rotation_euler", CAMERA, "effective_camera")?,
         CAMERA,
         "effective_camera.rotation_euler",
@@ -2763,21 +3343,17 @@ pub(super) fn validate_render_output(
             "effective camera matrix_world must be 16 finite numbers",
         ));
     }
-    for index in [3usize, 7, 11] {
-        let value = matrix[index].as_f64().unwrap_or(f64::NAN);
-        if !close(value, cam_location[index / 4], 1e-4) {
-            return Err(err(
-                CAMERA,
-                "effective camera matrix translation differs from its location",
-            ));
-        }
+    let mut matrix_values = [0.0f64; 16];
+    for (index, value) in matrix.iter().enumerate() {
+        matrix_values[index] = value.as_f64().unwrap_or(f64::NAN);
     }
-    if !close(matrix[15].as_f64().unwrap_or(f64::NAN), 1.0, 1e-9) {
-        return Err(err(
-            CAMERA,
-            "effective camera matrix homogeneous row is invalid",
-        ));
-    }
+    validate_fixed_camera_pose(
+        &matrix_values,
+        &cam_location,
+        &rotation,
+        CAMERA,
+        "effective_camera",
+    )?;
 
     let target = child(out, "target", TARGET, "render output")?;
     exact_keys(
@@ -2866,11 +3442,7 @@ pub(super) fn validate_render_output(
             "render output target material slots were not restored",
         ));
     }
-    let used_materials = array(target, "used_materials", TARGET, "target")?;
-    for used in used_materials {
-        let used = object(used, TARGET, "target.used_materials[]")?;
-        boolean(used, "opaque", true, TARGET, "target.used_materials[]")?;
-    }
+    validate_normalized_target_materials(target, TARGET)?;
 
     let checks = child(out, "checks", CHECKS, "render output")?;
     exact_keys(
@@ -3429,4 +4001,273 @@ pub(super) fn validate_render_transform(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn real_camera() -> ([f64; 16], [f64; 3], [f64; 3]) {
+        let location = [
+            0.126_592_235_334_053_17,
+            -0.096_592_236_004_605_44,
+            0.156_592_234_663_500_92,
+        ];
+        let matrix = [
+            0.707_106_769_084_930_4,
+            -0.408_248_275_518_417_36,
+            0.577_350_318_431_854_2,
+            0.126_592_233_777_046_2,
+            0.707_106_769_084_930_4,
+            0.408_248_245_716_094_97,
+            -0.577_350_258_827_209_5,
+            -0.096_592_232_584_953_31,
+            0.0,
+            0.816_496_610_641_479_5,
+            0.577_350_258_827_209_5,
+            0.156_592_234_969_139_1,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ];
+        let rotation = [0.955_316_662_788_391_1, 0.0, 0.785_398_185_253_143_3];
+        (matrix, location, rotation)
+    }
+
+    #[test]
+    fn fixed_camera_pose_requires_basis_direction_roll_and_homogeneous_row() {
+        let (matrix, location, rotation) = real_camera();
+        assert!(validate_fixed_camera_pose(
+            &matrix,
+            &location,
+            &rotation,
+            "invalid_render_camera",
+            "camera"
+        )
+        .is_ok());
+
+        let mut zeroed = matrix;
+        for index in [0usize, 1, 2, 4, 5, 6, 8, 9, 10] {
+            zeroed[index] = 0.0;
+        }
+        let error = validate_fixed_camera_pose(
+            &zeroed,
+            &location,
+            &rotation,
+            "invalid_render_camera",
+            "camera",
+        )
+        .expect_err("a singular zeroed rotation must be rejected");
+        assert_eq!(error.0, "invalid_render_camera");
+        assert!(error.1.contains("basis or roll"), "{}", error.1);
+
+        let (right, up, view) = fixed_camera_axes();
+        let angle = 0.35_f64;
+        let (sin, cos) = angle.sin_cos();
+        let rolled_right = [
+            cos * right[0] + sin * up[0],
+            cos * right[1] + sin * up[1],
+            cos * right[2] + sin * up[2],
+        ];
+        let rolled_up = [
+            -sin * right[0] + cos * up[0],
+            -sin * right[1] + cos * up[1],
+            -sin * right[2] + cos * up[2],
+        ];
+        let mut wrong_roll = matrix;
+        for row in 0..3 {
+            wrong_roll[row * 4] = rolled_right[row];
+            wrong_roll[row * 4 + 1] = rolled_up[row];
+            wrong_roll[row * 4 + 2] = view[row];
+        }
+        let error = validate_fixed_camera_pose(
+            &wrong_roll,
+            &location,
+            &rotation,
+            "invalid_render_camera",
+            "camera",
+        )
+        .expect_err("an orthonormal but wrongly rolled camera basis must be rejected");
+        assert_eq!(error.0, "invalid_render_camera");
+        assert!(error.1.contains("basis or roll"), "{}", error.1);
+
+        let mut wrong_row = matrix;
+        wrong_row[12] = 0.5;
+        let error = validate_fixed_camera_pose(
+            &wrong_row,
+            &location,
+            &rotation,
+            "invalid_render_camera",
+            "camera",
+        )
+        .expect_err("a non-canonical homogeneous row must be rejected");
+        assert!(error.1.contains("homogeneous row"), "{}", error.1);
+
+        let mut wrong_rotation = rotation;
+        wrong_rotation[0] += 0.1;
+        let error = validate_fixed_camera_pose(
+            &matrix,
+            &location,
+            &wrong_rotation,
+            "invalid_render_camera",
+            "camera",
+        )
+        .expect_err("a rotation_euler that disagrees with the fixed pose must be rejected");
+        assert!(error.1.contains("rotation_euler"), "{}", error.1);
+    }
+
+    fn used_entry(slot: u64, raw: Option<u64>, name: Option<&str>, double_sided: bool) -> Value {
+        json!({
+            "material_index": slot,
+            "raw_material_index": raw,
+            "raw_material_name": name,
+            "name": name,
+            "double_sided": double_sided,
+            "default_surface": raw.is_none(),
+            "opaque": true
+        })
+    }
+
+    fn material_target() -> Value {
+        json!({
+            "material_slots": {
+                "data_materials": ["ShellPaint"],
+                "data_name": "ShellMesh",
+                "slot_count": 1,
+                "slots": [{"index": 0, "link": "DATA", "material": "ShellPaint"}]
+            },
+            "material_slots_restored": {
+                "data_materials": ["ShellPaint"],
+                "data_name": "ShellMesh",
+                "slot_count": 1,
+                "slots": [{"index": 0, "link": "DATA", "material": "ShellPaint"}]
+            },
+            "used_materials": [used_entry(0, Some(0), Some("ShellPaint"), true)]
+        })
+    }
+
+    fn material_opacity(target: &Value) -> Value {
+        let mut visible = used_entry(0, Some(0), Some("ShellPaint"), true);
+        visible["object"] = json!("Shell");
+        visible["object_id"] = json!("shell");
+        json!({
+            "policy": "opaque_only",
+            "target_used_materials": target["used_materials"].clone(),
+            "visible_materials": [visible]
+        })
+    }
+
+    fn material_node() -> GlbNode {
+        GlbNode {
+            name: "Shell".into(),
+            id: Some(Value::String("shell".into())),
+            label: Some("Shell".into()),
+            parent: Some("asset-root".into()),
+            has_mesh: true,
+            mesh: Some(0),
+            triangles: 12,
+            material_references: vec![GlbMaterialReference {
+                primitive: 0,
+                material_index: Some(0),
+                material_name: Some("ShellPaint".into()),
+                double_sided: true,
+                triangles: 12,
+            }],
+        }
+    }
+
+    #[test]
+    fn target_material_binding_matches_actual_glb_primitive_references() {
+        let target = material_target();
+        let opacity = material_opacity(&target);
+        let node = material_node();
+        let target_map = target.as_object().unwrap();
+        let opacity_map = opacity.as_object().unwrap();
+        assert!(validate_target_materials_against_glb(
+            target_map,
+            opacity_map,
+            &node,
+            "shell",
+            "invalid_render_target",
+            "invalid_render_material"
+        )
+        .is_ok());
+
+        // Synchronized raw_material_index=99 across target and both opacity lists.
+        let mut bad_index_target = target.clone();
+        bad_index_target["used_materials"][0]["raw_material_index"] = json!(99);
+        let mut bad_index_opacity = opacity.clone();
+        bad_index_opacity["target_used_materials"][0]["raw_material_index"] = json!(99);
+        bad_index_opacity["visible_materials"][0]["raw_material_index"] = json!(99);
+        let error = validate_target_materials_against_glb(
+            bad_index_target.as_object().unwrap(),
+            bad_index_opacity.as_object().unwrap(),
+            &node,
+            "shell",
+            "invalid_render_target",
+            "invalid_render_material",
+        )
+        .expect_err("synchronized nonexistent material index must be rejected");
+        assert!(
+            error.1.contains("raw_material_index"),
+            "unexpected error: {error:?}"
+        );
+
+        // A slot that exists only in self-reported records is not referenced by the GLB primitive.
+        let mut unused_slot_target = target.clone();
+        unused_slot_target["material_slots"] = json!({
+            "data_materials": ["ShellPaint", "GhostPaint"],
+            "data_name": "ShellMesh",
+            "slot_count": 2,
+            "slots": [
+                {"index": 0, "link": "DATA", "material": "ShellPaint"},
+                {"index": 1, "link": "DATA", "material": "GhostPaint"}
+            ]
+        });
+        unused_slot_target["material_slots_restored"] =
+            unused_slot_target["material_slots"].clone();
+        unused_slot_target["used_materials"]
+            .as_array_mut()
+            .unwrap()
+            .push(used_entry(1, Some(1), Some("GhostPaint"), true));
+        let mut unused_slot_opacity = opacity.clone();
+        unused_slot_opacity["target_used_materials"] = unused_slot_target["used_materials"].clone();
+        let mut ghost_visible = used_entry(1, Some(1), Some("GhostPaint"), true);
+        ghost_visible["object"] = json!("Shell");
+        ghost_visible["object_id"] = json!("shell");
+        unused_slot_opacity["visible_materials"]
+            .as_array_mut()
+            .unwrap()
+            .push(ghost_visible);
+        let error = validate_target_materials_against_glb(
+            unused_slot_target.as_object().unwrap(),
+            unused_slot_opacity.as_object().unwrap(),
+            &node,
+            "shell",
+            "invalid_render_target",
+            "invalid_render_material",
+        )
+        .expect_err("an unreferenced extra material slot must be rejected");
+        assert!(
+            error.1.contains("actual final GLB target primitive"),
+            "unexpected error: {error:?}"
+        );
+
+        // Each of the three records can be synchronized to a wrong raw material name.
+        let mut bad_name_target = target.clone();
+        bad_name_target["used_materials"][0]["raw_material_name"] = json!("FakePaint");
+        let mut bad_name_opacity = opacity.clone();
+        bad_name_opacity["target_used_materials"][0]["raw_material_name"] = json!("FakePaint");
+        bad_name_opacity["visible_materials"][0]["raw_material_name"] = json!("FakePaint");
+        assert!(validate_target_materials_against_glb(
+            bad_name_target.as_object().unwrap(),
+            bad_name_opacity.as_object().unwrap(),
+            &node,
+            "shell",
+            "invalid_render_target",
+            "invalid_render_material",
+        )
+        .is_err());
+    }
 }

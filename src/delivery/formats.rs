@@ -83,6 +83,15 @@ pub struct GlbMaterial {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct GlbMaterialReference {
+    pub primitive: usize,
+    pub material_index: Option<u64>,
+    pub material_name: Option<String>,
+    pub double_sided: bool,
+    pub triangles: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GlbNode {
     pub name: String,
     pub id: Option<Value>,
@@ -91,6 +100,8 @@ pub struct GlbNode {
     pub has_mesh: bool,
     pub mesh: Option<usize>,
     pub triangles: u64,
+    #[serde(skip)]
+    pub material_references: Vec<GlbMaterialReference>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +214,7 @@ impl NodeWalker<'_> {
             has_mesh: mesh_index.is_some(),
             mesh: mesh_index,
             triangles: 0,
+            material_references: Vec::new(),
         });
         let parent_name = Some(name.as_str());
         if let Some(mesh_index) = mesh_index {
@@ -215,6 +227,12 @@ impl NodeWalker<'_> {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let raw_materials = doc
+                .get("materials")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut material_references = Vec::new();
             for (primitive_index, primitive) in primitives.iter().enumerate() {
                 let mode = primitive.get("mode").and_then(Value::as_u64).unwrap_or(4);
                 if mode != 4 {
@@ -248,10 +266,56 @@ impl NodeWalker<'_> {
                     )));
                 }
                 let triangles = (indices / 3) as u64;
+                let material_index = match primitive.get("material") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        parse_glb_fail(format!(
+                            "mesh {mesh_index} primitive {primitive_index} has invalid material index {value}"
+                        ))
+                    })?),
+                };
+                let (material_name, double_sided) = if let Some(index) = material_index {
+                    let material = raw_materials.get(index as usize).ok_or_else(|| {
+                        parse_glb_fail(format!(
+                            "mesh {mesh_index} primitive {primitive_index} references missing material {index}"
+                        ))
+                    })?;
+                    if !material.is_object() {
+                        return Err(parse_glb_fail(format!(
+                            "material {index} referenced by mesh {mesh_index} primitive {primitive_index} is not an object"
+                        )));
+                    }
+                    let name = material
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let double_sided = match material.get("doubleSided") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(value)) => *value,
+                        Some(_) => {
+                            return Err(parse_glb_fail(format!(
+                                "material {index} doubleSided must be a boolean"
+                            )))
+                        }
+                    };
+                    (name, double_sided)
+                } else {
+                    (None, false)
+                };
+                material_references.push(GlbMaterialReference {
+                    primitive: primitive_index,
+                    material_index,
+                    material_name,
+                    double_sided,
+                    triangles,
+                });
                 self.triangles += triangles;
                 if let Some(node) = self.nodes_out.last_mut() {
                     node.triangles += triangles;
                 }
+            }
+            if let Some(node) = self.nodes_out.last_mut() {
+                node.material_references = material_references;
             }
         }
         for child in node
@@ -1475,7 +1539,7 @@ mod tests {
                 {"buffer": 0, "byteOffset": png_offset, "byteLength": png.len()}
             ],
             "buffers": [{"byteLength": bin.len()}],
-            "materials": [{"name": "Mat", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "materials": [{"name": "Mat", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}, {"name": "Unused"}],
             "textures": [{"source": 0}],
             "images": [{"name": "tex", "mimeType": "image/png", "bufferView": 1}]
         });
@@ -1504,6 +1568,19 @@ mod tests {
         assert_eq!(report.node_ids, vec![Value::String("part".into())]);
         assert_eq!(report.materials[0].name, "Mat");
         assert!(report.materials[0].textures[0].image_sha256.is_some());
+        assert_eq!(report.nodes[0].material_references.len(), 1);
+        assert_eq!(
+            report.nodes[0].material_references[0].material_index,
+            Some(0)
+        );
+        assert_eq!(
+            report.nodes[0].material_references[0]
+                .material_name
+                .as_deref(),
+            Some("Mat")
+        );
+        assert_eq!(report.nodes[0].material_references[0].triangles, 1);
+        assert!(!report.nodes[0].material_references[0].double_sided);
         assert_eq!(report.images[0].width, Some(2));
         assert_eq!(report.images[0].height, Some(3));
         assert_eq!(report.max_texture_edge_px(), Some(3));
