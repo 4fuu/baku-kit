@@ -2313,6 +2313,29 @@ fn cli_help_lists_phase_two_selection_and_edit_actions() {
             pattern_help.stdout
         );
     }
+    let parts_help = run_bk(home, &["parts", "--help"], None, &[]);
+    assert_eq!(parts_help.code, 0, "stderr={}", parts_help.stderr);
+    for value in [
+        "duplicate",
+        "instance",
+        "split",
+        "merge",
+        "replace",
+        "library",
+        "list",
+        "hinge",
+        "handle",
+        "gear",
+        "screw",
+        "cable",
+        "railing",
+    ] {
+        assert!(
+            parts_help.stdout.contains(value),
+            "parts help missing {value}: {}",
+            parts_help.stdout
+        );
+    }
     let picking_help = run_bk(home, &["picking", "--help"], None, &[]);
     assert_eq!(picking_help.code, 0, "stderr={}", picking_help.stderr);
     for value in ["preview", "pick", "box", "selection"] {
@@ -2320,6 +2343,24 @@ fn cli_help_lists_phase_two_selection_and_edit_actions() {
             picking_help.stdout.contains(value),
             "picking help missing {value}: {}",
             picking_help.stdout
+        );
+    }
+    let codegen_help = run_bk(home, &["codegen", "--help"], None, &[]);
+    assert_eq!(codegen_help.code, 0, "stderr={}", codegen_help.stderr);
+    for value in ["--out", "--force"] {
+        assert!(
+            codegen_help.stdout.contains(value),
+            "codegen help missing {value}: {}",
+            codegen_help.stdout
+        );
+    }
+    let run_help = run_bk(home, &["run", "--help"], None, &[]);
+    assert_eq!(run_help.code, 0, "stderr={}", run_help.stderr);
+    for value in ["--set", "Psychoscript", "Parameter"] {
+        assert!(
+            run_help.stdout.contains(value),
+            "run help missing {value}: {}",
+            run_help.stdout
         );
     }
 }
@@ -3056,6 +3097,1271 @@ esac
     );
     assert_eq!(after["data"]["sequence"], 4);
     assert_eq!(fs::read_to_string(&log).unwrap(), log_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn parts_library_list_is_read_only_and_writes_use_transactions() {
+    let temp = TempDir::new("parts-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let parts_log = temp.path().join("parts.log");
+    let snapshot_log = temp.path().join("snapshot.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    if [ -n "${FAKE_SNAPSHOT_LOG:-}" ]; then printf 'save\n' >> "$FAKE_SNAPSHOT_LOG"; fi
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"params":'*)
+        if [ -n "${FAKE_PARTS_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_PARTS_LOG"; fi
+        case "$body" in
+          *'"op":"library"'*'"part":"list"'*)
+            printf '%s\n' '{"result":{"ok":true,"op":"library","read_only":true,"changed":false,"part":null,"result":{"components":["cable","gear","handle","hinge","railing","screw"]}}}'
+            ;;
+          *)
+            if [ "${FAKE_PARTS_MODE:-ok}" = "reject" ]; then
+              printf '%s\n' '{"result":{"ok":false,"op":"duplicate","read_only":false,"changed":false,"part":"box","error":{"code":"TARGET_NOT_FOUND","message":"missing box","hint":"check ids","details":{"id":"box"}}}}'
+            else
+              printf '%s\n' '{"result":{"ok":true,"op":"parts","read_only":false,"changed":true,"part":"box","result":{"done":true}}}'
+            fi
+            ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_PARTS_LOG", parts_log.to_str().unwrap()),
+        ("FAKE_SNAPSHOT_LOG", snapshot_log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "parts", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let history_path = home.join("scenes/parts/head.json");
+    let records_dir = home.join("scenes/parts/records");
+    assert!(!history_path.exists());
+    let list = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "parts", "library", "list"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(list["data"]["ok"], true);
+    assert_eq!(list["data"]["op"], "library");
+    assert_eq!(list["data"]["read_only"], true);
+    assert_eq!(list["data"]["changed"], false);
+    assert_eq!(list["data"]["part"], Value::Null);
+    assert_eq!(
+        list["data"]["result"]["components"],
+        serde_json::json!(["cable", "gear", "handle", "hinge", "railing", "screw"])
+    );
+    assert_eq!(list["commit"]["state"], "none");
+    assert!(!history_path.exists());
+    assert_eq!(
+        fs::read_dir(&records_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+    assert!(!snapshot_log.exists() || fs::read_to_string(&snapshot_log).unwrap().is_empty());
+    let list_log = fs::read_to_string(&parts_log).unwrap();
+    assert!(list_log.contains(r#""op":"library""#));
+    assert!(list_log.contains(r#""part":"list""#));
+    assert!(!list_log.contains(r#""options""#));
+
+    fake_ok(
+        &home,
+        &["--json", "--session", "parts", "branch", "alt"],
+        None,
+        &fake,
+        &envs,
+    );
+    let baseline = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(baseline["data"]["sequence"], 2);
+
+    let hinge = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "parts",
+            "parts",
+            "library",
+            "hinge",
+            r#"{"name":"cabinet-hinge"}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(hinge["data"]["sequence"], 3);
+    assert_eq!(hinge["data"]["result"]["ok"], true);
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let operation = &history["data"]["ancestry"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["operation"];
+    assert_eq!(operation["kind"], "parts");
+    assert_eq!(operation["version"], 1);
+    assert_eq!(operation["params"]["op"], "library");
+    assert_eq!(operation["params"]["part"], "hinge");
+    assert_eq!(operation["params"]["name"], "cabinet-hinge");
+
+    let options_file = write_file(temp.path(), "duplicate.json", r#"{"offset":[0.3,0,0]}"#);
+    let options_arg = format!("@{options_file}");
+    for (op, part, options) in [
+        ("duplicate", "box", options_arg.as_str()),
+        ("instance", "box", r#"{"count":2}"#),
+        ("split", "box", r#"{"plane":0}"#),
+        ("merge", "box", r#"{"parts":["other"]}"#),
+        ("replace", "box", r#"{"source":"source-id"}"#),
+    ] {
+        let done = fake_ok(
+            &home,
+            &["--json", "--session", "parts", "parts", op, part, options],
+            None,
+            &fake,
+            &envs,
+        );
+        assert_eq!(done["data"]["result"]["ok"], true, "op {op}");
+        let history = fake_ok(
+            &home,
+            &["--json", "--session", "parts", "history"],
+            None,
+            &fake,
+            &envs,
+        );
+        let record = history["data"]["ancestry"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(record["operation"]["kind"], "parts", "op {op}");
+        assert_eq!(record["operation"]["version"], 1, "op {op}");
+        assert_eq!(record["operation"]["params"]["op"], op);
+        assert_eq!(record["operation"]["params"]["part"], part);
+    }
+    let logged = fs::read_to_string(&parts_log).unwrap();
+    for (op, part) in [
+        ("duplicate", "box"),
+        ("instance", "box"),
+        ("split", "box"),
+        ("merge", "box"),
+        ("replace", "box"),
+    ] {
+        assert!(logged.contains(&format!(r#""op":"{op}""#)), "{op}");
+        assert!(logged.contains(&format!(r#""part":"{part}""#)), "{part}");
+    }
+
+    let before_reject = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let head_before = fs::read(&history_path).unwrap();
+    let records_before = fs::read_dir(&records_dir).unwrap().count();
+    let log_before = fs::read_to_string(&parts_log).unwrap();
+    let rejected = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "parts",
+            "parts",
+            "duplicate",
+            "box",
+            "{}",
+        ],
+        None,
+        &fake,
+        &[
+            ("FAKE_SNAP", snaps.to_str().unwrap()),
+            ("FAKE_PARTS_LOG", parts_log.to_str().unwrap()),
+            ("FAKE_SNAPSHOT_LOG", snapshot_log.to_str().unwrap()),
+            ("FAKE_PARTS_MODE", "reject"),
+        ],
+        2,
+        "TARGET_NOT_FOUND",
+    );
+    assert_eq!(rejected["error"]["message"], "missing box");
+    assert_eq!(rejected["error"]["fix_hint"], "check ids");
+    assert_eq!(rejected["error"]["details"]["id"], "box");
+    assert_eq!(fs::read(&history_path).unwrap(), head_before);
+    assert_eq!(fs::read_dir(&records_dir).unwrap().count(), records_before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/parts/intents"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+    let after_reject = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_reject, before_reject);
+    assert!(fs::read_to_string(&parts_log)
+        .unwrap()
+        .starts_with(&log_before));
+
+    let log_before_override = fs::read_to_string(&parts_log).unwrap();
+    for options in [r#"{"part":"other"}"#, r#"{"op":"instance"}"#] {
+        let override_error = fake_err(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "parts",
+                "parts",
+                "duplicate",
+                "box",
+                options,
+            ],
+            None,
+            &fake,
+            &envs,
+            2,
+            "INVALID_ARGUMENT",
+        );
+        assert!(override_error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Pass op and part as positional arguments only"));
+    }
+    assert_eq!(fs::read_to_string(&parts_log).unwrap(), log_before_override);
+    let after_override = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_override, before_reject);
+
+    let snapshots_before_list = fs::read_to_string(&snapshot_log).unwrap().lines().count();
+
+    let list_again = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "parts", "library", "list"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(list_again["data"]["read_only"], true);
+    assert_eq!(
+        fs::read_to_string(&snapshot_log).unwrap().lines().count(),
+        snapshots_before_list,
+        "library list must not write snapshots"
+    );
+    let after_list = fake_ok(
+        &home,
+        &["--json", "--session", "parts", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_list, before_reject);
+}
+
+#[cfg(unix)]
+#[test]
+fn codegen_cli_preserves_selected_branch_and_only_writes_when_script_exists() {
+    let temp = TempDir::new("codegen-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("codegen-ba.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    if [ -n "${FAKE_LOG:-}" ]; then printf '%s\n' "$body" >> "$FAKE_LOG"; fi
+    case "$body" in
+      *'"op":"rounded_box"'*)
+        printf '%s\n' '{"result":{"ok":true,"changed":true}}'
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_LOG", log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "cg", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    fake_ok(
+        &home,
+        &["--json", "--session", "cg", "branch", "empty-alt"],
+        None,
+        &fake,
+        &envs,
+    );
+
+    let no_script_out = temp.path().join("none.js");
+    fs::write(&no_script_out, "// keep existing content\n").unwrap();
+    let log_before_empty = fs::read_to_string(&log).unwrap_or_default();
+    let empty = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "empty-alt",
+            "--out",
+            no_script_out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(empty["commit"]["state"], "none");
+    assert_eq!(empty["data"]["written"], false);
+    assert_eq!(empty["data"]["out"], Value::Null);
+    assert_eq!(empty["data"]["branch"], "empty-alt");
+    assert_eq!(empty["data"]["report"]["schema"], "bk.codegen.report/1");
+    assert_eq!(empty["data"]["report"]["status"], "nothing");
+    assert_eq!(empty["data"]["report"]["complete"], false);
+    assert_eq!(empty["data"]["report"]["empty_start"], true);
+    assert_eq!(empty["data"]["report"]["branch"], "empty-alt");
+    assert_eq!(empty["data"]["report"]["tip_branch"], "main");
+    assert_eq!(
+        fs::read_to_string(&no_script_out).unwrap(),
+        "// keep existing content\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap_or_default(),
+        log_before_empty
+    );
+
+    fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "geometry",
+            "rounded_box",
+            "box",
+            r#"{"size":[0.2,0.2,0.2]}"#,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    fake_ok(
+        &home,
+        &["--json", "--session", "cg", "branch", "feature"],
+        None,
+        &fake,
+        &envs,
+    );
+    let history_before = fake_ok(
+        &home,
+        &["--json", "--session", "cg", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    let head_path = home.join("scenes/cg/head.json");
+    let head_before = fs::read(&head_path).unwrap();
+    let records_before = fs::read_dir(home.join("scenes/cg/records"))
+        .unwrap()
+        .count();
+    let log_before_codegen = fs::read_to_string(&log).unwrap();
+    let out = temp.path().join("generated.js");
+    let generated = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(generated["commit"]["state"], "none");
+    assert_eq!(generated["data"]["written"], true);
+    assert_eq!(
+        generated["data"]["out"],
+        fs::canonicalize(temp.path())
+            .unwrap()
+            .join("generated.js")
+            .display()
+            .to_string()
+    );
+    assert_eq!(generated["data"]["branch"], "feature");
+    assert_eq!(generated["data"]["report"]["branch"], "feature");
+    assert_eq!(generated["data"]["report"]["tip_branch"], "empty-alt");
+    assert_eq!(generated["data"]["report"]["status"], "complete");
+    assert_eq!(generated["data"]["report"]["complete"], true);
+    assert_eq!(
+        generated["data"]["report"]["emitted"][0]["kind"],
+        "geometry"
+    );
+    let script = fs::read_to_string(&out).unwrap();
+    assert!(script.contains("return await bkMain();"));
+    assert_eq!(fs::read(&head_path).unwrap(), head_before);
+    assert_eq!(
+        fs::read_dir(home.join("scenes/cg/records"))
+            .unwrap()
+            .count(),
+        records_before
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before_codegen);
+    let history_after = fake_ok(
+        &home,
+        &["--json", "--session", "cg", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history_after, history_before);
+
+    fs::write(&out, "// hand edited\n").unwrap();
+    let refused = fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "OUTPUT_EXISTS",
+    );
+    assert_eq!(refused["commit"]["state"], "none");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "// hand edited\n");
+    let forced = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            out.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(forced["data"]["written"], true);
+    assert_ne!(fs::read_to_string(&out).unwrap(), "// hand edited\n");
+
+    let missing_out = temp.path().join("missing.js");
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "missing-source",
+            "--out",
+            missing_out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        3,
+        "SOURCE_NOT_FOUND",
+    );
+    assert!(!missing_out.exists());
+
+    let revision = history_after["data"]["head"].as_str().unwrap().to_string();
+    let revision_out = temp.path().join("revision.js");
+    let selected = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            &revision,
+            "--out",
+            revision_out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(selected["data"]["source"]["kind"], "revision");
+    assert_eq!(selected["data"]["source"]["name"], revision);
+    assert_eq!(selected["data"]["branch"], Value::Null);
+    assert_eq!(selected["data"]["report"]["branch"], "empty-alt");
+    assert_eq!(selected["data"]["report"]["tip_branch"], "empty-alt");
+    assert!(revision_out.is_file());
+
+    let source_blend = temp.path().join("source.blend");
+    fs::write(&source_blend, b"BLENDER-source-scene").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            source_blend.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_blend).unwrap(), b"BLENDER-source-scene");
+
+    let source_import = temp.path().join("imported.glb");
+    fs::write(&source_import, b"glTF-imported-source").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            source_import.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_import).unwrap(), b"glTF-imported-source");
+
+    let source_script = temp.path().join("source-script.js");
+    fs::write(&source_script, b"// source script\n").unwrap();
+    let linked_output = temp.path().join("linked-output.js");
+    std::os::unix::fs::symlink(&source_script, &linked_output).unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            linked_output.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_PATH",
+    );
+    assert_eq!(fs::read(&source_script).unwrap(), b"// source script\n");
+    assert!(fs::symlink_metadata(&linked_output)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let internal_paths = [
+        (
+            "scene blend",
+            home.join("scenes/cg/blends/rev-000001.blend"),
+        ),
+        ("head", home.join("scenes/cg/head.json")),
+        ("runtime", home.join("runtime/evil.js")),
+        ("locks", home.join("locks/evil.js")),
+        ("session", home.join("session")),
+    ];
+    for (label, path) in &internal_paths {
+        let before = fs::read(path).ok();
+        fake_err(
+            &home,
+            &[
+                "--json",
+                "--session",
+                "cg",
+                "codegen",
+                "feature",
+                "--out",
+                path.to_str().unwrap(),
+                "--force",
+            ],
+            None,
+            &fake,
+            &envs,
+            2,
+            "RESERVED_PATH",
+        );
+        assert_eq!(fs::read(path).ok(), before, "{label}");
+    }
+
+    let escape_dir = temp.path().join("escape");
+    std::os::unix::fs::symlink(home.join("scenes/cg"), &escape_dir).unwrap();
+    let escaped_output = escape_dir.join("escaped.js");
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "cg",
+            "codegen",
+            "feature",
+            "--out",
+            escaped_output.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    assert!(!home.join("scenes/cg/escaped.js").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cli_uses_script_directory_params_and_pending_transaction() {
+    let temp = TempDir::new("run-fake");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let snaps = temp.path().join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let log = temp.path().join("run-requests.log");
+    let fake = fake_ba(
+        temp.path(),
+        r#"
+body=$(cat)
+case " $* " in
+  *" snapshot.save "*)
+    mkdir -p "$FAKE_SNAP"
+    f="$FAKE_SNAP/snap-$(date +%s%N)-$$.blend"
+    printf 'fake-blend' > "$f"
+    printf '{"path":"%s"}\n' "$f"
+    ;;
+  *" snapshot.diff "*)
+    printf '%s\n' '{"summary":{"added":0,"changed":0,"removed":0}}'
+    ;;
+  *" session.info "*)
+    printf '%s\n' '{"dirty":false,"filepath":"","snapshots":[],"digest":{"cameras":{},"scene":"fake-digest"}}'
+    ;;
+  *" script.run "*)
+    case "$body" in
+      *'"path":'*)
+        printf '%s\n' "$body" >> "$FAKE_RUN_LOG"
+        case "${FAKE_RUN_MODE:-ok}" in
+          uncertain)
+            printf '%s\n' '{"error":{"code":"CONNECTION_ERROR","message":"daemon closed the socket before responding","details":{"session":"run","command":"script.run","retried":false},"retryable":false},"ok":false}' >&2
+            exit 1
+            ;;
+          fail)
+            printf '%s\n' '{"error":{"code":"SCRIPT_ERROR","message":"boom","details":{"rolled_back":true},"retryable":false},"ok":false}' >&2
+            exit 1
+            ;;
+          *)
+            printf '%s\n' '{"result":{"ran":true}}'
+            ;;
+        esac
+        ;;
+      *)
+        printf '%s\n' '{"result":{"parts":[],"bounds":null,"triangles":0,"complete":true,"scale":1.0,"duplicate_ids":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{}\n'
+    ;;
+esac
+"#,
+    );
+    let script_dir = temp.path().join("scripts");
+    fs::create_dir_all(&script_dir).unwrap();
+    let script = write_file(&script_dir, "demo.js", "return params;\n");
+    let script_bytes = fs::read(&script).unwrap();
+    let canonical_script = fs::canonicalize(&script).unwrap();
+    let canonical_root = canonical_script.parent().unwrap().to_path_buf();
+    let envs = [
+        ("FAKE_SNAP", snaps.to_str().unwrap()),
+        ("FAKE_RUN_LOG", log.to_str().unwrap()),
+    ];
+    fake_ok(
+        &home,
+        &["--json", "--session", "run", "session", "reset"],
+        None,
+        &fake,
+        &envs,
+    );
+    let history_before = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+
+    fake_err(
+        &home,
+        &["--json", "--session", "run", "run", "missing.js"],
+        None,
+        &fake,
+        &envs,
+        3,
+        "NOT_FOUND",
+    );
+    fake_err(
+        &home,
+        &["--json", "--session", "run", "run", &script, "--set", "bad"],
+        None,
+        &fake,
+        &envs,
+        2,
+        "INVALID_OVERRIDE",
+    );
+    let history_after_invalid = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history_after_invalid, history_before);
+    assert!(!log.exists());
+    assert_eq!(
+        fs::read_dir(home.join("scenes/run/intents"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+
+    let internal_dir = home.join("runtime");
+    fs::create_dir_all(&internal_dir).unwrap();
+    let internal_script = internal_dir.join("internal.js");
+    fs::write(&internal_script, "return 1;\n").unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "run",
+            internal_script.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    let linked_script = temp.path().join("linked-internal.js");
+    std::os::unix::fs::symlink(&internal_script, &linked_script).unwrap();
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "run",
+            linked_script.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        2,
+        "RESERVED_PATH",
+    );
+    assert_eq!(fs::read_to_string(&internal_script).unwrap(), "return 1;\n");
+    let history_after_internal = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history_after_internal, history_before);
+    assert!(!log.exists());
+
+    let failed = fake_err(
+        &home,
+        &["--json", "--session", "run", "run", &script],
+        None,
+        &fake,
+        &[envs[0], envs[1], ("FAKE_RUN_MODE", "fail")],
+        1,
+        "SCRIPT_ERROR",
+    );
+    assert_eq!(failed["commit"]["state"], "rolled_back");
+    assert_eq!(failed["error"]["details"]["rolled_back"], true);
+    let after_failed = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(after_failed["data"]["sequence"], 1);
+    assert_eq!(
+        after_failed["data"]["ancestry"][0]["operation"]["kind"],
+        "baseline"
+    );
+    assert_eq!(
+        fs::read_dir(home.join("scenes/run/intents"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
+
+    let succeeded = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "run",
+            &script,
+            "--set",
+            "label=hello",
+            "--set",
+            "width=50cm",
+            "--set",
+            "angle=30deg",
+            "--set",
+            "flag=true",
+            "--set",
+            "point=[1,2]",
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(succeeded["data"]["sequence"], 2);
+    assert_eq!(succeeded["data"]["result"]["ran"], true);
+    assert_eq!(succeeded["data"]["dimensions"], Value::Null);
+    let logged = fs::read_to_string(&log).unwrap();
+    let request: Value = serde_json::from_str(logged.lines().last().unwrap()).unwrap();
+    assert_eq!(request["path"], canonical_script.display().to_string());
+    assert_eq!(request["root"], canonical_root.display().to_string());
+    assert_eq!(
+        request["params"],
+        serde_json::json!({
+            "label": "hello",
+            "width": 0.5,
+            "angle": 30,
+            "flag": true,
+            "point": [1, 2],
+        })
+    );
+    assert!(request.get("code").is_none());
+    let history = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(history["data"]["empty_start"], true);
+    assert_eq!(history["data"]["ancestry"].as_array().unwrap().len(), 2);
+    let script_revision = &history["data"]["ancestry"][1];
+    assert_eq!(script_revision["operation"]["kind"], "script");
+    assert_eq!(script_revision["operation"]["version"], 1);
+    assert_eq!(
+        script_revision["operation"]["params"]["path"],
+        canonical_script.display().to_string()
+    );
+    assert_eq!(
+        script_revision["operation"]["params"]["overrides"],
+        request["params"]
+    );
+    assert_eq!(script_revision["recorded"], false);
+    assert_eq!(script_revision["gaps"][0]["kind"], "native");
+
+    let replay_out = temp.path().join("after-run.js");
+    let replay = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "codegen",
+            "main",
+            "--out",
+            replay_out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(replay["data"]["written"], false);
+    assert_eq!(replay["data"]["out"], Value::Null);
+    assert_eq!(replay["data"]["report"]["status"], "nothing");
+    assert_eq!(replay["data"]["report"]["omitted"][0]["kind"], "script");
+    assert_eq!(
+        replay["data"]["report"]["omitted"][0]["reason_code"],
+        "unsupported_kind"
+    );
+    assert!(!replay_out.exists());
+
+    let uncertain = fake_err(
+        &home,
+        &["--json", "--session", "run", "run", &script],
+        None,
+        &fake,
+        &[envs[0], envs[1], ("FAKE_RUN_MODE", "uncertain")],
+        7,
+        "CONNECTION_ERROR",
+    );
+    assert_eq!(uncertain["commit"]["state"], "uncertain");
+    assert_eq!(uncertain["error"]["uncertain"], true);
+    assert!(uncertain["error"]["fix_hint"]
+        .as_str()
+        .unwrap()
+        .contains("bk sync --reconcile"));
+    let pending_history = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(pending_history["data"]["sequence"], 2);
+    assert_eq!(
+        pending_history["data"]["pending"].as_array().unwrap().len(),
+        1
+    );
+    let pending = &pending_history["data"]["pending"][0];
+    assert_eq!(pending["operation"]["kind"], "script");
+    let pending_id = pending["request_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        fs::read_dir(home.join("scenes/run/intents"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let log_before_pending = fs::read_to_string(&log).unwrap();
+    let blocked = fake_err(
+        &home,
+        &["--json", "--session", "run", "run", &script],
+        None,
+        &fake,
+        &envs,
+        5,
+        "REQUEST_PENDING",
+    );
+    assert!(blocked["error"]["fix_hint"]
+        .as_str()
+        .unwrap()
+        .contains(&pending_id));
+    assert_eq!(fs::read_to_string(&log).unwrap(), log_before_pending);
+    let blocked_codegen_out = temp.path().join("pending-codegen.js");
+    fake_err(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "codegen",
+            "main",
+            "--out",
+            blocked_codegen_out.to_str().unwrap(),
+        ],
+        None,
+        &fake,
+        &envs,
+        5,
+        "REQUEST_PENDING",
+    );
+    assert!(!blocked_codegen_out.exists());
+
+    let recovered = fake_ok(
+        &home,
+        &[
+            "--json",
+            "--session",
+            "run",
+            "sync",
+            "--reconcile",
+            &pending_id,
+        ],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(recovered["data"]["sequence"], 3);
+    let final_history = fake_ok(
+        &home,
+        &["--json", "--session", "run", "history"],
+        None,
+        &fake,
+        &envs,
+    );
+    assert_eq!(
+        final_history["data"]["ancestry"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        final_history["data"]["ancestry"][2]["operation"]["kind"],
+        "sync"
+    );
+    assert_eq!(final_history["data"]["pending"], serde_json::json!([]));
+    assert_eq!(
+        fs::read_dir(home.join("scenes/run/intents"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fs::read(&script).unwrap(), script_bytes);
+}
+
+#[test]
+fn real_codegen_and_run_round_trip() {
+    let temp = TempDir::new("real-codegen");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _cleanup = Cleanup::new(&home, &["cg-source", "cg-target", "cg-default"]);
+    real_session(
+        &home,
+        "cg-source",
+        &[
+            "session",
+            "reset",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+    );
+    real_session(
+        &home,
+        "cg-source",
+        &[
+            "geometry",
+            "rounded_box",
+            "box",
+            r#"{"size":[0.2,0.2,0.2]}"#,
+        ],
+    );
+    real_session(&home, "cg-source", &["branch", "feature"]);
+    let source_history_before = real_session(&home, "cg-source", &["history"]);
+    let generated_path = temp.path().join("generated.js");
+    let generated = real_session(
+        &home,
+        "cg-source",
+        &[
+            "codegen",
+            "feature",
+            "--out",
+            generated_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(generated["commit"]["state"], "none");
+    assert_eq!(generated["data"]["written"], true);
+    assert_eq!(generated["data"]["branch"], "feature");
+    assert_eq!(generated["data"]["report"]["branch"], "feature");
+    assert_eq!(generated["data"]["report"]["tip_branch"], "main");
+    assert_eq!(generated["data"]["report"]["status"], "complete");
+    assert_eq!(generated["data"]["report"]["complete"], true);
+    assert_eq!(
+        generated["data"]["report"]["emitted"][0]["kind"],
+        "geometry"
+    );
+    assert!(generated_path.is_file());
+    let generated_bytes = fs::read(&generated_path).unwrap();
+    let source_history_after = real_session(&home, "cg-source", &["history"]);
+    assert_eq!(source_history_after, source_history_before);
+    real_session_err(
+        &home,
+        "cg-source",
+        &[
+            "codegen",
+            "feature",
+            "--out",
+            generated_path.to_str().unwrap(),
+        ],
+        2,
+        "OUTPUT_EXISTS",
+    );
+
+    real_session(
+        &home,
+        "cg-target",
+        &[
+            "session",
+            "reset",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+    );
+    let first = real_session(
+        &home,
+        "cg-target",
+        &[
+            "run",
+            generated_path.to_str().unwrap(),
+            "--set",
+            "box_size=[0.3,0.3,0.3]",
+        ],
+    );
+    assert_eq!(first["data"]["sequence"], 2);
+    assert_eq!(first["data"]["result"]["generated"], true);
+    assert_eq!(first["data"]["result"]["steps"], 1);
+    approx(&first["data"]["dimensions"], &[0.3, 0.3, 0.3]);
+    let target_history = real_session(&home, "cg-target", &["history"]);
+    assert_eq!(target_history["data"]["empty_start"], true);
+    assert_eq!(
+        target_history["data"]["ancestry"][1]["operation"]["kind"],
+        "script"
+    );
+    assert_eq!(
+        target_history["data"]["ancestry"][1]["operation"]["params"]["overrides"]["box_size"],
+        serde_json::json!([0.3, 0.3, 0.3])
+    );
+    assert_eq!(target_history["data"]["ancestry"][1]["recorded"], false);
+    let target_inspect = real_session(&home, "cg-target", &["inspect"]);
+    let target_parts = target_inspect["data"]["parts"].as_array().unwrap();
+    assert_eq!(target_parts.len(), 2);
+    assert!(target_parts
+        .iter()
+        .any(|part| part["id"] == "baku-kit/geometry/v1/object/box"));
+    approx(&target_inspect["data"]["dimensions"], &[0.3, 0.3, 0.3]);
+    let source_inspect = real_session(&home, "cg-source", &["inspect"]);
+    approx(&source_inspect["data"]["dimensions"], &[0.2, 0.2, 0.2]);
+
+    real_session(
+        &home,
+        "cg-default",
+        &[
+            "session",
+            "reset",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--samples",
+            "1",
+        ],
+    );
+    let default_run = real_session(
+        &home,
+        "cg-default",
+        &["run", generated_path.to_str().unwrap()],
+    );
+    assert_eq!(default_run["data"]["sequence"], 2);
+    approx(&default_run["data"]["dimensions"], &[0.2, 0.2, 0.2]);
+    let source_history_final = real_session(&home, "cg-source", &["history"]);
+    assert_eq!(source_history_final, source_history_before);
+    let after_run_out = temp.path().join("after-run.js");
+    let replay = real_session(
+        &home,
+        "cg-target",
+        &["codegen", "main", "--out", after_run_out.to_str().unwrap()],
+    );
+    assert_eq!(replay["data"]["written"], false);
+    assert_eq!(replay["data"]["out"], Value::Null);
+    assert_eq!(replay["data"]["report"]["status"], "nothing");
+    assert_eq!(replay["data"]["report"]["omitted"][0]["kind"], "script");
+    assert_eq!(
+        replay["data"]["report"]["omitted"][0]["reason_code"],
+        "unsupported_kind"
+    );
+    assert!(!after_run_out.exists());
+    assert_eq!(fs::read(&generated_path).unwrap(), generated_bytes);
 }
 
 #[test]

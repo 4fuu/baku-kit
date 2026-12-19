@@ -6,8 +6,8 @@ use crate::runtime::{
     acquire_writer_lock,
     adapter::BaAdapter,
     commands::{inspect_scene, script_result, sync_mutation, sync_read, with_session},
-    io_error, parse_json_object,
-    protocol::{commit_state, BkError, CommandResult},
+    io_error, is_internal_state_path, parse_json_object,
+    protocol::{commit_state, BkError, CommandResult, EXIT_NOT_FOUND, EXIT_UNCERTAIN},
     resolve_existing_path, resolve_output_path, Config, WriterLock,
 };
 use clap::Subcommand;
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 const EDIT: &str = include_str!("../scripts/edit.js");
 const GEOMETRY: &str = include_str!("../scripts/geometry.js");
+const PARTS: &str = include_str!("../scripts/parts.js");
 const PATTERN: &str = include_str!("../scripts/pattern.js");
 const PICKING: &str = include_str!("../scripts/picking.js");
 
@@ -66,6 +67,18 @@ pub enum Model {
         part: String,
         /// JSON object with pattern options, @FILE or - for stdin
         options: String,
+    },
+    /// Duplicate, instance, split, merge or replace parts, or use the parts library
+    #[command(
+        after_help = "Operations: duplicate, instance, split, merge, replace, library.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object. Options may be omitted for `library list`.\nLibrary: `list` is a read-only catalog; hinge, handle, gear, screw, cable and railing create components.\nExamples:\n  bk parts library list\n  bk parts library hinge '{\"name\":\"cabinet-hinge\"}'\n  bk parts duplicate baku-kit/geometry/v1/object/box '{\"offset\":[0.3,0,0]}'"
+    )]
+    Parts {
+        /// Parts operation: duplicate, instance, split, merge, replace or library
+        op: String,
+        /// Target part id, or library list/component selector
+        part: String,
+        /// Optional JSON object with parts options, @FILE or - for stdin
+        options: Option<String>,
     },
     /// Run read-only diagnostic previews and visible picking against the live scene
     #[command(
@@ -123,6 +136,31 @@ pub enum Model {
         #[arg(long)]
         reconcile: Option<String>,
     },
+    /// Generate a standalone Psychoscript from a committed branch or revision
+    #[command(
+        after_help = "Resolve the branch or revision under the writer lock without switching workspace or opening the scene. Writes no file when there is no script to generate. Examples:\n  bk codegen main --out chair.js\n  bk codegen rev-000003 --out vase.js --force"
+    )]
+    Codegen {
+        /// Branch name or committed revision ID to resolve
+        variant: String,
+        /// Script output path (refuses existing files unless --force)
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Replace an existing output file deliberately
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run a trusted Psychoscript file against the live scene as one non-replayable revision
+    #[command(
+        after_help = "The script's directory is its root and --set values are passed as params for this run only. Running a script is trusted execution and is recorded as an unsupported, non-replayable revision. Examples:\n  bk run chair.js\n  bk run chair.js --set seat_width=50cm"
+    )]
+    Run {
+        /// Psychoscript file path
+        path: PathBuf,
+        /// Parameter override as name=value; repeat for several parameters
+        #[arg(long = "set", value_name = "NAME=VALUE")]
+        set: Vec<String>,
+    },
     /// Create and switch to an editable branch from a revision (default: current)
     Branch {
         name: String,
@@ -136,11 +174,23 @@ pub enum Model {
 }
 
 impl Model {
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::History { .. }
+            | Self::Select { .. }
+            | Self::Picking { .. }
+            | Self::Codegen { .. } => true,
+            Self::Parts { op, part, .. } => op == "library" && part == "list",
+            _ => false,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
             Self::Geometry { .. } => "geometry",
+            Self::Parts { .. } => "parts",
             Self::Pattern { .. } => "pattern",
             Self::Picking { .. } => "picking",
             Self::Select { .. } => "select",
@@ -149,6 +199,8 @@ impl Model {
             Self::Label { .. } => "label",
             Self::History { .. } => "history",
             Self::Sync { .. } => "sync",
+            Self::Codegen { .. } => "codegen",
+            Self::Run { .. } => "run",
             Self::Branch { .. } => "branch",
             Self::Switch { .. } => "switch",
             Self::Undo { .. } => "undo",
@@ -739,12 +791,16 @@ fn picking_report_error(report: &Value) -> BkError {
     mapped
 }
 
-fn check_selection(report: &Value) -> Result<(), BkError> {
+fn check_script_report(
+    report: &Value,
+    fallback_code: &str,
+    fallback_message: &str,
+) -> Result<(), BkError> {
     if report["ok"] == false {
         let error = &report["error"];
         return Err(BkError::usage(
-            error["code"].as_str().unwrap_or("INVALID_EDIT"),
-            error["message"].as_str().unwrap_or("Selection failed"),
+            error["code"].as_str().unwrap_or(fallback_code),
+            error["message"].as_str().unwrap_or(fallback_message),
         )
         .fix_hint(
             error["hint"]
@@ -754,6 +810,105 @@ fn check_selection(report: &Value) -> Result<(), BkError> {
         .details(error["details"].clone()));
     }
     Ok(())
+}
+
+fn check_selection(report: &Value) -> Result<(), BkError> {
+    check_script_report(report, "INVALID_EDIT", "Selection failed")
+}
+
+fn parts_params(op: &str, part: &str, options: Option<&str>) -> Result<Value, BkError> {
+    let mut params = match options {
+        Some(spec) => parse_json_object(spec, "parts options", &mut false)?,
+        None => json!({}),
+    };
+    if params.get("op").is_some() || params.get("part").is_some() {
+        return Err(BkError::usage(
+            "INVALID_ARGUMENT",
+            "Pass op and part as positional arguments only",
+        ));
+    }
+    params["op"] = json!(op);
+    params["part"] = json!(part);
+    Ok(params)
+}
+
+fn validate_codegen_output(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Refusing to write codegen output through symlink {}", path.display()),
+            )
+            .fix_hint(
+                "Choose a non-symlink .js output path; source files and imported assets are never overwritten.",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "Could not inspect codegen output {}: {error}",
+                path.display()
+            )))
+        }
+    }
+    let resolved = resolve_output_path(config, path)?;
+    match fs::symlink_metadata(&resolved) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Codegen output must be a regular file: {}", path.display()),
+            )
+            .fix_hint("Choose a new or existing .js script output path."));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "Could not inspect codegen output {}: {error}",
+                path.display()
+            )))
+        }
+    }
+    if resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("js"))
+    {
+        return Err(BkError::usage(
+            "INVALID_PATH",
+            format!("Codegen output must be a .js script file: {}", path.display()),
+        )
+        .fix_hint(
+            "Choose a .js output path; source .blend files, imported assets and internal state are never overwritten.",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn validate_run_script(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
+    let script_path = resolve_existing_path(path)?;
+    if !script_path.is_file() {
+        return Err(BkError::new(
+            "NOT_FOUND",
+            format!("Script file not found: {}", path.display()),
+            EXIT_NOT_FOUND,
+        )
+        .fix_hint("Check the script path and retry."));
+    }
+    if is_internal_state_path(config, &script_path)? {
+        return Err(BkError::usage(
+            "RESERVED_PATH",
+            format!(
+                "Refusing to run a script from Baku Kit internal state: {}",
+                script_path.display()
+            ),
+        )
+        .fix_hint(
+            "Copy the Psychoscript outside $BK_HOME/scenes, $BK_HOME/runtime, $BK_HOME/locks and $BK_HOME/session before running it.",
+        ));
+    }
+    Ok(script_path)
 }
 
 struct Scene<'a> {
@@ -1022,6 +1177,102 @@ impl Scene<'_> {
         Ok(out)
     }
 
+    fn run_script(&self, head: &Head, script_path: &Path, params: Value) -> Result<Value, BkError> {
+        let root = script_path
+            .parent()
+            .ok_or_else(|| BkError::usage("INVALID_PATH", "Script path has no parent directory"))?;
+        let operation = json!({
+            "kind": "script",
+            "version": 1,
+            "params": {
+                "path": script_path.display().to_string(),
+                "overrides": params.clone(),
+            },
+        });
+        let gaps = vec![Gap::native(
+            "Trusted Psychoscript execution is not a replayable modeling operation",
+        )];
+        let id = request_id();
+        let mut begin = BeginRequest::new(&id, head.expected(), operation.clone());
+        begin.gaps = gaps.clone();
+        self.store.begin_request(&self.lock, begin)?;
+        let reply = match sync_mutation(
+            self.adapter,
+            self.session,
+            "script.run",
+            json!({
+                "path": script_path.display().to_string(),
+                "root": root.display().to_string(),
+                "params": params,
+            }),
+            true,
+        ) {
+            Ok(value) => value,
+            Err(mut error) => {
+                if matches!(
+                    error.code.as_str(),
+                    "VALIDATION_ERROR"
+                        | "PARSE_ERROR"
+                        | "UNKNOWN_COMMAND"
+                        | "NOT_FOUND"
+                        | "SESSION_NOT_RUNNING"
+                ) {
+                    self.store.discard_intent(&self.lock, &id)?;
+                    if error.commit.is_none() {
+                        error.commit = Some(commit_state("none"));
+                    }
+                    return Err(error);
+                }
+                let rolled_back = error
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("rolled_back"))
+                    .and_then(Value::as_bool);
+                if rolled_back == Some(true) {
+                    self.store.discard_intent(&self.lock, &id)?;
+                    error.commit = Some(commit_state("rolled_back"));
+                    return Err(error);
+                }
+                if rolled_back == Some(false) {
+                    error.commit = Some(commit_state("partial"));
+                } else {
+                    error.uncertain = true;
+                    error.exit_code = EXIT_UNCERTAIN;
+                    error.commit = Some(commit_state("uncertain"));
+                }
+                error.fix_hint = Some(format!(
+                    "Do not repeat the script run. Check `bk history` and `bk inspect`; if pending, confirm the session is idle and run `bk sync --reconcile {id}`."
+                ));
+                return Err(error);
+            }
+        };
+        let uncertain = |err: BkError| {
+            BkError::uncertain(
+                "PUBLICATION_UNCERTAIN",
+                format!(
+                    "The script ran but publication could not be confirmed: {}",
+                    err.message
+                ),
+            )
+            .with_commit(commit_state("uncertain"))
+            .fix_hint(format!(
+                "Do not repeat the script run. Check `bk history` and `bk inspect`. If pending, run `bk sync --reconcile {id}` to keep the live scene."
+            ))
+        };
+        let result = script_result(reply).map_err(uncertain)?;
+        let (dimensions, next) = (|| {
+            let inspection = inspect_scene(self.adapter, self.session)?;
+            let dimensions = inspection["dimensions"].clone();
+            let next = self.capture(head, operation, inspection, gaps, None, &id)?;
+            Ok((dimensions, next))
+        })()
+        .map_err(uncertain)?;
+        let mut out = status(&next);
+        out["result"] = result;
+        out["dimensions"] = dimensions;
+        Ok(out)
+    }
+
     fn check_out(&self, head: &Head, command: Model) -> Result<Value, BkError> {
         let expected = head.expected();
         let next = match command {
@@ -1108,6 +1359,48 @@ impl Scene<'_> {
         }
         if let Model::Picking { action, options } = &command {
             return self.picking(action, options, head.sequence);
+        }
+        if let Model::Codegen {
+            variant,
+            out,
+            force,
+        } = &command
+        {
+            let resolved = self.store.resolve_history_name(&self.lock, variant)?;
+            let outcome = crate::codegen::generate_with_context(
+                &resolved.records,
+                resolved.empty_start,
+                resolved.branch.as_deref(),
+            );
+            let out_path = validate_codegen_output(self.config, out)?;
+            let written = outcome.script.is_some();
+            if let Some(script) = outcome.script.as_deref() {
+                crate::codegen::write_script(&out_path, script, *force)?;
+            }
+            return Ok(json!({
+                "variant": variant,
+                "source": {"kind": resolved.source.kind(), "name": resolved.source.name()},
+                "branch": resolved.branch,
+                "tip": resolved.tip,
+                "empty_start": resolved.empty_start,
+                "out": if written { json!(out_path.display().to_string()) } else { Value::Null },
+                "written": written,
+                "report": outcome.report,
+            }));
+        }
+        if let Model::Parts { op, part, options } = &command {
+            if op == "library" && part == "list" {
+                let params = parts_params(op, part, options.as_deref())?;
+                let mut report = script_result(sync_read(
+                    self.adapter,
+                    self.session,
+                    "script.run",
+                    json!({"code": PARTS, "params": params}),
+                )?)?;
+                check_script_report(&report, "INVALID_PARAMS", "Parts operation failed")?;
+                report["sequence"] = json!(head.sequence);
+                return Ok(report);
+            }
         }
         let pending = self.store.pending_requests()?;
         if !matches!(
@@ -1334,6 +1627,10 @@ impl Scene<'_> {
                 params["part"] = json!(part);
                 self.edit(&baseline(&head)?, kind, PATTERN, params)
             }
+            Model::Parts { op, part, options } => {
+                let params = parts_params(&op, &part, options.as_deref())?;
+                self.edit(&baseline(&head)?, kind, PARTS, params)
+            }
             Model::Edit {
                 action,
                 target,
@@ -1371,13 +1668,19 @@ impl Scene<'_> {
                 let params = json!({"action":"label","labels":labels(&spec)?});
                 self.edit(&baseline(&head)?, kind, glb, params)
             }
+            Model::Run { path, set } => {
+                let script_path = validate_run_script(self.config, &path)?;
+                let overrides = crate::codegen::parse_run_overrides(&script_path, &set)?;
+                self.run_script(&baseline(&head)?, &script_path, Value::Object(overrides))
+            }
             Model::Switch { .. } | Model::Branch { .. } | Model::Undo { .. } => {
                 self.check_out(&baseline(&head)?, command)
             }
             Model::History { .. }
             | Model::Sync { .. }
             | Model::Select { .. }
-            | Model::Picking { .. } => {
+            | Model::Picking { .. }
+            | Model::Codegen { .. } => {
                 unreachable!()
             }
         }
@@ -1435,10 +1738,7 @@ pub fn run(config: &Config, command: Model, expected: Option<u64>) -> CommandRes
             lock: acquire_writer_lock(config, session, None)?,
             store: HistoryStore::open(config, session)?,
         };
-        let read = matches!(
-            command,
-            Model::History { .. } | Model::Select { .. } | Model::Picking { .. }
-        );
+        let read = command.is_read_only();
         let mut result = CommandResult::success(meta, scene.apply(command, expected)?);
         if !read {
             result.commit = commit_state("committed");
