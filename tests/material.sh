@@ -52,13 +52,17 @@ S_RELOC2R="bkmat-reloc2r-$$"
 S_MANUAL="bkmat-manual-$$"
 S_MANUALR="bkmat-manualr-$$"
 S_CONFLICT="bkmat-conflict-$$"
+S_WOOD="bkmat-wood-$$"
+S_WOODU="bkmat-woodu-$$"
+S_WOODR="bkmat-woodr-$$"
+S_WOODP="bkmat-woodp-$$"
 S_ID="bkmat-id-$$"
 S_IDR="bkmat-idr-$$"
 S_PBR="bkmat-pbr-$$"
 S_SCOPE="bkmat-scope-$$"
 S_ROLL="bkmat-roll-$$"
 S_ROLL2="bkmat-roll2-$$"
-SESSIONS="$S_MAIN $S_REOPEN $S_RELOC1 $S_RELOC1R $S_RELOC2 $S_RELOC2R $S_MANUAL $S_MANUALR $S_CONFLICT $S_ID $S_IDR $S_PBR $S_SCOPE $S_ROLL $S_ROLL2"
+SESSIONS="$S_MAIN $S_REOPEN $S_RELOC1 $S_RELOC1R $S_RELOC2 $S_RELOC2R $S_MANUAL $S_MANUALR $S_CONFLICT $S_WOOD $S_WOODU $S_WOODR $S_WOODP $S_ID $S_IDR $S_PBR $S_SCOPE $S_ROLL $S_ROLL2"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -961,6 +965,334 @@ print("ok: relocated copies, live binding preservation, manual edits, conflict r
 PY
 
 # ---------------------------------------------------------------------------
+# 1c. Live-preserving scalar updates, hand-edited patterns and rebuild proof
+# ---------------------------------------------------------------------------
+log "1c. Scalar updates preserve live graphs; unproven rebuilds reject before writes"
+cat > "$WORK/wood_setup.js" <<'JS'
+const me = D.meshes.new("WoodMesh");
+me.from_pydata(
+  [[-.25,-.25,-.25],[.25,-.25,-.25],[.25,.25,-.25],[-.25,.25,-.25],
+   [-.25,-.25,.25],[.25,-.25,.25],[.25,.25,.25],[-.25,.25,.25]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+me.update();
+const a = D.objects.new("WoodA", me);
+C.scene.collection.objects.link(a);
+a["bk_id"] = "wood/a";
+return { ok: true };
+JS
+cat > "$WORK/wood_link.js" <<'JS'
+const a = D.objects.get("WoodA");
+const b = D.objects.new("WoodB", a.data);
+C.scene.collection.objects.link(b);
+b.location = [1, 0, 0];
+b["bk_id"] = "wood/b";
+return { mesh_users: a.data.users, material_users: a.material_slots[0].material.users };
+JS
+cat > "$WORK/wood_probe.js" <<'JS'
+function prop(id, key) {
+  if (!id || typeof id.keys !== "function") return null;
+  let keys = [];
+  try { keys = Array.from(id.keys()); } catch (e) { return null; }
+  if (keys.indexOf(key) === -1) return null;
+  const value = id[key];
+  return value === undefined ? null : value;
+}
+function clean(value) {
+  if (typeof value === "number") return Math.round(value * 1e6) / 1e6;
+  if (Array.isArray(value)) return value.map(clean);
+  return value;
+}
+function socketValue(socket) {
+  let value;
+  try { value = socket.default_value; } catch (e) { return null; }
+  if (typeof value === "number") return clean(value);
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  try { return Array.from(value, clean); } catch (e) { return String(value); }
+}
+function probeObject(name) {
+  const ob = D.objects.get(name);
+  const mat = ob.material_slots[0].material;
+  const nodes = [];
+  const links = [];
+  let surfaceSource = null;
+  if (mat && mat.use_nodes && mat.node_tree) {
+    for (const node of mat.node_tree.nodes) {
+      const inputs = {};
+      if (node.inputs) {
+        for (const input of node.inputs) inputs[input.name] = socketValue(input);
+      }
+      nodes.push({ name: node.name, type: node.type, inputs: inputs });
+    }
+    nodes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const link of mat.node_tree.links) {
+      links.push(link.from_node.name + "." + link.from_socket.name + "->" +
+        link.to_node.name + "." + link.to_socket.name);
+      if (link.to_node.type === "OUTPUT_MATERIAL" && link.to_socket.name === "Surface") {
+        surfaceSource = link.from_node.name;
+      }
+    }
+    links.sort();
+  }
+  return {
+    object: name,
+    mesh: ob.data ? ob.data.name : null,
+    material: mat ? mat.name : null,
+    material_id: mat ? prop(mat, "bk_id") : null,
+    metadata_sync: mat ? prop(mat, "bk_metadata_sync") : null,
+    metadata_reason: mat ? prop(mat, "bk_metadata_reason") : null,
+    graph_snapshot: !!(mat && typeof prop(mat, "bk_graph_snapshot") === "string"),
+    nodes: nodes,
+    links: links,
+    surface_source: surfaceSource
+  };
+}
+return {
+  a: probeObject("WoodA"),
+  b: probeObject("WoodB"),
+  mesh_count: D.meshes.length,
+  material_count: D.materials.length
+};
+JS
+cat > "$WORK/wood_edit.js" <<'JS'
+const ob = D.objects.get("WoodA");
+const mat = ob.material_slots[0].material;
+let grain = null;
+for (const node of mat.node_tree.nodes) {
+  if (node.name === "Pattern wood Grain") grain = node;
+}
+if (!grain) throw new Error("missing Pattern wood Grain node");
+const socket = grain.inputs.get("Distortion");
+if (!socket) throw new Error("missing Distortion input");
+socket.default_value = 7.25;
+return { material: mat.name, node: grain.name, distortion: socket.default_value };
+JS
+reset_session "$S_WOOD"
+run_script "$S_WOOD" "$WORK/wood_setup.js" '{}' "$WORK/wood_setup.json"
+run_material "$S_WOOD" '{"op":"create","part":"wood/a","slot":0,"faces":"all","name":"WoodMat","preset":"wood","pattern":{"type":"wood","distortion":1.5}}' "$WORK/wood_create.json"
+run_script "$S_WOOD" "$WORK/wood_link.js" '{}' "$WORK/wood_link.json"
+run_script "$S_WOOD" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_initial.json"
+run_material "$S_WOOD" '{"op":"update","part":"wood/a","slot":0,"faces":"all","ior":1.6}' "$WORK/wood_unmodified_update.json"
+run_script "$S_WOOD" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_unmodified.json"
+ba --session "$S_WOOD" session.save --path "$WORK/wood_unmodified.blend" > "$WORK/wood_unmodified_save.json"
+ba --session "$S_WOODU" session.open --path "$WORK/wood_unmodified.blend" > "$WORK/wood_unmodified_open.json"
+run_script "$S_WOODU" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_unmodified_reopen.json"
+run_material "$S_WOODU" '{"op":"update","part":"wood/a","slot":0,"faces":"all","ior":1.65}' "$WORK/wood_unmodified_reopen_update.json"
+run_script "$S_WOODU" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_unmodified_reopen_after.json"
+run_script "$S_WOOD" "$WORK/wood_edit.js" '{}' "$WORK/wood_edit.json"
+run_script "$S_WOOD" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_edited.json"
+run_material "$S_WOOD" '{"op":"update","part":"wood/a","slot":0,"faces":"all","ior":1.7}' "$WORK/wood_hand_update.json"
+run_script "$S_WOOD" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_after_hand_update.json"
+ba --session "$S_WOOD" session.save --path "$WORK/wood.blend" > "$WORK/wood_save.json"
+close_session "$S_WOOD"
+ba --session "$S_WOODR" session.open --path "$WORK/wood.blend" > "$WORK/wood_open.json"
+run_script "$S_WOODR" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_reopen.json"
+state_snapshot "$S_WOODR" "$WORK/wood_conflict_before.json"
+expect_material_error "$S_WOODR" "wood_unproven_rebuild" '{"op":"update","part":"wood/a","slot":0,"faces":"all","effects":[{"type":"blend","amount":0.2}]}' BINDING_CONFLICT
+state_snapshot "$S_WOODR" "$WORK/wood_conflict_after.json"
+expect_material_error "$S_WOODR" "wood_connected_scalar" '{"op":"update","part":"wood/a","slot":0,"faces":"all","base_color":"#ff0000"}' BINDING_CONFLICT
+state_snapshot "$S_WOODR" "$WORK/wood_conflict2_after.json"
+run_material "$S_WOODR" '{"op":"update","part":"wood/a","slot":0,"faces":"all","pattern":{"type":"marble","scale_m":0.2,"distortion":3.0,"bump_strength":0.4,"bump_distance_m":0.002}}' "$WORK/wood_pattern_update.json"
+run_script "$S_WOODR" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_pattern.json"
+ba --session "$S_WOODR" session.save --path "$WORK/wood_pattern.blend" > "$WORK/wood_pattern_save.json"
+close_session "$S_WOODR"
+ba --session "$S_WOODP" session.open --path "$WORK/wood_pattern.blend" > "$WORK/wood_pattern_open.json"
+run_script "$S_WOODP" "$WORK/wood_probe.js" '{}' "$WORK/wood_probe_pattern_reopen.json"
+
+python3 - "$WORK" <<'PY'
+import json, os, sys
+w = sys.argv[1]
+
+def res(name):
+    with open(os.path.join(w, name)) as f:
+        return json.load(f)
+
+def near(a, b, tol=1e-5):
+    return abs(float(a) - float(b)) <= tol
+
+def values_equal(a, b):
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(values_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return near(a, b)
+    return a == b
+
+def graph_part(probe):
+    return {
+        "material": probe["material"],
+        "material_id": probe["material_id"],
+        "metadata_sync": probe["metadata_sync"],
+        "metadata_reason": probe["metadata_reason"],
+        "graph_snapshot": probe["graph_snapshot"],
+        "nodes": probe["nodes"],
+        "links": probe["links"],
+        "surface_source": probe["surface_source"],
+    }
+
+def assert_graph_changed_only(p0, p1, allowed_bsdf_inputs):
+    n0 = {n["name"]: n for n in p0["nodes"]}
+    n1 = {n["name"]: n for n in p1["nodes"]}
+    assert set(n0) == set(n1), (sorted(n0), sorted(n1))
+    for name in n0:
+        assert n0[name]["type"] == n1[name]["type"], name
+        in0 = n0[name]["inputs"]
+        in1 = n1[name]["inputs"]
+        assert set(in0) == set(in1), name
+        for key in in0:
+            if name == "Principled BSDF" and key in allowed_bsdf_inputs:
+                assert near(in1[key], allowed_bsdf_inputs[key]), (key, in1[key], allowed_bsdf_inputs[key])
+            else:
+                assert values_equal(in0[key], in1[key]), (name, key, in0[key], in1[key])
+    assert p0["links"] == p1["links"], (p0["links"], p1["links"])
+
+def node_input(probe, node_name, input_name):
+    for node in probe["nodes"]:
+        if node["name"] == node_name:
+            return node["inputs"][input_name]
+    raise AssertionError("missing node %s" % node_name)
+
+wood_links = sorted([
+    "Pattern wood Color Ramp.Color->Principled BSDF.Base Color",
+    "Pattern wood Coordinates.Object->Pattern wood Mapping.Vector",
+    "Pattern wood Grain.Factor->Pattern Bump.Height",
+    "Pattern wood Grain.Factor->Pattern wood Color Ramp.Factor",
+    "Pattern wood Mapping.Vector->Pattern wood Grain.Vector",
+    "Pattern Bump.Normal->Principled BSDF.Normal",
+    "Principled BSDF.BSDF->Material Output.Surface",
+])
+marble_links = sorted([
+    "Pattern marble Color Ramp.Color->Principled BSDF.Base Color",
+    "Pattern marble Coordinates.Object->Pattern marble Mapping.Vector",
+    "Pattern marble Mapping.Vector->Pattern marble Noise.Vector",
+    "Pattern marble Noise.Factor->Pattern Bump.Height",
+    "Pattern marble Noise.Factor->Pattern marble Color Ramp.Factor",
+    "Pattern Bump.Normal->Principled BSDF.Normal",
+    "Principled BSDF.BSDF->Material Output.Surface",
+])
+
+create = res("wood_create.json.res")
+assert create["ok"] is True and create["changed"] is True
+assert create["derived"]["update_mode"] is None and create["metadata"]["status"] == "synced"
+assert len(create["losses"]) == 1 and create["losses"][0]["kind"] == "procedural_shader_nodes"
+
+initial = res("wood_probe_initial.json.res")
+a0 = initial["a"]
+b0 = initial["b"]
+assert a0["links"] == wood_links and b0["links"] == wood_links, (a0["links"], b0["links"])
+assert near(node_input(a0, "Pattern wood Grain", "Distortion"), 1.5)
+assert a0["surface_source"] == "Principled BSDF" and a0["metadata_sync"] == "synced"
+
+# Unmodified wood: scalar update isolates shared mesh/material and preserves
+# every actual node link; only the requested unconnected IOR socket changes.
+u1 = res("wood_unmodified_update.json.res")
+assert u1["ok"] is True and u1["changed"] is True
+assert u1["derived"]["update_mode"] == "in_place"
+assert u1["derived"]["requested_scalars"] == ["ior"]
+assert u1["metadata"]["status"] == "synced" and u1["metadata"]["synced"] is True
+assert u1["metadata"]["live_graph_preserved"] is True
+assert u1["cow"]["mesh_copied"] is True and u1["cow"]["material_copied"] is True
+assert len(u1["losses"]) == 1 and u1["losses"][0]["kind"] == "procedural_shader_nodes"
+unmodified = res("wood_probe_unmodified.json.res")
+assert graph_part(unmodified["b"]) == graph_part(initial["b"]), "bystander graph changed after COW"
+assert_graph_changed_only(a0, unmodified["a"], {"IOR": 1.6})
+assert unmodified["a"]["material"] != a0["material"]
+assert unmodified["a"]["links"] == wood_links
+assert unmodified["a"]["metadata_sync"] == "synced"
+assert near(node_input(unmodified["a"], "Pattern wood Grain", "Distortion"), 1.5)
+unmodified_reopen = res("wood_probe_unmodified_reopen.json.res")
+assert graph_part(unmodified_reopen["a"]) == graph_part(unmodified["a"])
+assert graph_part(unmodified_reopen["b"]) == graph_part(initial["b"])
+u1r = res("wood_unmodified_reopen_update.json.res")
+assert u1r["ok"] is True and u1r["derived"]["update_mode"] == "in_place"
+assert u1r["metadata"]["status"] == "synced" and u1r["metadata"]["synced"] is True
+unmodified_reopen_after = res("wood_probe_unmodified_reopen_after.json.res")
+assert_graph_changed_only(unmodified_reopen["a"], unmodified_reopen_after["a"], {"IOR": 1.65})
+assert unmodified_reopen_after["a"]["links"] == wood_links
+assert unmodified_reopen_after["a"]["metadata_sync"] == "synced"
+assert graph_part(unmodified_reopen_after["b"]) == graph_part(initial["b"])
+
+# Hand-edited wood Distortion: IOR-only update preserves the live graph and
+# does not claim stale recorded metadata was synchronized.
+edited = res("wood_edit.json.res")
+assert near(edited["distortion"], 7.25)
+edited_probe = res("wood_probe_edited.json.res")
+assert near(node_input(edited_probe["a"], "Pattern wood Grain", "Distortion"), 7.25)
+assert edited_probe["a"]["links"] == wood_links
+assert graph_part(edited_probe["b"]) == graph_part(initial["b"])
+u2 = res("wood_hand_update.json.res")
+assert u2["ok"] is True and u2["changed"] is True
+assert u2["derived"]["update_mode"] == "in_place"
+assert u2["derived"]["requested_scalars"] == ["ior"]
+assert u2["metadata"]["status"] == "stale" and u2["metadata"]["synced"] is False
+assert u2["metadata"]["recorded_spec_complete"] is False
+assert u2["metadata"]["live_graph_preserved"] is True
+assert near(u2["spec"]["ior"], 1.7)
+assert any(c["rule"] == "material.metadata_sync" and c["status"] == "warn" for c in u2["checks"])
+assert len(u2["losses"]) == 1 and u2["losses"][0]["kind"] == "procedural_shader_nodes"
+assert u2["cow"]["mesh_copied"] is False and u2["cow"]["material_copied"] is False
+after_hand = res("wood_probe_after_hand_update.json.res")
+assert_graph_changed_only(edited_probe["a"], after_hand["a"], {"IOR": 1.7})
+assert near(node_input(after_hand["a"], "Pattern wood Grain", "Distortion"), 7.25)
+assert after_hand["a"]["links"] == wood_links
+assert after_hand["a"]["metadata_sync"] == "stale"
+assert near(node_input(after_hand["a"], "Principled BSDF", "IOR"), 1.7)
+assert graph_part(after_hand["b"]) == graph_part(initial["b"])
+
+# Save/reopen keeps the hand-edited live values, links and honest metadata state.
+reopen = res("wood_probe_reopen.json.res")
+assert graph_part(reopen["a"]) == graph_part(after_hand["a"]), (graph_part(reopen["a"]), graph_part(after_hand["a"]))
+assert graph_part(reopen["b"]) == graph_part(initial["b"])
+assert near(node_input(reopen["a"], "Pattern wood Grain", "Distortion"), 7.25)
+assert reopen["a"]["links"] == wood_links
+assert reopen["a"]["metadata_sync"] == "stale"
+
+# Unproven rebuilds and connected scalar writes reject before any clone/write.
+unproven = res("err-wood_unproven_rebuild.json.res")
+assert unproven["ok"] is False and unproven["changed"] is False
+assert unproven["error"]["code"] == "BINDING_CONFLICT"
+unproven_conflicts = unproven["error"]["details"]["conflicts"]
+assert any(c["kind"] == "unpreserved_live_node_change" and c.get("node") == "Pattern wood Grain" and c.get("node_region") == "pattern"
+           for c in unproven_conflicts), unproven_conflicts
+connected = res("err-wood_connected_scalar.json.res")
+assert connected["ok"] is False and connected["changed"] is False
+assert connected["error"]["code"] == "BINDING_CONFLICT"
+connected_conflicts = connected["error"]["details"]["conflicts"]
+assert any(c["channel"] == "base_color" and c["kind"] == "requested_input_connected" for c in connected_conflicts), connected_conflicts
+before_conf = res("wood_conflict_before.json.res")
+assert before_conf == res("wood_conflict_after.json.res"), "unproven rebuild left a clone or write"
+assert before_conf == res("wood_conflict2_after.json.res"), "connected scalar write left a clone or write"
+
+# Explicit pattern replacement may rebuild the requested pattern region,
+# updates metadata as synced, and leaves the bystander untouched.
+pu = res("wood_pattern_update.json.res")
+assert pu["ok"] is True and pu["changed"] is True
+assert pu["derived"]["update_mode"] == "rebuild"
+assert pu["metadata"]["status"] == "synced" and pu["metadata"]["synced"] is True
+assert pu["spec"]["pattern"]["type"] == "marble"
+assert near(pu["spec"]["pattern"]["scale_m"], 0.2)
+assert near(pu["spec"]["pattern"]["distortion"], 3.0)
+assert near(pu["spec"]["pattern"]["bump_strength"], 0.4)
+assert near(pu["spec"]["pattern"]["bump_distance_m"], 0.002)
+assert len(pu["losses"]) == 1 and pu["losses"][0]["kind"] == "procedural_shader_nodes"
+pattern_probe = res("wood_probe_pattern.json.res")
+ap = pattern_probe["a"]
+assert ap["links"] == marble_links, ap["links"]
+assert near(node_input(ap, "Pattern marble Noise", "Distortion"), 3.0)
+assert values_equal(node_input(ap, "Pattern marble Mapping", "Scale"), [5.0, 5.0, 5.0])
+assert near(node_input(ap, "Pattern Bump", "Strength"), 0.4)
+assert near(node_input(ap, "Pattern Bump", "Distance"), 0.002)
+assert ap["metadata_sync"] == "synced" and ap["graph_snapshot"] is True
+assert graph_part(pattern_probe["b"]) == graph_part(initial["b"])
+pattern_reopen = res("wood_probe_pattern_reopen.json.res")
+assert graph_part(pattern_reopen["a"]) == graph_part(ap)
+assert graph_part(pattern_reopen["b"]) == graph_part(initial["b"])
+assert pattern_reopen["a"]["links"] == marble_links
+assert near(node_input(pattern_reopen["a"], "Pattern marble Noise", "Distortion"), 3.0)
+print("ok: scalar updates preserve live links/values, reject unsafe rebuilds pre-write, and explicit pattern replacement syncs metadata")
+PY
+
+# ---------------------------------------------------------------------------
 # 2. PBR channels, presets, patterns, effects, inspect and validation
 # ---------------------------------------------------------------------------
 log "2. PBR channels, presets, patterns, effects, inspect and validation"
@@ -1329,7 +1661,8 @@ assert near(m["spec"]["roughness"], 0.75)
 assert m["material"]["alpha"]["source"] == "base_color_alpha"
 assert len(m["material"]["images"]) == 1 and m["losses"] == []
 
-# Update on a hand-built material captures Principled values and reports the replaced node graph.
+# Scalar update on a hand-built material writes only the unconnected input and
+# preserves unrequested nodes; metadata is honestly reported as unverified.
 c = res("pbr_capture.json.out.res")
 assert c["ok"] is True and c["changed"] is True
 assert c["cow"]["material_copied"] is False and c["cow"]["mesh_copied"] is False
@@ -1338,8 +1671,12 @@ assert near(c["spec"]["roughness"], 0.65)
 assert near(c["spec"]["base_color"][0], 0.735357, 1e-4)
 assert near(c["spec"]["base_color"][1], 0.349191, 1e-4)
 assert near(c["spec"]["base_color"][2], 0.2478005, 1e-4)
-assert any(l["kind"] == "unmanaged_nodes_replaced" and "TEX_NOISE" in l["detail"] for l in c["losses"]), c["losses"]
-assert c["material"]["node_types"] == ["BSDF_PRINCIPLED", "OUTPUT_MATERIAL"]
+assert c["derived"]["update_mode"] == "in_place"
+assert c["derived"]["requested_scalars"] == ["roughness"]
+assert c["metadata"]["status"] == "unverified" and c["metadata"]["synced"] is False
+assert c["metadata"]["live_graph_preserved"] is True
+assert any(l["kind"] == "procedural_shader_nodes" and "TEX_NOISE" in l["detail"] for l in c["losses"]), c["losses"]
+assert c["material"]["node_types"] == ["BSDF_PRINCIPLED", "OUTPUT_MATERIAL", "TEX_NOISE"]
 print("ok: base alpha, all presets, all patterns, blend modes, individual effects, update merge/capture")
 PY
 

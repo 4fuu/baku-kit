@@ -37,6 +37,26 @@ const BK_PBR_KEYS = [
   "coat", "coat_roughness", "sheen", "sheen_roughness", "subsurface", "subsurface_scale_m",
   "subsurface_radius", "emission_color", "emission_strength", "anisotropic"
 ];
+const BK_PRINCIPLED_SOCKETS = {
+  base_color: "Base Color",
+  metallic: "Metallic",
+  roughness: "Roughness",
+  ior: "IOR",
+  alpha: "Alpha",
+  specular: "Specular IOR Level",
+  transmission: "Transmission Weight",
+  coat: "Coat Weight",
+  coat_roughness: "Coat Roughness",
+  sheen: "Sheen Weight",
+  sheen_roughness: "Sheen Roughness",
+  subsurface: "Subsurface Weight",
+  subsurface_scale_m: "Subsurface Scale",
+  subsurface_radius: "Subsurface Radius",
+  emission_color: "Emission Color",
+  emission_strength: "Emission Strength",
+  anisotropic: "Anisotropic"
+};
+const BK_PRINCIPLED_SCALAR_SOCKET_NAMES = BK_PBR_KEYS.map((key) => BK_PRINCIPLED_SOCKETS[key]);
 const BK_COMMON_KEYS = ["op", "part"];
 const BK_CREATE_KEYS = ["slot", "faces", "name", "preset", "textures", "pattern", "effects"].concat(BK_PBR_KEYS);
 const BK_OP_KEYS = {
@@ -1167,6 +1187,27 @@ function bkInputLinkTo(tree, node, input) {
   return null;
 }
 
+function bkActivePrincipled(tree) {
+  if (!tree) return null;
+  let chosen = null;
+  for (const node of tree.nodes) {
+    if (node.type !== "OUTPUT_MATERIAL") continue;
+    let isActive = false;
+    try { isActive = node.is_active_output === true; } catch (err) { isActive = false; }
+    if (isActive) {
+      chosen = node;
+      break;
+    }
+    if (chosen === null) chosen = node;
+  }
+  if (chosen === null) return null;
+  const surface = chosen.inputs.get("Surface");
+  if (!surface) return null;
+  const link = bkInputLinkTo(tree, chosen, surface);
+  if (!link || !link.from_node || link.from_node.type !== "BSDF_PRINCIPLED") return null;
+  return link.from_node;
+}
+
 
 function bkMaterialNodeSummary(mat) {
   const out = {
@@ -1287,7 +1328,7 @@ function bkDescribeMaterial(mat, uvLayers) {
   }
   if (!mat.use_nodes || !mat.node_tree) return out;
   const tree = mat.node_tree;
-  const bsdf = bkFindNodeByType(tree, "BSDF_PRINCIPLED");
+  const bsdf = bkActivePrincipled(tree) || bkFindNodeByType(tree, "BSDF_PRINCIPLED");
   const normalNode = bkFindNodeByType(tree, "NORMAL_MAP");
   if (normalNode) {
     let space = null;
@@ -1919,7 +1960,7 @@ function bkReconcileUpdateBase(existingMaterial, stored, source) {
   const notes = [];
   const live = bkCaptureMaterial(existingMaterial);
   const tree = existingMaterial && existingMaterial.use_nodes ? existingMaterial.node_tree : null;
-  const bsdf = tree ? bkFindNodeByType(tree, "BSDF_PRINCIPLED") : null;
+  const bsdf = tree ? (bkActivePrincipled(tree) || bkFindNodeByType(tree, "BSDF_PRINCIPLED")) : null;
 
   for (let i = 0; i < BK_PBR_KEYS.length; i++) {
     const key = BK_PBR_KEYS[i];
@@ -2129,7 +2170,7 @@ function bkCaptureMaterial(mat) {
     return { spec: spec, notes: notes, channels: channels };
   }
   const tree = mat.node_tree;
-  const bsdf = bkFindNodeByType(tree, "BSDF_PRINCIPLED");
+  const bsdf = bkActivePrincipled(tree) || bkFindNodeByType(tree, "BSDF_PRINCIPLED");
   if (!bsdf) {
     addNote({
       format: "blend",
@@ -2871,6 +2912,9 @@ function bkNewNode(ctx, type, name) {
     try { node.name = name; } catch (err) { /* auto-suffixed name is fine */ }
     try { node.label = name; } catch (err) { /* optional label */ }
   }
+  if (ctx && ctx.nodeRegions && typeof ctx.nodeRegions.set === "function") {
+    try { ctx.nodeRegions.set(node.name, ctx.currentRegion || "root"); } catch (err) { /* optional */ }
+  }
   return node;
 }
 
@@ -3190,12 +3234,15 @@ function bkTextureImageNode(ctx, texturePlan) {
     texturePlan.extension + "|" + JSON.stringify(texturePlan.mapping || null);
   if (ctx.imageNodesByKey.has(key)) return ctx.imageNodesByKey.get(key);
   const acquired = bkAcquireImage(ctx, ctx.plan, texturePlan);
+  const prevRegion = ctx.currentRegion;
+  ctx.currentRegion = "texture:" + texturePlan.channel;
   const node = bkNewNode(ctx, "ShaderNodeTexImage", "Texture " + texturePlan.channel);
   node.image = acquired.image;
   try { node.interpolation = texturePlan.interpolation; } catch (err) { /* default */ }
   try { node.extension = texturePlan.extension; } catch (err) { /* default */ }
   const vec = bkTextureVector(ctx, texturePlan, "Texture " + texturePlan.channel);
   bkConnect(ctx, vec, bkNodeInput(node, "Vector"), "Texture " + texturePlan.channel + " Vector");
+  ctx.currentRegion = prevRegion;
   const entry = { node: node, image: acquired.image, image_created: acquired.created };
   ctx.imageNodesByKey.set(key, entry);
   return entry;
@@ -3205,16 +3252,26 @@ function bkTextureChannelSocket(ctx, texturePlan, textureNode, wantColor) {
   const node = textureNode.node;
   const selector = texturePlan.channel_selector;
   if (wantColor) return node.outputs.get("Color");
+  const prevRegion = ctx.currentRegion;
+  const region = "texture:" + texturePlan.channel;
   if (texturePlan.channel === "alpha" && selector === null) {
-    return bkRgbToBwNode(ctx, node.outputs.get("Color"), "Texture alpha luminance");
+    ctx.currentRegion = region;
+    const out = bkRgbToBwNode(ctx, node.outputs.get("Color"), "Texture alpha luminance");
+    ctx.currentRegion = prevRegion;
+    return out;
   }
   if (selector === null || selector === undefined) {
-    return bkRgbToBwNode(ctx, node.outputs.get("Color"), "Texture " + texturePlan.channel + " luminance");
+    ctx.currentRegion = region;
+    const out = bkRgbToBwNode(ctx, node.outputs.get("Color"), "Texture " + texturePlan.channel + " luminance");
+    ctx.currentRegion = prevRegion;
+    return out;
   }
   if (selector === "a") return node.outputs.get("Alpha");
   let sep = ctx.separateByNode.get(node);
   if (!sep) {
+    ctx.currentRegion = region;
     sep = bkSeparateColorNode(ctx, node.outputs.get("Color"), "Separate " + texturePlan.channel);
+    ctx.currentRegion = prevRegion;
     ctx.separateByNode.set(node, sep);
   }
   if (selector === "r") return sep.outputs.get("Red");
@@ -3373,6 +3430,8 @@ function bkApplyMaterialSpec(mat, plan) {
     imageNodesByKey: new Map(),
     uvNodes: new Map(),
     separateByNode: new Map(),
+    nodeRegions: new Map(),
+    currentRegion: "root",
     createdImages: []
   };
   const outNode = bkNewNode(ctx, "ShaderNodeOutputMaterial", "Material Output");
@@ -3430,21 +3489,27 @@ function bkApplyMaterialSpec(mat, plan) {
         baseAlphaLinked = true;
       }
     } else if (spec.pattern) {
+      ctx.currentRegion = "pattern";
       const patternNodes = bkPatternBuild(ctx, spec.pattern, "Pattern " + spec.pattern.type);
       state.color = patternNodes.color;
       patternHeight = patternNodes.height;
       if (patternHeight && spec.pattern.bump_strength > 0 && spec.pattern.bump_distance_m > 0) {
         bkAddBumpNode(ctx, state, patternHeight, spec.pattern.bump_strength, spec.pattern.bump_distance_m, "Pattern Bump");
       }
+      ctx.currentRegion = "root";
     } else {
+      ctx.currentRegion = "base_color";
       state.color = bkRgbNode(ctx, spec.base_color, "Base Color");
+      ctx.currentRegion = "root";
     }
     if (aoPlan) {
+      ctx.currentRegion = "texture:ao";
       const aoNode = bkTextureImageNode(ctx, aoPlan);
       const aoColor = aoPlan.channel_selector === null || aoPlan.channel_selector === undefined
         ? bkNodeOutput(aoNode.node, "Color")
         : bkColorFromScalarNode(ctx, bkTextureChannelSocket(ctx, aoPlan, aoNode, false), "AO Scalar");
       state.color = bkMixColorNode(ctx, "MULTIPLY", 1, state.color, aoColor, "AO Multiply");
+      ctx.currentRegion = "root";
     }
   }
 
@@ -3452,16 +3517,21 @@ function bkApplyMaterialSpec(mat, plan) {
     const tn = bkTextureImageNode(ctx, roughPlan);
     state.roughness = bkTextureChannelSocket(ctx, roughPlan, tn, false);
   } else if (hasEffects) {
+    ctx.currentRegion = "effects";
     state.roughness = bkValueNode(ctx, spec.roughness, "Roughness Value");
+    ctx.currentRegion = "root";
   }
   if (metalPlan) {
     const tn = bkTextureImageNode(ctx, metalPlan);
     state.metallic = bkTextureChannelSocket(ctx, metalPlan, tn, false);
   } else if (hasEffects) {
+    ctx.currentRegion = "effects";
     state.metallic = bkValueNode(ctx, spec.metallic, "Metallic Value");
+    ctx.currentRegion = "root";
   }
 
   if (normalPlan) {
+    ctx.currentRegion = "texture:normal";
     const tn = bkTextureImageNode(ctx, normalPlan);
     const nmap = bkNewNode(ctx, "ShaderNodeNormalMap", "Normal Map");
     try { nmap.space = "TANGENT"; } catch (err) { /* default TANGENT */ }
@@ -3469,17 +3539,22 @@ function bkApplyMaterialSpec(mat, plan) {
     bkSetSocketInput(bkNodeInput(nmap, "Strength"), bkClean(normalPlan.strength));
     bkConnect(ctx, bkNodeOutput(tn.node, "Color"), bkNodeInput(nmap, "Color"), "Normal Map Color");
     state.normal = bkNodeOutput(nmap, "Normal");
+    ctx.currentRegion = "root";
   }
 
   if (heightPlan && heightPlan.distance_m > 0 && heightPlan.strength > 0) {
+    ctx.currentRegion = "texture:height";
     const hn = bkTextureImageNode(ctx, heightPlan);
     const heightSocket = bkTextureChannelSocket(ctx, heightPlan, hn, false);
     bkAddBumpNode(ctx, state, heightSocket, heightPlan.strength, heightPlan.distance_m, "Height Bump");
+    ctx.currentRegion = "root";
   }
 
+  ctx.currentRegion = "effects";
   for (let i = 0; i < effects.length; i++) {
     bkApplyEffectNodes(ctx, state, effects[i], i);
   }
+  ctx.currentRegion = "root";
 
   if (needsColorChain && state.color) {
     bkConnect(ctx, state.color, bsdf.inputs.get("Base Color"), "Base Color");
@@ -3505,8 +3580,422 @@ function bkApplyMaterialSpec(mat, plan) {
   return {
     createdImages: ctx.createdImages,
     baseAlphaLinked: baseAlphaLinked,
-    alphaTextureLinked: alphaPlan !== null
+    alphaTextureLinked: alphaPlan !== null,
+    nodeRegions: ctx.nodeRegions
   };
+}
+
+function bkGraphValue(value) {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "number") {
+    if (!bkIsFiniteNumber(value)) return String(value);
+    const rounded = Math.round(value * 1e6) / 1e6;
+    return String(rounded === 0 ? 0 : rounded);
+  }
+  if (typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    for (let i = 0; i < value.length; i++) out.push(bkGraphValue(value[i]));
+    return "[" + out.join(",") + "]";
+  }
+  if (typeof value === "object") {
+    try {
+      const arr = Array.from(value);
+      const out = [];
+      for (let i = 0; i < arr.length; i++) out.push(bkGraphValue(arr[i]));
+      return "[" + out.join(",") + "]";
+    } catch (err) {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function bkNodeGraphDescriptor(node, activeBsdf) {
+  const parts = ["name=" + String(node.name), "type=" + String(node.type)];
+  const properties = [
+    "blend_type", "operation", "uv_map", "space", "interpolation", "extension",
+    "vector_type", "wave_type", "bands_direction", "wave_profile", "feature",
+    "distance", "noise_dimensions", "voronoi_dimensions", "normalize", "invert",
+    "data_type", "clamp_factor", "clamp_result", "use_clamp", "is_active_output"
+  ];
+  for (let i = 0; i < properties.length; i++) {
+    let value;
+    try { value = node[properties[i]]; } catch (err) { continue; }
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      parts.push(properties[i] + "=" + bkGraphValue(value));
+    }
+  }
+  let image = null;
+  try { image = node.image || null; } catch (err) { image = null; }
+  if (image) {
+    let raw = null;
+    try { raw = image.filepath_raw || image.filepath || ""; } catch (err) { raw = ""; }
+    let base = "";
+    if (typeof raw === "string" && raw.length > 0) {
+      const normalized = raw.split(String.fromCharCode(92)).join("/");
+      const split = normalized.split("/");
+      base = split[split.length - 1] || "";
+    }
+    let colorspace = null;
+    try { colorspace = image.colorspace_settings ? image.colorspace_settings.name : null; } catch (err) { colorspace = null; }
+    let alphaMode = null;
+    try { alphaMode = image.alpha_mode || null; } catch (err) { alphaMode = null; }
+    parts.push("image=" + bkGraphValue(image.name) + "|" + bkGraphValue(base) + "|" +
+      bkGraphValue(colorspace) + "|" + bkGraphValue(alphaMode));
+  }
+  let ramp = null;
+  try { ramp = node.color_ramp || null; } catch (err) { ramp = null; }
+  if (ramp) {
+    const rampParts = ["ramp"];
+    try {
+      const elements = ramp.elements;
+      const count = elements.length;
+      for (let i = 0; i < count; i++) {
+        let position = null;
+        let color = null;
+        try { position = elements[i].position; } catch (err) { position = null; }
+        try { color = Array.from(elements[i].color); } catch (err) { color = null; }
+        rampParts.push(bkGraphValue(position) + ":" + bkGraphValue(color));
+      }
+    } catch (err) { /* default ramp */ }
+    try { rampParts.push("interpolation=" + bkGraphValue(ramp.interpolation)); } catch (err) { /* optional */ }
+    parts.push(rampParts.join(","));
+  }
+  if (node.inputs) {
+    let index = 0;
+    for (const input of node.inputs) {
+      let skipDefault = false;
+      if (node === activeBsdf && BK_PRINCIPLED_SCALAR_SOCKET_NAMES.indexOf(input.name) !== -1) {
+        skipDefault = true;
+      }
+      let defaultValue = null;
+      if (!skipDefault) {
+        try { defaultValue = bkInputDefault(input); } catch (err) { defaultValue = null; }
+      }
+      parts.push("in[" + index + "]=" + String(input.name || "") +
+        (skipDefault ? "=<scalar>" : "=" + bkGraphValue(defaultValue)));
+      index++;
+    }
+  }
+  return parts.join(";");
+}
+
+function bkGraphSnapshot(tree, nodeRegions) {
+  const activeBsdf = bkActivePrincipled(tree);
+  const nodes = [];
+  const nodeMap = {};
+  if (tree) {
+    for (const node of tree.nodes) {
+      const descriptor = bkNodeGraphDescriptor(node, activeBsdf);
+      let region = "root";
+      if (nodeRegions && typeof nodeRegions.get === "function") {
+        try {
+          const found = nodeRegions.get(node.name);
+          if (typeof found === "string" && found.length > 0) region = found;
+        } catch (err) { /* default region */ }
+      }
+      nodes.push({
+        name: String(node.name),
+        type: String(node.type),
+        region: region,
+        descriptor: descriptor
+      });
+      nodeMap[String(node.name)] = { type: String(node.type), descriptor: descriptor };
+    }
+  }
+  nodes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const links = [];
+  if (tree) {
+    for (const link of tree.links) {
+      const fromNode = link.from_node ? String(link.from_node.name) : "";
+      const fromSocket = link.from_socket ? String(link.from_socket.name) : "";
+      const toNode = link.to_node ? String(link.to_node.name) : "";
+      const toSocket = link.to_socket ? String(link.to_socket.name) : "";
+      links.push({
+        from_node: fromNode,
+        from_socket: fromSocket,
+        to_node: toNode,
+        to_socket: toSocket,
+        key: fromNode + "." + fromSocket + "->" + toNode + "." + toSocket
+      });
+    }
+  }
+  links.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const storedLinks = [];
+  for (let i = 0; i < links.length; i++) {
+    storedLinks.push({
+      from_node: links[i].from_node,
+      from_socket: links[i].from_socket,
+      to_node: links[i].to_node,
+      to_socket: links[i].to_socket
+    });
+  }
+  return {
+    stored: JSON.stringify({ schema: 1, nodes: nodes, links: storedLinks }),
+    nodes: nodeMap,
+    links: links
+  };
+}
+
+function bkCompareGraphSnapshots(storedRaw, liveSnapshot) {
+  let stored = null;
+  if (typeof storedRaw === "string" && storedRaw.length > 0) {
+    try { stored = JSON.parse(storedRaw); } catch (err) { stored = null; }
+  }
+  if (!stored || stored.schema !== 1 || !Array.isArray(stored.nodes) || !Array.isArray(stored.links)) {
+    return { available: false, matches: false };
+  }
+  const storedNodes = {};
+  for (let i = 0; i < stored.nodes.length; i++) {
+    const entry = stored.nodes[i];
+    if (!entry || typeof entry.name !== "string" || typeof entry.descriptor !== "string") {
+      return { available: false, matches: false };
+    }
+    storedNodes[entry.name] = {
+      type: typeof entry.type === "string" ? entry.type : "",
+      region: typeof entry.region === "string" ? entry.region : "root",
+      descriptor: entry.descriptor
+    };
+  }
+  const changed = [];
+  const missing = [];
+  const added = [];
+  const storedNames = Object.keys(storedNodes).sort();
+  const liveNames = Object.keys(liveSnapshot.nodes).sort();
+  for (let i = 0; i < storedNames.length; i++) {
+    const name = storedNames[i];
+    const live = liveSnapshot.nodes[name];
+    if (!live) missing.push(name);
+    else if (live.descriptor !== storedNodes[name].descriptor) changed.push(name);
+  }
+  for (let i = 0; i < liveNames.length; i++) {
+    if (!storedNodes[liveNames[i]]) added.push(liveNames[i]);
+  }
+  const storedLinkMap = {};
+  for (let i = 0; i < stored.links.length; i++) {
+    const l = stored.links[i];
+    if (!l || typeof l.from_node !== "string" || typeof l.to_node !== "string") continue;
+    const key = l.from_node + "." + String(l.from_socket || "") + "->" +
+      l.to_node + "." + String(l.to_socket || "");
+    storedLinkMap[key] = l;
+  }
+  const liveLinkMap = {};
+  for (let i = 0; i < liveSnapshot.links.length; i++) liveLinkMap[liveSnapshot.links[i].key] = liveSnapshot.links[i];
+  const linksAdded = [];
+  const linksRemoved = [];
+  const storedKeys = Object.keys(storedLinkMap).sort();
+  const liveKeys = Object.keys(liveLinkMap).sort();
+  for (let i = 0; i < storedKeys.length; i++) {
+    if (!liveLinkMap[storedKeys[i]]) linksRemoved.push(storedLinkMap[storedKeys[i]]);
+  }
+  for (let i = 0; i < liveKeys.length; i++) {
+    if (!storedLinkMap[liveKeys[i]]) linksAdded.push(liveLinkMap[liveKeys[i]]);
+  }
+  return {
+    available: true,
+    matches: changed.length === 0 && missing.length === 0 && added.length === 0 &&
+      linksAdded.length === 0 && linksRemoved.length === 0,
+    changed: changed,
+    missing: missing,
+    added: added,
+    linksAdded: linksAdded,
+    linksRemoved: linksRemoved,
+    storedNodes: storedNodes
+  };
+}
+
+function bkAllowedRebuildRegions(source) {
+  if (source.preset !== undefined && source.preset !== null) return { all: true, map: {} };
+  const map = {};
+  if (source.pattern !== undefined) map["pattern"] = true;
+  if (source.effects !== undefined) map["effects"] = true;
+  if (source.textures !== undefined) {
+    if (source.textures === null) {
+      const channels = ["base_color", "metallic", "roughness", "normal", "ao", "emission", "alpha", "height"];
+      for (let i = 0; i < channels.length; i++) map["texture:" + channels[i]] = true;
+      map["base_color"] = true;
+    } else if (bkIsObject(source.textures)) {
+      const keys = Object.keys(source.textures);
+      for (let i = 0; i < keys.length; i++) {
+        map["texture:" + keys[i]] = true;
+        if (keys[i] === "base_color") map["base_color"] = true;
+      }
+    }
+  }
+  return { all: false, map: map };
+}
+
+function bkRebuildSafetyConflicts(existingMaterial, stored, source, liveSnapshot, storedSnapshotRaw) {
+  const conflicts = [];
+  if (source.preset !== undefined && source.preset !== null) return conflicts;
+  const allowed = bkAllowedRebuildRegions(source);
+  const regionAllowed = (region) => allowed.all || (typeof region === "string" && allowed.map[region] === true);
+  if (stored !== null) {
+    if (typeof storedSnapshotRaw !== "string" || storedSnapshotRaw.length === 0) {
+      conflicts.push({
+        channel: "material", kind: "graph_snapshot_missing",
+        message: "stored material metadata has no recorded graph snapshot; a rebuild cannot prove which live nodes are unrequested"
+      });
+      return conflicts;
+    }
+    const comparison = bkCompareGraphSnapshots(storedSnapshotRaw, liveSnapshot);
+    if (!comparison.available) {
+      conflicts.push({
+        channel: "material", kind: "graph_snapshot_invalid",
+        message: "stored graph snapshot is invalid and cannot prove rebuild safety"
+      });
+      return conflicts;
+    }
+    if (comparison.matches) return conflicts;
+    for (let i = 0; i < comparison.changed.length; i++) {
+      const name = comparison.changed[i];
+      const region = comparison.storedNodes[name].region;
+      if (!regionAllowed(region)) {
+        conflicts.push({
+          channel: "shader_graph", kind: "unpreserved_live_node_change",
+          message: "live node '" + name + "' differs from recorded metadata and is outside the explicitly replaced regions",
+          node: name, node_region: region
+        });
+      }
+    }
+    for (let i = 0; i < comparison.missing.length; i++) {
+      const name = comparison.missing[i];
+      const region = comparison.storedNodes[name].region;
+      if (!regionAllowed(region)) {
+        conflicts.push({
+          channel: "shader_graph", kind: "unpreserved_live_node_missing",
+          message: "recorded node '" + name + "' is missing from the live graph and is outside the explicitly replaced regions",
+          node: name, node_region: region
+        });
+      }
+    }
+    for (let i = 0; i < comparison.added.length; i++) {
+      conflicts.push({
+        channel: "shader_graph", kind: "unrecorded_live_node_added",
+        message: "live graph contains unrecorded node '" + comparison.added[i] + "' that a rebuild would discard",
+        node: comparison.added[i]
+      });
+    }
+    const linkConflicts = [];
+    const checkLinks = (links, label) => {
+      for (let i = 0; i < links.length; i++) {
+        const l = links[i];
+        const fromRegion = comparison.storedNodes[l.from_node] ? comparison.storedNodes[l.from_node].region : null;
+        const toRegion = comparison.storedNodes[l.to_node] ? comparison.storedNodes[l.to_node].region : null;
+        const ok = fromRegion !== null && toRegion !== null &&
+          regionAllowed(fromRegion) && regionAllowed(toRegion);
+        if (!ok) {
+          linkConflicts.push({
+            channel: "shader_graph", kind: "unpreserved_live_link_change",
+            message: "live link " + label + " '" + l.from_node + "->" + l.to_node +
+              "' involves nodes outside the explicitly replaced regions",
+            from_node: l.from_node, to_node: l.to_node
+          });
+        }
+      }
+    };
+    checkLinks(comparison.linksAdded, "added");
+    checkLinks(comparison.linksRemoved, "removed");
+    for (let i = 0; i < linkConflicts.length; i++) conflicts.push(linkConflicts[i]);
+    return conflicts;
+  }
+  const captured = bkCaptureMaterial(existingMaterial);
+  const unmanagedKinds = [
+    "unmanaged_material_replaced", "unmanaged_input_chain_replaced",
+    "unmanaged_normal_chain_replaced", "unmanaged_nodes_replaced",
+    "unmanaged_texture_mapping_replaced"
+  ];
+  for (let i = 0; i < captured.notes.length; i++) {
+    const note = captured.notes[i];
+    if (unmanagedKinds.indexOf(note.kind) !== -1) {
+      conflicts.push({
+        channel: "shader_graph", kind: "unmanaged_graph_rebuild_unproven",
+        message: "rebuild would replace unmanaged live nodes that cannot be reconstructed from metadata: " + note.kind,
+        detail: note.detail || null
+      });
+    }
+  }
+  return conflicts;
+}
+
+function bkInPlaceScalarConflicts(existingMaterial, source) {
+  const requested = [];
+  for (let i = 0; i < BK_PBR_KEYS.length; i++) {
+    const key = BK_PBR_KEYS[i];
+    if (source[key] !== undefined && source[key] !== null) requested.push(key);
+  }
+  const conflicts = [];
+  if (requested.length === 0) {
+    return { requested: requested, conflicts: conflicts, bsdf: null, tree: null };
+  }
+  const tree = existingMaterial && existingMaterial.use_nodes ? existingMaterial.node_tree : null;
+  const bsdf = tree ? bkActivePrincipled(tree) : null;
+  if (bsdf === null) {
+    conflicts.push({
+      channel: "material", kind: "active_principled_not_direct",
+      message: "update cannot write scalar inputs in place because the active Material Output Surface is not directly linked to a Principled BSDF"
+    });
+    return { requested: requested, conflicts: conflicts, bsdf: null, tree: tree };
+  }
+  for (let i = 0; i < requested.length; i++) {
+    const key = requested[i];
+    const socketName = BK_PRINCIPLED_SOCKETS[key];
+    const socket = bsdf.inputs.get(socketName);
+    if (!socket) {
+      conflicts.push({
+        channel: key, kind: "principled_socket_missing",
+        message: "active Principled BSDF has no '" + socketName + "' input for " + key,
+        socket: socketName
+      });
+      continue;
+    }
+    const link = bkInputLinkTo(tree, bsdf, socket);
+    if (link && link.from_node) {
+      conflicts.push({
+        channel: key, kind: "requested_input_connected",
+        message: "requested scalar input '" + socketName + "' is connected to '" +
+          link.from_node.name + "' (" + link.from_node.type + "); in-place update only writes unconnected inputs",
+        socket: socketName, source_node: link.from_node.name, source_type: link.from_node.type
+      });
+    }
+  }
+  return { requested: requested, conflicts: conflicts, bsdf: bsdf, tree: tree };
+}
+
+function bkGraphMetadataState(stored, storedSnapshotRaw, liveSnapshot) {
+  if (stored === null) {
+    return {
+      status: "unverified",
+      reason: "material has no recorded graph snapshot; unrequested metadata is not proven against the preserved live graph"
+    };
+  }
+  if (typeof storedSnapshotRaw !== "string" || storedSnapshotRaw.length === 0) {
+    return {
+      status: "unverified",
+      reason: "stored material metadata has no recorded graph snapshot; unrequested recorded fields are not proven against the preserved live graph"
+    };
+  }
+  const comparison = bkCompareGraphSnapshots(storedSnapshotRaw, liveSnapshot);
+  if (comparison.available && comparison.matches) {
+    return { status: "synced", reason: "" };
+  }
+  return {
+    status: "stale",
+    reason: "live shader graph differs from the recorded graph snapshot; unrequested recorded metadata may be stale"
+  };
+}
+
+function bkRaiseBindingConflicts(conflicts) {
+  const labels = [];
+  for (let i = 0; i < conflicts.length; i++) {
+    const conflict = conflicts[i];
+    labels.push(String(conflict.channel || "material") + " (" + String(conflict.kind || "conflict") + ")");
+  }
+  throw bkFail("BINDING_CONFLICT",
+    "material: update cannot be applied safely: " + labels.join("; "),
+    "Preserve the live graph by updating unconnected Principled inputs or explicitly request replacement of the affected channels/pattern; no scene writes were made",
+    { conflicts: conflicts });
 }
 
 function bkMaterialMetadata(spec, plan) {
@@ -3568,7 +4057,10 @@ function bkMaterialMetadata(spec, plan) {
     },
     normal_convention: "OpenGL +Y",
     color_space: "sRGB base_color/emission; Non-Color data textures",
-    units: "meters"
+    units: "meters",
+    metadata_status: plan && plan.metadataStatus ? plan.metadataStatus : "synced",
+    metadata_reason: plan && plan.metadataReason ? plan.metadataReason : "",
+    graph_snapshot: plan && plan.graphSnapshotForWrite !== undefined ? plan.graphSnapshotForWrite : null
   };
 }
 
@@ -3590,6 +4082,13 @@ function bkWriteMaterialProps(mat, bkId, meta) {
   mat["bk_up_axis"] = "Z";
   mat["bk_width_axis"] = "X";
   mat["bk_front_axis"] = "-Y";
+  mat["bk_metadata_sync"] = meta.metadata_status || "synced";
+  mat["bk_metadata_reason"] = meta.metadata_reason || "";
+  if (meta.graph_snapshot !== undefined && meta.graph_snapshot !== null) {
+    mat["bk_graph_snapshot"] = meta.graph_snapshot;
+  } else if (bkCustomPropInfo(mat, "bk_graph_snapshot").present) {
+    delete mat["bk_graph_snapshot"];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3933,7 +4432,14 @@ function bkPlanMaterial(rawParams) {
     spec: null,
     effectiveSpec: null,
     textures: null,
-    captureNotes: []
+    captureNotes: [],
+    updateMode: null,
+    requestedScalars: [],
+    metadataStatus: "synced",
+    metadataReason: "",
+    graphSnapshotForWrite: null,
+    graphSnapshotBefore: null,
+    storedGraphSnapshotBefore: null
   };
 
   if (opRaw === "create") {
@@ -3976,14 +4482,7 @@ function bkPlanMaterial(rawParams) {
         baseSpec = stored;
       } else {
         const reconciled = bkReconcileUpdateBase(existingMaterial, stored, source);
-        if (reconciled.conflicts.length > 0) {
-          const labels = reconciled.conflicts.map((conflict) =>
-            String(conflict.channel || "material") + " (" + String(conflict.kind || "conflict") + ")");
-          throw bkFail("BINDING_CONFLICT",
-            "material: update cannot reconcile live node bindings with stored metadata: " + labels.join("; "),
-            "Restore the recorded node binding or pass explicit texture/pattern options for the conflicted channels; no scene writes were made",
-            { conflicts: reconciled.conflicts });
-        }
+        if (reconciled.conflicts.length > 0) bkRaiseBindingConflicts(reconciled.conflicts);
         baseSpec = reconciled.spec;
         notes = reconciled.notes;
       }
@@ -3993,6 +4492,42 @@ function bkPlanMaterial(rawParams) {
       notes = captured.notes;
     }
     const spec = bkResolveMaterialSpec(source, baseSpec, "update");
+    const structuralKeys = [];
+    if (source.preset !== undefined && source.preset !== null) structuralKeys.push("preset");
+    if (source.textures !== undefined) structuralKeys.push("textures");
+    if (source.pattern !== undefined) structuralKeys.push("pattern");
+    if (source.effects !== undefined) structuralKeys.push("effects");
+    const updateMode = structuralKeys.length > 0 ? "rebuild" : "in_place";
+    const updateTree = existingMaterial && existingMaterial.use_nodes ? existingMaterial.node_tree : null;
+    let storedSnapshotRaw = null;
+    try {
+      const snapshotValue = existingMaterial["bk_graph_snapshot"];
+      if (typeof snapshotValue === "string" && snapshotValue.length > 0) storedSnapshotRaw = snapshotValue;
+    } catch (err) {
+      storedSnapshotRaw = null;
+    }
+    const liveSnapshot = bkGraphSnapshot(updateTree, null);
+    plan.graphSnapshotBefore = liveSnapshot.stored;
+    plan.storedGraphSnapshotBefore = storedSnapshotRaw;
+    if (updateMode === "in_place") {
+      const inPlace = bkInPlaceScalarConflicts(existingMaterial, source);
+      if (inPlace.conflicts.length > 0) bkRaiseBindingConflicts(inPlace.conflicts);
+      plan.updateMode = "in_place";
+      plan.requestedScalars = inPlace.requested.slice();
+      const metadataState = bkGraphMetadataState(stored, storedSnapshotRaw, liveSnapshot);
+      plan.metadataStatus = metadataState.status;
+      plan.metadataReason = metadataState.reason;
+      plan.graphSnapshotForWrite = storedSnapshotRaw;
+      notes = [];
+    } else {
+      const rebuildConflicts = bkRebuildSafetyConflicts(
+        existingMaterial, stored, source, liveSnapshot, storedSnapshotRaw);
+      if (rebuildConflicts.length > 0) bkRaiseBindingConflicts(rebuildConflicts);
+      plan.updateMode = "rebuild";
+      plan.metadataStatus = "synced";
+      plan.metadataReason = "";
+      plan.graphSnapshotForWrite = null;
+    }
     const textures = bkPlanTextures(spec, meshInfo);
     const effectiveSpec = textures.effectiveSpec;
 
@@ -4324,6 +4859,55 @@ function bkCollectAllBkIds() {
   return used;
 }
 
+function bkPrepareBuiltMaterialMetadata(mat, plan, applied) {
+  const snapshot = bkGraphSnapshot(mat.node_tree,
+    applied && applied.nodeRegions ? applied.nodeRegions : null);
+  plan.materialMetadata.graph_snapshot = snapshot.stored;
+  plan.materialMetadata.metadata_status = "synced";
+  plan.materialMetadata.metadata_reason = "";
+  plan.metadataStatus = "synced";
+  plan.metadataReason = "";
+  plan.graphSnapshotForWrite = snapshot.stored;
+}
+
+function bkApplyInPlaceScalarUpdates(mat, plan) {
+  const requested = plan.requestedScalars || [];
+  if (requested.length === 0) return;
+  const tree = mat && mat.use_nodes ? mat.node_tree : null;
+  const bsdf = tree ? bkActivePrincipled(tree) : null;
+  if (!bsdf) {
+    throw bkFail("STALE_PLAN",
+      "active Material Output Surface is no longer directly linked to a Principled BSDF",
+      "Rerun the material update after repairing the shader graph");
+  }
+  for (let i = 0; i < requested.length; i++) {
+    const key = requested[i];
+    const socketName = BK_PRINCIPLED_SOCKETS[key];
+    const socket = bsdf.inputs.get(socketName);
+    if (!socket) {
+      throw bkFail("STALE_PLAN",
+        "active Principled BSDF lost input '" + socketName + "' before in-place update",
+        "Rerun the material update after repairing the shader graph", { channel: key, socket: socketName });
+    }
+    const link = bkInputLinkTo(tree, bsdf, socket);
+    if (link && link.from_node) {
+      throw bkFail("STALE_PLAN",
+        "requested input '" + socketName + "' became connected before in-place update",
+        "Rerun the material update; in-place scalar writes require an unconnected input",
+        { channel: key, socket: socketName, source_node: link.from_node.name });
+    }
+    const value = plan.effectiveSpec[key];
+    if (key === "base_color" || key === "emission_color") {
+      const linear = bkSrgbToLinear(value);
+      bkSetPrincipledValue(bsdf, socketName, [linear[0], linear[1], linear[2], 1]);
+    } else if (key === "subsurface_radius" && Array.isArray(value)) {
+      bkSetPrincipledValue(bsdf, socketName, value.slice());
+    } else {
+      bkSetPrincipledValue(bsdf, socketName, value);
+    }
+  }
+}
+
 function bkCommitMaterialPlan(plan) {
   if (!plan || plan.kind !== "material-plan" || plan.generator !== BK_GENERATOR) {
     throw bkFail("INTERNAL_ERROR",
@@ -4419,6 +5003,7 @@ function bkCommitMaterialPlan(plan) {
     }
     mat.use_nodes = true;
     applied = bkApplyMaterialSpec(mat, plan);
+    bkPrepareBuiltMaterialMetadata(mat, plan, applied);
     bkWriteMaterialProps(mat, plan.materialId, plan.materialMetadata);
     mesh.materials.append(mat);
     if (mesh.materials.length !== plan.slot + 1 || mesh.materials[plan.slot] !== mat) {
@@ -4431,6 +5016,7 @@ function bkCommitMaterialPlan(plan) {
     committedMaterial = mat;
   } else if (plan.op === "update") {
     let mat;
+    const inPlaceUpdate = plan.updateMode === "in_place";
     if (plan.materialAction === "copy") {
       mat = plan.existingMaterial.copy();
       mat.name = plan.materialName;
@@ -4439,8 +5025,13 @@ function bkCommitMaterialPlan(plan) {
           "material copy name '" + plan.materialName + "' was reassigned to '" + mat.name + "' during commit",
           "Provide an unused material name or omit name to derive one", { material: plan.materialName });
       }
-      mat.use_nodes = true;
-      applied = bkApplyMaterialSpec(mat, plan);
+      if (inPlaceUpdate) {
+        bkApplyInPlaceScalarUpdates(mat, plan);
+      } else {
+        mat.use_nodes = true;
+        applied = bkApplyMaterialSpec(mat, plan);
+        bkPrepareBuiltMaterialMetadata(mat, plan, applied);
+      }
       bkWriteMaterialProps(mat, plan.materialId, plan.materialMetadata);
       if (plan.slotLink === "DATA") {
         mesh.materials[plan.slot] = mat;
@@ -4457,8 +5048,13 @@ function bkCommitMaterialPlan(plan) {
             "Provide an unused material name or omit name", { material: plan.materialName });
         }
       }
-      mat.use_nodes = true;
-      applied = bkApplyMaterialSpec(mat, plan);
+      if (inPlaceUpdate) {
+        bkApplyInPlaceScalarUpdates(mat, plan);
+      } else {
+        mat.use_nodes = true;
+        applied = bkApplyMaterialSpec(mat, plan);
+        bkPrepareBuiltMaterialMetadata(mat, plan, applied);
+      }
       bkWriteMaterialProps(mat, plan.keepExistingId ? plan.materialId : bkMaterialBkId(mat.name), plan.materialMetadata);
     }
     committedMaterial = mat;
@@ -4506,8 +5102,32 @@ function bkBuildMaterialResult(plan) {
   };
   const changed = plan.op === "assign" ? committed.changedFaces > 0 : true;
   const checks = bkBuildChecks(plan, materialReport, cowInfo);
+  if (plan.op === "update" && plan.metadataStatus && plan.metadataStatus !== "synced") {
+    checks.push({
+      rule: "material.metadata_sync",
+      status: "warn",
+      severity: "optional",
+      part: plan.params.part,
+      material: actualName,
+      slot: plan.slot,
+      measured: plan.metadataStatus,
+      unit: "metadata sync",
+      threshold: "synced",
+      evidence: { reason: plan.metadataReason || null, update_mode: plan.updateMode }
+    });
+  }
   const losses = bkBuildLosses(materialReport, plan.captureNotes);
   const effectiveSpec = plan.effectiveSpec;
+  const metadataStatus = plan.metadataStatus || "synced";
+  const metadataInfo = {
+    status: metadataStatus,
+    synced: metadataStatus === "synced",
+    recorded_spec_complete: metadataStatus === "synced",
+    reason: plan.metadataReason ? plan.metadataReason : null,
+    update_mode: plan.op === "create" ? "create" : (plan.updateMode || null),
+    live_graph_preserved: plan.updateMode === "in_place",
+    requested_scalars: plan.requestedScalars ? plan.requestedScalars.slice() : []
+  };
   const paramsSummary = {
     op: plan.params.op,
     part: plan.params.part,
@@ -4606,12 +5226,15 @@ function bkBuildMaterialResult(plan) {
       slot_link: slotRow ? slotRow.link : null,
       name_derived: plan.nameWasDerived,
       face_count: plan.faces ? plan.faces.count : 0,
-      changed_faces: committed.changedFaces
+      changed_faces: committed.changedFaces,
+      update_mode: plan.updateMode || null,
+      requested_scalars: plan.requestedScalars ? plan.requestedScalars.slice() : []
     },
     material: materialReport,
     checks: checks,
     losses: losses
   };
+  if (plan.op === "create" || plan.op === "update") out.metadata = metadataInfo;
   return out;
 }
 
@@ -4633,7 +5256,7 @@ function bkPreflightMaterial(rawParams) {
   try {
     const plan = bkPlanMaterial(rawParams);
     if (plan.op === "inspect") return plan.result;
-    return {
+    const out = {
       ok: true,
       changed: false,
       read_only: false,
@@ -4655,11 +5278,24 @@ function bkPreflightMaterial(rawParams) {
         material_name: plan.materialName,
         material_bk_id: plan.materialId,
         material_action: plan.materialAction,
-        slot: plan.slot
+        slot: plan.slot,
+        update_mode: plan.updateMode || null,
+        requested_scalars: plan.requestedScalars ? plan.requestedScalars.slice() : []
       },
       params: plan.params,
       plan: plan
     };
+    if (plan.op === "update") {
+      out.metadata = {
+        status: plan.metadataStatus || "synced",
+        synced: (plan.metadataStatus || "synced") === "synced",
+        reason: plan.metadataReason ? plan.metadataReason : null,
+        update_mode: plan.updateMode || null,
+        live_graph_preserved: plan.updateMode === "in_place",
+        requested_scalars: plan.requestedScalars ? plan.requestedScalars.slice() : []
+      };
+    }
+    return out;
   } catch (err) {
     if (err && err.bkMaterial) return bkFailure(err);
     throw err;
