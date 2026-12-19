@@ -76,7 +76,7 @@ describe('derivePrimaryStatus', () => {
   it('labels loading as Updating when a model is already on screen', () => {
     expect(presentStatus('loading', true).label).toBe('Updating');
     expect(presentStatus('loading', false).label).toBe('Loading');
-    expect(presentStatus('live', true)).toEqual({ status: 'live', label: 'Live', tone: 'live' });
+    expect(presentStatus('live', true)).toEqual({ status: 'live', label: 'Up to date', tone: 'live' });
     expect(presentStatus('stale', true)).toEqual({ status: 'stale', label: 'Stale preview', tone: 'amber' });
     expect(presentStatus('empty', false)).toEqual({ status: 'empty', label: 'Empty', tone: 'neutral' });
     expect(presentStatus('reconnecting', true).tone).toBe('amber');

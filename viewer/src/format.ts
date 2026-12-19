@@ -33,10 +33,15 @@ export function formatTriangleCount(value: number): string {
   return Math.round(value).toLocaleString('en-US');
 }
 
+const REVISION_LABEL = /^rev-\d+(?:-\d+)?$/i;
+
 export function shortRevision(value: string | null | undefined, length = 8): string {
   const trimmed = (value ?? '').trim();
   if (trimmed.length === 0) {
     return '—';
+  }
+  if (REVISION_LABEL.test(trimmed)) {
+    return trimmed;
   }
   return trimmed.length > length ? trimmed.slice(0, length) : trimmed;
 }

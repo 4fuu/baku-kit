@@ -21,7 +21,7 @@ import {
   type Manifest,
   type ResolvedComparison,
 } from './manifest';
-import { disposeObject3D, type ModelInfo, type PartInfo } from './model-index';
+import { disposeObject3D, type GltfAssociations, type ModelInfo, type PartInfo } from './model-index';
 import { ManifestPoller, PollError, type PollFailureMeta, type PollSuccessMeta } from './poller';
 import {
   SceneView,
@@ -126,6 +126,11 @@ interface ReadyModel {
 interface TargetModel {
   url: string;
   revision: string | null;
+}
+
+interface ParsedModel {
+  root: Object3D;
+  associations: GltfAssociations | null;
 }
 
 const GLB_CACHE_LIMIT = 8;
@@ -236,7 +241,7 @@ export class ViewerApp {
   readonly manifestUrl: string;
   private readonly licenseNotices: string;
   private readonly view: SceneView;
-  private readonly loads = new LatestLoad<Object3D>();
+  private readonly loads = new LatestLoad<ParsedModel>();
   private readonly poller: ManifestPoller<Manifest>;
   private readonly glbCache = new Map<string, ArrayBuffer>();
 
@@ -579,13 +584,13 @@ export class ViewerApp {
       .then((outcome) => {
         if (outcome.status === 'discarded') {
           if (outcome.value) {
-            disposeObject3D(outcome.value);
+            disposeObject3D(outcome.value.root);
           }
           return;
         }
         if (this.loadTarget !== target) {
           if (outcome.status === 'loaded') {
-            disposeObject3D(outcome.value);
+            disposeObject3D(outcome.value.root);
           }
           return;
         }
@@ -600,7 +605,7 @@ export class ViewerApp {
         }
 
         try {
-          const info = this.view.setModel(outcome.value, target.revision);
+          const info = this.view.setModel(outcome.value.root, target.revision, outcome.value.associations);
           this.modelInfo = info;
           this.modelReady = { url, revision: target.revision };
           this.expandedIds = new Set(info.parts.filter((part) => part.childIds.length > 0).map((part) => part.id));
@@ -612,7 +617,7 @@ export class ViewerApp {
           this.renderAll();
           this.announceIfStatusChanged();
         } catch (reason) {
-          disposeObject3D(outcome.value);
+          disposeObject3D(outcome.value.root);
           this.loadTarget = null;
           this.loadProgress = null;
           this.loadError = { url, revision: target.revision, message: cleanGlbError(reason) };
@@ -627,7 +632,7 @@ export class ViewerApp {
     url: string,
     signal: AbortSignal,
     onProgress: (fraction: number | null) => void,
-  ): Promise<Object3D> {
+  ): Promise<ParsedModel> {
     let buffer = this.glbCache.get(url);
     if (buffer) {
       this.glbCache.delete(url);
@@ -662,7 +667,8 @@ export class ViewerApp {
     try {
       const basePath = new URL('.', url).href;
       const gltf = await loader.parseAsync(buffer, basePath);
-      return gltf.scene;
+      const associations = (gltf.parser?.associations ?? null) as unknown as GltfAssociations | null;
+      return { root: gltf.scene, associations };
     } catch (reason) {
       throw new Error(cleanGlbError(reason));
     }
@@ -1204,9 +1210,9 @@ export class ViewerApp {
     overlayLayer.hidden = !showOverlay;
     if (showOverlay && this.comparison) {
       const overlay = $id<HTMLImageElement>('overlay-image');
-      if (overlay.dataset.url !== this.comparison.overlay) {
-        overlay.dataset.url = this.comparison.overlay;
-        overlay.src = this.comparison.overlay;
+      if (overlay.dataset.url !== this.comparison.right) {
+        overlay.dataset.url = this.comparison.right;
+        overlay.src = this.comparison.right;
       }
     }
 
@@ -1222,7 +1228,7 @@ export class ViewerApp {
   private statusTooltip(status: PrimaryStatus): string {
     switch (status) {
       case 'live':
-        return 'Manifest is reachable and the displayed revision is on screen';
+        return 'Published manifest is loaded. This view reflects Baku Kit publications, not direct edits in Blender. Refresh after edit.';
       case 'stale':
         return 'The preview is behind the scene head';
       case 'loading':
@@ -1454,7 +1460,7 @@ export class ViewerApp {
         <div class="review-section__head">
           <div>
             <h3>Reference overlay</h3>
-            <p>Layer the supplied overlay over the live 3D stage.</p>
+            <p>Layer the aligned right render over the live 3D stage.</p>
           </div>
           <button type="button" class="switch" role="switch" aria-checked="${this.referenceOverlay && !this.compareMode}" aria-label="Reference overlay" data-action="toggle-reference" ${this.compareMode || !this.modelInfo ? 'disabled' : ''}></button>
         </div>
@@ -1467,12 +1473,11 @@ export class ViewerApp {
       <div class="review-section">
         <div class="review-legend">
           <div class="review-legend__item"><span class="variant-tag">A</span><span>Left variant render</span></div>
-          <div class="review-legend__item"><span class="variant-tag variant-tag--b">B</span><span>Right variant render</span></div>
-          <div class="review-legend__item"><span class="variant-tag variant-tag--overlay">O</span><span>Matched overlay layer</span></div>
+          <div class="review-legend__item"><span class="variant-tag variant-tag--b">B</span><span>Right variant · Ref / overlay layer</span></div>
           <div class="review-legend__item"><span class="variant-tag variant-tag--diff">Δ</span><span>Difference image</span></div>
         </div>
       </div>
-      <div class="review-note">${iconMarkup('info')}<span>Opening the board never moves the 3D camera. Image and GLB URLs are immutable and relative to <code>manifest.json</code>.</span></div>`;
+      <div class="review-note">${iconMarkup('info')}<span>Compare Overlay blends right over left live; the CLI-composited <code>overlay.png</code> is not layered again. Opening the board never moves the 3D camera.</span></div>`;
   }
 
   private renderCompareBoard(): void {
@@ -1527,15 +1532,15 @@ export class ViewerApp {
       markup = `
         <div class="compare-single">
           <div class="compare-single__bar">
-            <span class="variant-tag variant-tag--overlay">A+</span><span class="variant-name">Overlay</span><span class="variant-caption">Left variant + matched overlay layer</span>
+            <span class="variant-tag variant-tag--overlay">A/B</span><span class="variant-name">Overlay</span><span class="variant-caption">Left + right · interactive opacity</span>
           </div>
           <div class="compare-single__stage">
             <div class="image-stack">
               <div class="image-skeleton"></div>
               <img class="compare-image compare-image--base" data-compare-key="left" data-layer="base" alt="Left variant base render" draggable="false" decoding="async">
-              <img class="compare-image compare-image--overlay" data-compare-key="overlay" data-layer="overlay" alt="Matched overlay layer" draggable="false" decoding="async">
+              <img class="compare-image compare-image--overlay" data-compare-key="right" data-layer="overlay" alt="Right variant overlay layer" draggable="false" decoding="async">
             </div>
-            <div class="image-fallback">${iconMarkup('alert')}<span>Overlay layer unavailable</span></div>
+            <div class="image-fallback">${iconMarkup('alert')}<span>Right overlay layer unavailable</span></div>
           </div>
         </div>`;
     } else {
@@ -1556,7 +1561,6 @@ export class ViewerApp {
     const keyToUrl: Record<string, string> = {
       left: comparison.left,
       right: comparison.right,
-      overlay: comparison.overlay,
       difference: comparison.difference,
     };
     content.querySelectorAll<HTMLImageElement>('img[data-compare-key]').forEach((image) => {

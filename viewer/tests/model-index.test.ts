@@ -28,15 +28,17 @@ function mesh(
 }
 
 describe('bk_id extras and Blender dimensions', () => {
-  it('reads string and numeric bk_id extras and ignores empty values', () => {
+  it('accepts exact nonempty string bk_id extras and rejects numeric values', () => {
     const object = new Group();
     expect(readBkId(object)).toBeNull();
     object.userData.bk_id = '  seat_cushion  ';
-    expect(readBkId(object)).toBe('seat_cushion');
-    object.userData.bk_id = 42;
-    expect(readBkId(object)).toBe('42');
-    object.userData.bk_id = '   ';
+    expect(readBkId(object)).toBe('  seat_cushion  ');
+    object.userData.bk_id = '';
     expect(readBkId(object)).toBeNull();
+    object.userData.bk_id = 42;
+    expect(readBkId(object)).toBeNull();
+    object.userData.bk_id = '42';
+    expect(readBkId(object)).toBe('42');
   });
 
   it('maps GLB Y-up geometry into Blender meter width, depth, and height', () => {
@@ -86,15 +88,40 @@ describe('bk_id extras and Blender dimensions', () => {
     expect(part?.dimensions.height).toBeCloseTo(0.3, 6);
   });
 
-  it('shows sanitized underscore names as readable labels while keeping bk_id exact', () => {
+  it('prefers bk_label extras over Blender names and keeps bk_id exact', () => {
     const scene = new Group();
-    const seat = mesh('Seat_cushion', new BoxGeometry(0.5, 0.08, 0.46), { bkId: 'seat_cushion' });
+    const seat = mesh('Blender_Cube_Seat_001', new BoxGeometry(0.5, 0.08, 0.46), { bkId: 'seat_cushion' });
+    seat.userData.bk_label = '  Seat Cushion  ';
     scene.add(seat);
     const info = buildModelIndex(scene);
     const part = getPartByBkId(info, 'seat_cushion');
-    expect(part?.name).toBe('Seat cushion');
+    expect(part?.name).toBe('Seat Cushion');
     expect(part?.bkId).toBe('seat_cushion');
-    expect(info.parts.every((candidate) => !candidate.name.includes('_'))).toBe(true);
+
+    const fallback = mesh('Seat_cushion', new BoxGeometry(0.5, 0.08, 0.46), { bkId: 'seat_cushion_fallback' });
+    const fallbackScene = new Group();
+    fallbackScene.add(fallback);
+    expect(getPartByBkId(buildModelIndex(fallbackScene), 'seat_cushion_fallback')?.name).toBe('Seat cushion');
+  });
+
+  it('uses precise per-vertex bounds for a rotated asymmetric mesh', () => {
+    const scene = new Group();
+    const geometry = new BufferGeometry();
+    geometry.setAttribute('position', new Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3));
+    const wedge = mesh('Wedge', geometry, { bkId: 'wedge' });
+    wedge.rotation.z = Math.PI / 4;
+    scene.add(wedge);
+
+    const info = buildModelIndex(scene);
+    const part = getPartByBkId(info, 'wedge');
+    // Fast AABB-of-AABB bounds would report width 3/sqrt(2)=2.121 and height sqrt(2)=1.414.
+    expect(info.dimensions.width).toBeCloseTo(Math.SQRT2, 6);
+    expect(info.dimensions.height).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(info.dimensions.depth).toBeCloseTo(0, 6);
+    expect(part?.dimensions.width).toBeCloseTo(Math.SQRT2, 6);
+    expect(part?.dimensions.height).toBeCloseTo(Math.SQRT1_2, 6);
+    expect(part?.dimensions.width).toBeLessThan(1.5);
+    expect(part?.dimensions.height).toBeLessThan(0.8);
   });
 
   it('folds GLTFLoader primitive helper meshes into their owning node', () => {
@@ -105,7 +132,7 @@ describe('bk_id extras and Blender dimensions', () => {
     const back = new Group();
     back.name = 'Backrest';
     back.userData.bk_id = 'backrest_panel';
-    const primitiveA = mesh('BackrestData_0', new BoxGeometry(0.46, 0.36, 0.07), { material: 'Leather' });
+    const primitiveA = mesh('BackrestData', new BoxGeometry(0.46, 0.36, 0.07), { material: 'Leather' });
     const primitiveB = mesh('BackrestData_1', new BoxGeometry(0.46, 0.36, 0.07), { material: 'Trim' });
     primitiveA.position.y = 0.7;
     primitiveB.position.y = 0.7;
@@ -123,6 +150,59 @@ describe('bk_id extras and Blender dimensions', () => {
     expect(info.partCount).toBe(1);
     expect(info.meshCount).toBe(2);
     expect(info.triangleCount).toBe(24);
+  });
+
+  it('folds multi-primitive children via GLTFParser associations even with arbitrary primitive names', () => {
+    const scene = new Group();
+    scene.name = 'Scene';
+    const root = new Group();
+    root.name = 'BK_Chair_Root';
+    root.userData.bk_id = 'baku-kit/chair/v1/object/root';
+    root.userData.bk_label = 'Baku Chair';
+    const pivot = new Group();
+    pivot.name = 'BK_Chair_Backrest_Pivot';
+    pivot.userData.bk_id = 'baku-kit/chair/v1/object/backrest.pivot';
+    pivot.userData.bk_label = 'Backrest Hinge';
+    const frameNode = new Group();
+    frameNode.name = 'BK_Chair_Backrest_Frame';
+    frameNode.userData.bk_id = 'baku-kit/chair/v1/object/backrest.frame';
+    frameNode.userData.bk_label = 'Backrest Support';
+    const primitiveA = mesh('Frame_Primitive_A', new BoxGeometry(0.4, 0.3, 0.03), { material: 'Walnut' });
+    const primitiveB = mesh('Frame_Primitive_B', new BoxGeometry(0.4, 0.3, 0.03), { material: 'Steel' });
+    frameNode.add(primitiveA, primitiveB);
+    pivot.add(frameNode);
+    root.add(pivot);
+    scene.add(root);
+
+    const associations = new Map<object, { meshes?: number; primitives?: number; nodes?: number }>([
+      [root, { nodes: 0 }],
+      [pivot, { nodes: 1 }],
+      [frameNode, { meshes: 0, nodes: 2 }],
+      [primitiveA, { meshes: 0, primitives: 0 }],
+      [primitiveB, { meshes: 0, primitives: 1 }],
+    ]);
+    const info = buildModelIndex(scene, 'rev-a', associations);
+    expect(info.parts.map((part) => part.name)).toEqual(['Baku Chair', 'Backrest Hinge', 'Backrest Support']);
+    expect(info.parts.map((part) => part.bkId)).toEqual([
+      'baku-kit/chair/v1/object/root',
+      'baku-kit/chair/v1/object/backrest.pivot',
+      'baku-kit/chair/v1/object/backrest.frame',
+    ]);
+    const frame = info.parts.find((part) => part.name === 'Backrest Support');
+    expect(frame?.directMeshes).toBe(2);
+    expect(frame?.directTriangles).toBe(24);
+    expect(frame?.materials).toEqual(['Walnut', 'Steel']);
+    expect(info.partCount).toBe(1);
+    expect(info.parts).toHaveLength(3);
+    expect(info.triangleCount).toBe(24);
+
+    // Real GLTFLoader naming (unsuffixed first primitive, _1 second) also folds without associations.
+    primitiveA.name = 'BK_Chair_Backrest_Frame_Mesh';
+    primitiveB.name = 'BK_Chair_Backrest_Frame_Mesh_1';
+    const fallbackInfo = buildModelIndex(scene, 'rev-a');
+    expect(fallbackInfo.parts.map((part) => part.name)).toEqual(['Baku Chair', 'Backrest Hinge', 'Backrest Support']);
+    expect(fallbackInfo.partCount).toBe(1);
+    expect(fallbackInfo.triangleCount).toBe(24);
   });
 
   it('keeps real child objects as separate parts and keeps empty groups out of the part count', () => {

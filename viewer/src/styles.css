@@ -283,7 +283,7 @@ code {
   color: #daddd5;
   font-size: 10.5px;
   font-weight: 500;
-  max-width: 96px;
+  max-width: 128px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -297,6 +297,14 @@ code {
   background: var(--border-strong);
   height: 12px;
   width: 1px;
+}
+
+.status-cluster {
+  align-items: flex-end;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .status-pill {
@@ -313,6 +321,16 @@ code {
   height: 32px;
   padding: 0 11px 0 10px;
   transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+  white-space: nowrap;
+}
+
+.status-detail {
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 450;
+  line-height: 1.1;
+  opacity: 0.86;
+  padding-right: 4px;
   white-space: nowrap;
 }
 
@@ -1148,8 +1166,10 @@ code {
   font-size: 10px;
   font-weight: 700;
   height: 20px;
+  min-width: 20px;
+  padding: 0 4px;
   place-items: center;
-  width: 20px;
+  width: auto;
 }
 
 .variant-tag--b {
@@ -2950,6 +2970,12 @@ input[type='range']::-moz-range-thumb {
   }
 }
 
+@media (max-width: 600px) {
+  .brand-copy {
+    display: none;
+  }
+}
+
 /* Responsive: phone */
 
 @media (max-width: 720px) {
@@ -2983,6 +3009,7 @@ input[type='range']::-moz-range-thumb {
   }
 
   .scene-block {
+    flex: 1 1 auto;
     gap: 0;
   }
 
@@ -2990,13 +3017,19 @@ input[type='range']::-moz-range-thumb {
     display: none;
   }
 
+  .topbar-spacer {
+    display: none;
+  }
+
   .scene-name {
     font-size: 13.5px;
-    max-width: 27vw;
+    max-width: 100%;
+    width: 100%;
   }
 
   .revision-block {
     background: rgba(255, 255, 255, 0.03);
+    flex: none;
     gap: 0;
     padding: 4px 7px;
   }
@@ -3009,14 +3042,23 @@ input[type='range']::-moz-range-thumb {
 
   .revision-item code {
     font-size: 9.5px;
-    max-width: 56px;
+    max-width: 128px;
+  }
+
+  .status-cluster {
+    gap: 1px;
   }
 
   .status-pill {
     font-size: 11px;
     gap: 6px;
-    height: 29px;
+    height: 27px;
     padding: 0 9px 0 8px;
+  }
+
+  .status-detail {
+    font-size: 8px;
+    padding-right: 2px;
   }
 
   .status-dot {
@@ -3241,7 +3283,9 @@ input[type='range']::-moz-range-thumb {
     border-radius: 5px;
     font-size: 9px;
     height: 18px;
-    width: 18px;
+    min-width: 18px;
+    padding: 0 3px;
+    width: auto;
   }
 
   .variant-name {
@@ -3390,14 +3434,6 @@ input[type='range']::-moz-range-thumb {
 }
 
 @media (max-width: 370px) {
-  .brand-copy {
-    display: none;
-  }
-
-  .scene-name {
-    max-width: 33vw;
-  }
-
   .mode-btn {
     padding: 0 7px;
   }
