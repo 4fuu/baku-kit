@@ -3663,6 +3663,17 @@ fn deliver_stage(
         .collect();
     let mut binding_outputs = Map::new();
     if let Some(glb) = &glb_stage {
+        let raw_diagonal_m = glb
+            .raw
+            .bounds_zup_meters
+            .map(|bounds| {
+                let dimensions = bounds.dimensions();
+                (dimensions[0] * dimensions[0]
+                    + dimensions[1] * dimensions[1]
+                    + dimensions[2] * dimensions[2])
+                    .sqrt()
+            })
+            .unwrap_or(0.0);
         binding_outputs.insert(
             "glb".into(),
             json!({
@@ -3674,6 +3685,8 @@ fn deliver_stage(
                 "units": "meters",
                 "parent_role": "freeze",
                 "parent_sha256": freeze_source_sha,
+                "raw_triangles": glb.raw.triangles,
+                "raw_diagonal_m": raw_diagonal_m,
             }),
         );
     }

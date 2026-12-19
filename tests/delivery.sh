@@ -13,8 +13,8 @@
 # explicit mobile/web/game/print/film/product profiles with separated outputs,
 # budget checks and required skipped evidence for missing capabilities;
 # print wall-thickness validation measurements, explicit 0.0001 mm tolerance
-# without rounding, rotated/thin plate passes and incomplete self-intersection
-# veto blocking publication;
+# without rounding, rotated/thin plate passes, a 0.9998 mm below-tolerance
+# plate block and incomplete self-intersection veto blocking publication;
 # external cache detection blocking MESH_CACHE, point-cache and unreadable
 # cache inventory; product isometric policy and actual film modifier counts;
 # independent raw parsing and fresh-session readback; preservation/loss
@@ -67,7 +67,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printdisc"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -1015,6 +1015,64 @@ jq -e --arg sha "$PRINT_THIN_SHA" '
     .evidence.self_intersection_verdict == "clear")
 ' "$PRINT_THIN/manifest.json" >/dev/null || fail "sub-micron tolerance wall evidence wrong"
 assert_manifest_files "$PRINT_THIN"
+
+# 0.9998 mm is below the explicit 0.0001 mm tolerance around the nominal
+# 1.0 mm minimum and must be blocked, never rounded up to pass.
+bk_session printbelow session reset --width 64 --height 64 >/dev/null
+bk_session printbelow script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 0.001;
+const me = D.meshes.new("BelowTolerancePlateMesh");
+me.from_pydata([[-5,-5,0],[5,-5,0],[5,5,0],[-5,5,0],[-5,-5,0.9998],[5,-5,0.9998],[5,5,0.9998],[-5,5,0.9998]],[],[[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+me.update();
+const ob = D.objects.new("BelowTolerancePlate", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "below-tolerance-plate";
+C.view_layer.update();
+return true;
+JS
+PRINT_BELOW="$WORK/out/print-below-tolerance"
+set +e
+"$BK" --session printbelow --json deliver "$PRINT_BELOW" --profile print > "$WORK/deliver-print-below.json"
+PRINT_BELOW_CODE=$?
+set -e
+[[ $PRINT_BELOW_CODE -eq 5 ]] || fail "0.9998 mm plate below tolerance exit code $PRINT_BELOW_CODE"
+[[ ! -e "$PRINT_BELOW" ]] || fail "below-tolerance plate created output"
+jq -e '
+  .ok == false and .error.code == "CHECKS_BLOCKED" and
+  (.data.blocking | map(.rule) | sort) == ["print.wall_thickness_coverage", "print.wall_thickness_min"]
+' "$WORK/deliver-print-below.json" >/dev/null || fail "below-tolerance print blocking rules wrong"
+PRINT_BELOW_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-print-below.json")
+PRINT_BELOW_SHA=$(jq -r '.binding.outputs.stl.sha256' "$PRINT_BELOW_DIAG/manifest.json")
+jq -e --arg sha "$PRINT_BELOW_SHA" '
+  .profile.name == "print" and .profile.outputs == ["stl"] and
+  .outputs.stl.raw.triangles == 12 and .outputs.stl.raw.shells == 1 and
+  .unmeasured.wall_thickness.status == "measured" and
+  .unmeasured.wall_thickness.numeric_tolerance_mm == 0.0001 and
+  .unmeasured.wall_thickness.effective_min_wall_mm == 0.9999 and
+  any(.checks.records[]; .rule == "print.wall_thickness_min" and
+    .status == "fail" and .severity == "required" and
+    .threshold == 0.9999 and
+    .measured > 0.9997 and .measured < 0.9999 and
+    .evidence.threshold_met == false and
+    .evidence.validation_passed == false and .evidence.passed == false and
+    .evidence.identity_errors == [] and
+    .evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].status == "fail" and
+    .evidence.validation.checks[0].measured == .measured and
+    .evidence.validation.checks[0].evidence.min_sampled_wall_mm == .measured and
+    .evidence.validation.checks[0].evidence.stl_sha256 == $sha and
+    .evidence.tolerance_mm == 0.0001 and .evidence.effective_threshold_mm == 0.9999 and
+    .evidence.self_intersection_check_complete == true and
+    .evidence.self_intersection_verdict == "clear" and
+    (.evidence.vetoes | any(contains("does not meet nominal 1 mm within tolerance 0.0001 mm")))) and
+  all(.checks.records[] | select(.rule == "print.wall_thickness_min" or .rule == "print.wall_thickness_coverage");
+    .status == "fail" and .evidence.threshold_met == false and
+    .evidence.validation_passed == false and .evidence.passed == false)
+' "$PRINT_BELOW_DIAG/manifest.json" >/dev/null || fail "below-tolerance wall evidence wrong"
+[[ -f "$PRINT_BELOW_DIAG/print/asset.stl" && ! -e "$PRINT_BELOW_DIAG/web" ]] \
+  || fail "below-tolerance diagnostics should contain STL only"
+assert_manifest_files "$PRINT_BELOW_DIAG"
 
 bk_session printdisc session reset --width 64 --height 64 >/dev/null
 bk_session printdisc script - >/dev/null <<'JS'

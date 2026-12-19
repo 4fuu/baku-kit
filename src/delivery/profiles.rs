@@ -6,6 +6,8 @@ use super::checks::REQUIRED_RULES;
 
 pub const PROFILE_SCHEMA: &str = "bk.delivery.profile/1";
 pub const MIB: u64 = 1024 * 1024;
+pub const GAME_MAX_TRIANGLES: u64 = 200_000;
+pub const GAME_MAX_TEXTURE_PX: u64 = 4096;
 pub const PRINT_WALL_NOMINAL_MIN_MM: f64 = 1.0;
 pub const PRINT_WALL_NUMERIC_TOLERANCE_MM: f64 = 0.0001;
 pub const PRINT_WALL_EFFECTIVE_MIN_MM: f64 = 0.9999;
@@ -58,8 +60,8 @@ impl DeliveryProfile {
             Self::Mobile => realtime_config(50_000, 2048, Some(10 * MIB)),
             Self::Web => realtime_config(100_000, 2048, Some(20 * MIB)),
             Self::Game => json!({
-                "max_triangles": 200_000u64,
-                "max_texture_px": 4096u32,
+                "max_triangles": GAME_MAX_TRIANGLES,
+                "max_texture_px": GAME_MAX_TEXTURE_PX,
                 "lod_required": true,
                 "collision_required": true,
             }),

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::profiles::{GAME_MAX_TEXTURE_PX, GAME_MAX_TRIANGLES};
+
 pub const CHECK_SCHEMA: &str = "bk.checks/1";
 pub const CHECK_PLAN_SCHEMA: &str = "bk.check-plan/1";
 pub const POLICY_VERSION: &str = "bk.delivery.policy/1";
@@ -271,12 +273,613 @@ fn output_spec(role: &str) -> Option<(&'static str, &'static str, &'static str, 
     match role {
         "glb" => Some(("glb", "web/asset.glb", "meters", "freeze")),
         "stl" => Some(("stl", "print/asset.stl", "millimeters", "freeze")),
+        "lod" => Some(("glb", "game/lod1.glb", "meters", "glb")),
+        "collision" => Some(("glb", "game/collision.glb", "meters", "glb")),
         _ => None,
     }
 }
 
+fn integrated_derived_role(role: &str) -> bool {
+    matches!(role, "lod" | "collision")
+}
+
 fn unintegrated_derived_role(role: &str) -> bool {
-    matches!(role, "lod" | "collision" | "render")
+    matches!(role, "render")
+}
+
+fn required_str<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    status: &'static str,
+    label: &str,
+) -> Result<&'a str, (&'static str, String)> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| (status, format!("{label}.{key} must be a non-empty string")))
+}
+
+fn required_u64(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    status: &'static str,
+    label: &str,
+) -> Result<u64, (&'static str, String)> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| (status, format!("{label}.{key} must be an unsigned integer")))
+}
+
+fn required_f64(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    status: &'static str,
+    label: &str,
+) -> Result<f64, (&'static str, String)> {
+    object
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| (status, format!("{label}.{key} must be a finite number")))
+}
+
+fn required_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    expected: bool,
+    status: &'static str,
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    if object.get(key).and_then(Value::as_bool) != Some(expected) {
+        return Err((
+            status,
+            format!(
+                "{label}.{key} must be {expected}, got {:?}",
+                object.get(key)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn required_object<'a>(
+    value: &'a Value,
+    status: &'static str,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, Value>, (&'static str, String)> {
+    value
+        .as_object()
+        .ok_or_else(|| (status, format!("{label} must be an object")))
+}
+
+fn sorted_string_list(
+    value: &Value,
+    status: &'static str,
+    label: &str,
+) -> Result<Vec<String>, (&'static str, String)> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| (status, format!("{label} must be an array of strings")))?;
+    let mut strings = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str().filter(|text| !text.trim().is_empty()) else {
+            return Err((status, format!("{label} must contain non-empty strings")));
+        };
+        strings.push(text.to_string());
+    }
+    if !sorted_unique(&strings) {
+        return Err((status, format!("{label} must be sorted and unique")));
+    }
+    Ok(strings)
+}
+
+fn close_enough(actual: f64, expected: f64, relative: f64) -> bool {
+    actual.is_finite()
+        && expected.is_finite()
+        && (actual - expected).abs() <= relative * actual.abs().max(expected.abs()).max(1e-12)
+}
+
+fn validate_derived_output(
+    role: &str,
+    output: &Value,
+    outputs: &serde_json::Map<String, Value>,
+    target_parts: &[String],
+) -> Result<(), (&'static str, String)> {
+    const STRUCTURE: &str = "invalid_derived_binding";
+    const PARENT: &str = "wrong_derivation_parent";
+    const TRIANGLES: &str = "wrong_derivation_triangles";
+    let out = required_object(output, STRUCTURE, "derived output")?;
+    let base = outputs.get("glb").and_then(Value::as_object).ok_or((
+        STRUCTURE,
+        "derived output requires a bound baseline glb LOD0".to_string(),
+    ))?;
+    let base_sha = required_str(base, "sha256", STRUCTURE, "outputs.glb")?;
+    let base_path = required_str(base, "path", STRUCTURE, "outputs.glb")?;
+    let base_bytes = required_u64(base, "bytes", STRUCTURE, "outputs.glb")?;
+    if base.get("lod").and_then(Value::as_u64) != Some(0) {
+        return Err((STRUCTURE, "base glb must bind LOD 0".into()));
+    }
+    let base_triangles = required_u64(base, "raw_triangles", STRUCTURE, "outputs.glb")?;
+    if base_triangles == 0 {
+        return Err((STRUCTURE, "base glb raw_triangles must be positive".into()));
+    }
+    let base_diagonal = required_f64(base, "raw_diagonal_m", STRUCTURE, "outputs.glb")?;
+    if base_diagonal <= 0.0 {
+        return Err((STRUCTURE, "base glb raw_diagonal_m must be positive".into()));
+    }
+    let out_sha = required_str(out, "sha256", STRUCTURE, "derived output")?;
+    let out_path = required_str(out, "path", STRUCTURE, "derived output")?;
+    let out_bytes = required_u64(out, "bytes", STRUCTURE, "derived output")?;
+    if out_bytes == 0 {
+        return Err((STRUCTURE, "derived output bytes must be positive".into()));
+    }
+    if out_sha == base_sha || out_path == base_path {
+        return Err((
+            "duplicate_derived_artifact",
+            format!("derived role '{role}' must not reuse the baseline GLB path or digest"),
+        ));
+    }
+    if role == "collision" {
+        if let Some(lod) = outputs.get("lod").and_then(Value::as_object) {
+            let lod_sha = required_str(lod, "sha256", STRUCTURE, "outputs.lod")?;
+            let lod_path = required_str(lod, "path", STRUCTURE, "outputs.lod")?;
+            if out_sha == lod_sha || out_path == lod_path {
+                return Err((
+                    "collision_not_independent",
+                    "collision output must not reuse the LOD1 artifact path or digest".into(),
+                ));
+            }
+        }
+    } else if role == "lod" {
+        if let Some(collision) = outputs.get("collision").and_then(Value::as_object) {
+            let collision_sha = required_str(collision, "sha256", STRUCTURE, "outputs.collision")?;
+            let collision_path = required_str(collision, "path", STRUCTURE, "outputs.collision")?;
+            if out_sha == collision_sha || out_path == collision_path {
+                return Err((
+                    "duplicate_derived_artifact",
+                    "LOD1 output must not reuse the collision artifact path or digest".into(),
+                ));
+            }
+        }
+    } else {
+        return Err((STRUCTURE, format!("unsupported derived role '{role}'")));
+    }
+
+    let parent_ok = out.get("parent_role").and_then(Value::as_str) == Some("glb")
+        && out.get("parent_sha256").and_then(Value::as_str) == Some(base_sha);
+    if !parent_ok {
+        return Err((
+            PARENT,
+            format!("derived role '{role}' must bind parent glb with the baseline digest"),
+        ));
+    }
+    let derivation = required_object(
+        out.get("derivation").unwrap_or(&Value::Null),
+        STRUCTURE,
+        "derivation",
+    )?;
+    if required_str(derivation, "kind", STRUCTURE, "derivation")? != role {
+        return Err((
+            STRUCTURE,
+            format!("derivation.kind must equal derived role '{role}'"),
+        ));
+    }
+    if role == "lod" {
+        if derivation.get("level").and_then(Value::as_u64) != Some(1) {
+            return Err((STRUCTURE, "LOD derivation.level must be 1".into()));
+        }
+    } else if !derivation.get("level").is_some_and(Value::is_null) {
+        return Err((STRUCTURE, "collision derivation.level must be null".into()));
+    }
+    if role == "collision" {
+        if derivation.get("independent").and_then(Value::as_bool) != Some(true) {
+            return Err((
+                "collision_not_independent",
+                "collision derivation must mark independent=true".into(),
+            ));
+        }
+        if derivation
+            .get("chain")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err((
+                "collision_not_independent",
+                "collision derivation must not claim a visual LOD chain".into(),
+            ));
+        }
+    } else if derivation.get("independent").and_then(Value::as_bool) != Some(true) {
+        return Err((
+            STRUCTURE,
+            "LOD derivation must mark independent=true".into(),
+        ));
+    }
+
+    let parent_fields_ok = derivation.get("parent_role").and_then(Value::as_str) == Some("glb")
+        && derivation.get("parent_sha256").and_then(Value::as_str) == Some(base_sha)
+        && derivation.get("parent_path").and_then(Value::as_str) == Some(base_path)
+        && derivation.get("parent_lod").and_then(Value::as_u64) == Some(0)
+        && derivation.get("parent_bytes").and_then(Value::as_u64) == Some(base_bytes);
+    if !parent_fields_ok {
+        return Err((
+            PARENT,
+            format!("derived role '{role}' derivation parent path/digest/bytes/LOD mismatch"),
+        ));
+    }
+
+    let source_triangles = required_u64(derivation, "source_triangles", TRIANGLES, "derivation")?;
+    if source_triangles != base_triangles {
+        return Err((
+            TRIANGLES,
+            format!(
+                "derived role '{role}' source_triangles {source_triangles} != baseline raw_triangles {base_triangles}"
+            ),
+        ));
+    }
+    let artifact_triangles =
+        required_u64(derivation, "artifact_triangles", TRIANGLES, "derivation")?;
+    if artifact_triangles == 0 || artifact_triangles >= source_triangles {
+        return Err((
+            TRIANGLES,
+            format!(
+                "derived role '{role}' must strictly reduce triangles: artifact {artifact_triangles} vs source {source_triangles}"
+            ),
+        ));
+    }
+    let source_diagonal = required_f64(derivation, "source_diagonal_m", TRIANGLES, "derivation")?;
+    if source_diagonal <= 0.0 || !close_enough(source_diagonal, base_diagonal, 1e-6) {
+        return Err((
+            TRIANGLES,
+            "derivation.source_diagonal_m must match the baseline GLB diagonal".into(),
+        ));
+    }
+
+    const PARAMETERS: &str = "wrong_derivation_parameters";
+    let parameters = required_object(
+        derivation.get("parameters").unwrap_or(&Value::Null),
+        PARAMETERS,
+        "derivation.parameters",
+    )?;
+    if parameters.get("action").and_then(Value::as_str) != Some("derive")
+        || parameters.get("kind").and_then(Value::as_str) != Some(role)
+        || parameters.get("method").and_then(Value::as_str) != Some("ba.mesh.decimate")
+        || parameters.get("decimate_type").and_then(Value::as_str) != Some("COLLAPSE")
+        || parameters.get("device").and_then(Value::as_str) != Some("CPU")
+        || parameters.get("units").and_then(Value::as_str) != Some("meters")
+    {
+        return Err((
+            PARAMETERS,
+            format!("derived role '{role}' parameters do not match the optimizer contract"),
+        ));
+    }
+    let ratio = required_f64(parameters, "ratio", PARAMETERS, "parameters")?;
+    if ratio <= 0.0 || ratio >= 1.0 {
+        return Err((PARAMETERS, "parameters.ratio must be in (0, 1)".into()));
+    }
+    if required_u64(parameters, "min_part_triangles", PARAMETERS, "parameters")? < 1 {
+        return Err((
+            PARAMETERS,
+            "parameters.min_part_triangles must be positive".into(),
+        ));
+    }
+    for flag in [
+        "preserve_boundaries",
+        "preserve_sharp",
+        "preserve_uv_seams",
+        "weld_duplicate_vertices",
+    ] {
+        if parameters.get(flag).and_then(Value::as_bool).is_none() {
+            return Err((PARAMETERS, format!("parameters.{flag} must be boolean")));
+        }
+    }
+    let bounds_ratio = required_f64(
+        parameters,
+        "max_bounds_error_ratio",
+        PARAMETERS,
+        "parameters",
+    )?;
+    let surface_ratio = required_f64(
+        parameters,
+        "max_surface_error_ratio",
+        PARAMETERS,
+        "parameters",
+    )?;
+    if bounds_ratio <= 0.0 || bounds_ratio > 1.0 || surface_ratio <= 0.0 || surface_ratio > 1.0 {
+        return Err((PARAMETERS, "derived error ratios must be in (0, 1]".into()));
+    }
+    if role == "lod" {
+        if parameters.get("level").and_then(Value::as_u64) != Some(1) {
+            return Err((PARAMETERS, "LOD parameters.level must be 1".into()));
+        }
+    } else if parameters
+        .get("level")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err((
+            PARAMETERS,
+            "collision parameters.level must be absent or null".into(),
+        ));
+    }
+
+    const TOOL: &str = "wrong_derivation_tool";
+    let tool = required_object(
+        derivation.get("tool").unwrap_or(&Value::Null),
+        TOOL,
+        "derivation.tool",
+    )?;
+    if tool.get("script").and_then(Value::as_str) != Some("baku-kit/optimize/1")
+        || tool.get("schema").and_then(Value::as_str) != Some("bk.optimize/1")
+        || tool.get("device").and_then(Value::as_str) != Some("CPU")
+    {
+        return Err((
+            TOOL,
+            "derivation.tool must identify baku-kit/optimize/1 and CPU".into(),
+        ));
+    }
+    required_bool(tool, "gpu_enabled", false, TOOL, "derivation.tool")?;
+    required_str(tool, "runtime_version", TOOL, "derivation.tool")?;
+    required_str(tool, "runtime_commit", TOOL, "derivation.tool")?;
+    required_str(tool, "blender", TOOL, "derivation.tool")?;
+
+    const BUDGET: &str = "wrong_derivation_budget";
+    let budget = required_object(
+        derivation.get("budget").unwrap_or(&Value::Null),
+        BUDGET,
+        "derivation.budget",
+    )?;
+    let max_triangles = required_u64(budget, "max_triangles", BUDGET, "budget")?;
+    let max_texture_px = required_u64(budget, "max_texture_px", BUDGET, "budget")?;
+    if max_triangles != GAME_MAX_TRIANGLES || max_texture_px != GAME_MAX_TEXTURE_PX {
+        return Err((
+            BUDGET,
+            format!(
+                "derived budget must match game limits {GAME_MAX_TRIANGLES} triangles / {GAME_MAX_TEXTURE_PX} px"
+            ),
+        ));
+    }
+    if required_u64(budget, "actual_triangles", BUDGET, "budget")? != artifact_triangles
+        || budget.get("triangle_budget_met").and_then(Value::as_bool) != Some(true)
+        || artifact_triangles > max_triangles
+    {
+        return Err((
+            BUDGET,
+            "derived artifact triangle count must satisfy the bound game budget".into(),
+        ));
+    }
+    let budget_bounds_ratio = required_f64(budget, "max_bounds_error_ratio", BUDGET, "budget")?;
+    let budget_surface_ratio = required_f64(budget, "max_surface_error_ratio", BUDGET, "budget")?;
+    if !close_enough(budget_bounds_ratio, bounds_ratio, 1e-12)
+        || !close_enough(budget_surface_ratio, surface_ratio, 1e-12)
+    {
+        return Err((
+            BUDGET,
+            "derived budget error ratios must match optimizer parameters".into(),
+        ));
+    }
+
+    const PARTS: &str = "wrong_derivation_parts";
+    let parts = required_object(
+        derivation.get("parts").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts",
+    )?;
+    let source_ids = sorted_string_list(
+        parts.get("source_ids").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts.source_ids",
+    )?;
+    let artifact_ids = sorted_string_list(
+        parts.get("artifact_ids").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts.artifact_ids",
+    )?;
+    if source_ids != target_parts || artifact_ids != target_parts {
+        return Err((
+            PARTS,
+            "derived source_ids and artifact_ids must cover all planned target parts".into(),
+        ));
+    }
+    let missing = sorted_string_list(
+        parts.get("missing").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts.missing",
+    )?;
+    if !missing.is_empty() {
+        return Err((PARTS, "derived part mapping is missing parts".into()));
+    }
+    let source_count = required_u64(parts, "source_count", PARTS, "derivation.parts")?;
+    let artifact_count = required_u64(parts, "artifact_count", PARTS, "derivation.parts")?;
+    let mesh_count = required_u64(parts, "mesh_count", PARTS, "derivation.parts")?;
+    let empty_count = required_u64(parts, "empty_count", PARTS, "derivation.parts")?;
+    if source_count != target_parts.len() as u64
+        || artifact_count != source_count
+        || mesh_count == 0
+        || mesh_count + empty_count != source_count
+    {
+        return Err((
+            PARTS,
+            "derived part counts do not match planned target parts".into(),
+        ));
+    }
+    let reduced = sorted_string_list(
+        parts.get("reduced_meshes").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts.reduced_meshes",
+    )?;
+    let preserved = sorted_string_list(
+        parts.get("preserved_meshes").unwrap_or(&Value::Null),
+        PARTS,
+        "derivation.parts.preserved_meshes",
+    )?;
+    if reduced.is_empty()
+        || reduced.iter().any(|id| !target_parts.contains(id))
+        || preserved.iter().any(|id| !target_parts.contains(id))
+        || reduced.iter().any(|id| preserved.contains(id))
+    {
+        return Err((
+            PARTS,
+            "derived reduced/preserved mesh lists must be disjoint subsets of planned parts with a reduced mesh"
+                .into(),
+        ));
+    }
+
+    const ERROR: &str = "wrong_derivation_error";
+    let errors = required_object(
+        derivation.get("errors").unwrap_or(&Value::Null),
+        ERROR,
+        "derivation.errors",
+    )?;
+    if required_u64(errors, "triangles_removed", ERROR, "derivation.errors")?
+        != source_triangles - artifact_triangles
+    {
+        return Err((
+            ERROR,
+            "derivation.errors.triangles_removed does not match source minus artifact".into(),
+        ));
+    }
+    let kept_ratio = required_f64(errors, "kept_ratio", ERROR, "derivation.errors")?;
+    let exact_kept = artifact_triangles as f64 / source_triangles as f64;
+    if kept_ratio <= 0.0 || kept_ratio >= 1.0 || (kept_ratio - exact_kept).abs() > 1e-3 {
+        return Err((
+            ERROR,
+            "derivation.errors.kept_ratio does not match artifact/source triangles".into(),
+        ));
+    }
+    required_bool(errors, "geometry_changed", true, ERROR, "derivation.errors")?;
+    required_bool(
+        errors,
+        "duplicate_of_parent",
+        false,
+        ERROR,
+        "derivation.errors",
+    )?;
+    let bounds = required_object(
+        errors.get("bounds").unwrap_or(&Value::Null),
+        ERROR,
+        "derivation.errors.bounds",
+    )?;
+    let bounds_max = required_f64(bounds, "max_error_m", ERROR, "derivation.errors.bounds")?;
+    let bounds_tolerance = required_f64(bounds, "tolerance_m", ERROR, "derivation.errors.bounds")?;
+    if bounds_max < 0.0
+        || bounds_tolerance <= 0.0
+        || !close_enough(bounds_tolerance, bounds_ratio * source_diagonal, 1e-6)
+        || bounds_max > bounds_tolerance
+        || bounds.get("within_tolerance").and_then(Value::as_bool) != Some(true)
+    {
+        return Err((
+            ERROR,
+            "derivation bounds error exceeds or misstates the bound tolerance".into(),
+        ));
+    }
+    let surface = required_object(
+        errors.get("surface").unwrap_or(&Value::Null),
+        ERROR,
+        "derivation.errors.surface",
+    )?;
+    let surface_max = required_f64(surface, "max_error_m", ERROR, "derivation.errors.surface")?;
+    let surface_rms = required_f64(surface, "rms_error_m", ERROR, "derivation.errors.surface")?;
+    let surface_tolerance =
+        required_f64(surface, "tolerance_m", ERROR, "derivation.errors.surface")?;
+    if surface_max < 0.0
+        || surface_rms < 0.0
+        || surface_rms > surface_max + 1e-12
+        || surface_tolerance <= 0.0
+        || !close_enough(surface_tolerance, surface_ratio * source_diagonal, 1e-6)
+        || surface_max > surface_tolerance
+        || surface.get("within_tolerance").and_then(Value::as_bool) != Some(true)
+    {
+        return Err((
+            ERROR,
+            "derivation surface error exceeds or misstates the bound tolerance".into(),
+        ));
+    }
+
+    if role == "lod" {
+        let chain = derivation.get("chain").and_then(Value::as_array).ok_or((
+            TRIANGLES,
+            "LOD derivation must bind the two-level visual chain".to_string(),
+        ))?;
+        if chain.len() != 2 {
+            return Err((
+                TRIANGLES,
+                format!(
+                    "LOD derivation chain must contain baseline LOD0 and LOD1, got {} levels",
+                    chain.len()
+                ),
+            ));
+        }
+        let base_entry = required_object(&chain[0], TRIANGLES, "chain[0]")?;
+        let base_entry_ok = base_entry.get("role").and_then(Value::as_str) == Some("glb")
+            && base_entry.get("lod").and_then(Value::as_u64) == Some(0)
+            && base_entry.get("path").and_then(Value::as_str) == Some(base_path)
+            && base_entry.get("sha256").and_then(Value::as_str) == Some(base_sha)
+            && base_entry.get("bytes").and_then(Value::as_u64) == Some(base_bytes)
+            && base_entry.get("triangles").and_then(Value::as_u64) == Some(source_triangles);
+        if !base_entry_ok {
+            return Err((
+                TRIANGLES,
+                "LOD chain baseline entry must match the bound GLB LOD0 artifact".into(),
+            ));
+        }
+        let lod_entry = required_object(&chain[1], TRIANGLES, "chain[1]")?;
+        let lod_entry_ok = lod_entry.get("role").and_then(Value::as_str) == Some("lod")
+            && lod_entry.get("lod").and_then(Value::as_u64) == Some(1)
+            && lod_entry.get("path").and_then(Value::as_str) == Some(out_path)
+            && lod_entry.get("sha256").and_then(Value::as_str) == Some(out_sha)
+            && lod_entry.get("bytes").and_then(Value::as_u64) == Some(out_bytes)
+            && lod_entry.get("triangles").and_then(Value::as_u64) == Some(artifact_triangles);
+        if !lod_entry_ok {
+            return Err((
+                TRIANGLES,
+                "LOD chain LOD1 entry must match the bound LOD1 artifact".into(),
+            ));
+        }
+        if source_triangles <= artifact_triangles {
+            return Err((
+                TRIANGLES,
+                "visual LOD chain triangles must strictly decrease from LOD0 to LOD1".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_derived_transform(
+    role: &str,
+    transform: &serde_json::Map<String, Value>,
+    binding: &Value,
+) -> Result<(), (&'static str, String)> {
+    let derivation = binding["outputs"][role].get("derivation").ok_or((
+        "invalid_derived_binding",
+        format!("binding output '{role}' has no derivation metadata"),
+    ))?;
+    if transform.get("derivation") != Some(derivation) {
+        return Err((
+            "wrong_transform",
+            format!("derived role '{role}' transform derivation differs from the bound metadata"),
+        ));
+    }
+    let tool_runtime = derivation["tool"]["runtime_version"].as_str();
+    if transform.get("runtime_version").and_then(Value::as_str) != tool_runtime {
+        return Err((
+            "wrong_transform",
+            format!(
+                "derived role '{role}' transform runtime_version does not match derivation.tool"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn expected_derived_measurement(role: &str, binding: &Value) -> Option<u64> {
+    match role {
+        "lod" => binding["outputs"]["lod"]["derivation"]["chain"]
+            .as_array()
+            .map(|chain| chain.len() as u64),
+        "collision" => Some(1),
+        _ => None,
+    }
 }
 
 fn binding_valid(binding: &Value) -> bool {
@@ -325,6 +928,44 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
             ));
         }
     }
+    let derived_declared = plan
+        .outputs
+        .iter()
+        .any(|output| integrated_derived_role(output));
+    if derived_declared {
+        if plan.profile != "game" {
+            return Err(
+                "derived LOD/collision output roles are supported only for the game profile".into(),
+            );
+        }
+        let expected = vec![
+            "collision".to_string(),
+            "glb".to_string(),
+            "lod".to_string(),
+        ];
+        if plan.outputs != expected {
+            return Err(
+                "game derived outputs must declare baseline glb LOD0, one lod LOD1 and one collision"
+                    .into(),
+            );
+        }
+        for (role, lod, transform) in [
+            ("lod", Some(1), "optimization_lod"),
+            ("collision", None, "optimization_collision"),
+        ] {
+            let found = plan.checks.iter().any(|check| {
+                check.role == role
+                    && check.lod == lod
+                    && check.parent_role.as_deref() == Some("glb")
+                    && check.transform_kind == transform
+            });
+            if !found {
+                return Err(format!(
+                    "game derived output '{role}' requires its planned optimization check"
+                ));
+            }
+        }
+    }
     let mut seen_rules = BTreeSet::new();
     for check in &plan.checks {
         if check.rule.trim().is_empty()
@@ -367,23 +1008,68 @@ fn plan_valid(plan: &CheckPlan) -> Result<(), String> {
             _ => {}
         }
         if let Some(spec) = output_spec(&check.role) {
-            if !plan.outputs.contains(&check.role) {
-                return Err(format!(
-                    "planned check '{}' targets output role '{}' that is not in plan outputs",
-                    check.rule, check.role
-                ));
-            }
-            if check.lod.is_none() {
-                return Err(format!(
-                    "planned check '{}' targets bound output '{}' without a LOD",
-                    check.rule, check.role
-                ));
-            }
-            if check.parent_role.as_deref() != Some(spec.3) {
-                return Err(format!(
-                    "planned check '{}' parent role {:?} does not match output parent '{}'",
-                    check.rule, check.parent_role, spec.3
-                ));
+            if integrated_derived_role(&check.role) {
+                if check.parent_role.as_deref() != Some("glb") {
+                    return Err(format!(
+                        "planned derived check '{}' parent role {:?} must be 'glb'",
+                        check.rule, check.parent_role
+                    ));
+                }
+                if check.role == "lod" {
+                    if check.lod != Some(1) {
+                        return Err(format!("planned check '{}' must target LOD 1", check.rule));
+                    }
+                    if plan.outputs.contains(&check.role)
+                        && check.transform_kind != "optimization_lod"
+                    {
+                        return Err(format!(
+                            "planned check '{}' must use optimization_lod transform",
+                            check.rule
+                        ));
+                    }
+                } else {
+                    if check.lod.is_some() {
+                        return Err(format!(
+                            "planned collision check '{}' must not declare a LOD",
+                            check.rule
+                        ));
+                    }
+                    if plan.outputs.contains(&check.role)
+                        && check.transform_kind != "optimization_collision"
+                    {
+                        return Err(format!(
+                            "planned check '{}' must use optimization_collision transform",
+                            check.rule
+                        ));
+                    }
+                }
+                if plan.outputs.contains(&check.role)
+                    && !plan.outputs.iter().any(|output| output == "glb")
+                {
+                    return Err(format!(
+                        "planned derived check '{}' requires baseline glb in plan outputs",
+                        check.rule
+                    ));
+                }
+            } else {
+                if !plan.outputs.contains(&check.role) {
+                    return Err(format!(
+                        "planned check '{}' targets output role '{}' that is not in plan outputs",
+                        check.rule, check.role
+                    ));
+                }
+                if check.lod.is_none() {
+                    return Err(format!(
+                        "planned check '{}' targets bound output '{}' without a LOD",
+                        check.rule, check.role
+                    ));
+                }
+                if check.parent_role.as_deref() != Some(spec.3) {
+                    return Err(format!(
+                        "planned check '{}' parent role {:?} does not match output parent '{}'",
+                        check.rule, check.parent_role, spec.3
+                    ));
+                }
             }
         } else if matches!(check.role.as_str(), "freeze" | "film" | "package") {
             if check.lod.is_some() || check.parent_role.is_some() {
@@ -581,11 +1267,11 @@ fn validate_part_mapping(
         }
         match item.get("output_id") {
             Some(Value::String(output_id)) if !output_id.trim().is_empty() => {
-                if role == "glb" && output_id != source_id {
+                if matches!(role, "glb" | "lod" | "collision") && output_id != source_id {
                     return Err((
                         "invalid_part_mapping",
                         format!(
-                            "part_mapping for GLB changed source_id '{source_id}' to '{output_id}'"
+                            "part_mapping for role '{role}' changed source_id '{source_id}' to '{output_id}'"
                         ),
                     ));
                 }
@@ -784,6 +1470,9 @@ fn validate_measurement_entry(
                 ));
             }
         }
+        "lod" | "collision" => {
+            validate_derived_transform(role, transform, binding)?;
+        }
         "stl" => {
             let report = transform.get("export_report");
             let valid = report
@@ -917,6 +1606,8 @@ fn validate_measurement(
                     "freeze" | "film" => "freeze_relocation".into(),
                     "glb" => "glb_export".into(),
                     "stl" => "stl_export".into(),
+                    "lod" => "optimization_lod".into(),
+                    "collision" => "optimization_collision".into(),
                     "render" => "render_from_reopened_glb".into(),
                     _ => "optimization".into(),
                 },
@@ -965,6 +1656,26 @@ fn validate_measurement(
             ));
         };
         validate_measurement_entry(artifact, check, context.binding, &plan.target_parts)?;
+        if integrated_derived_role(&check.role) {
+            let Some(expected) = expected_derived_measurement(&check.role, context.binding) else {
+                return Err((
+                    "invalid_derived_binding",
+                    format!(
+                        "rule '{}' has no valid bound derived level count for role '{}'",
+                        check.rule, check.role
+                    ),
+                ));
+            };
+            if record.measured != Some(json!(expected)) {
+                return Err((
+                    "wrong_derived_measurement",
+                    format!(
+                        "rule '{}' measured {:?} does not match bound derived '{}' count {}",
+                        record.rule, record.measured, check.role, expected
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1039,7 +1750,11 @@ pub fn evaluate_checks(
             );
             plan_error = true;
         }
-        for (role, output) in context.binding["outputs"].as_object().into_iter().flatten() {
+        let binding_outputs_map = context.binding["outputs"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for (role, output) in &binding_outputs_map {
             let Some((expected_format, expected_path, expected_units, expected_parent)) =
                 output_spec(role)
             else {
@@ -1083,16 +1798,26 @@ pub fn evaluate_checks(
                 );
                 plan_error = true;
             }
-            if output
-                .get("lod")
-                .and_then(Value::as_u64)
-                .is_none_or(|lod| lod > u32::MAX as u64)
-            {
+            let valid_lod = if role == "collision" {
+                output.get("lod").is_some_and(Value::is_null)
+            } else if role == "lod" {
+                output.get("lod").and_then(Value::as_u64) == Some(1)
+            } else {
+                output
+                    .get("lod")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|lod| lod <= u32::MAX as u64)
+            };
+            if !valid_lod {
                 block(
                     &mut blocking,
                     "delivery.binding",
                     "wrong_binding_lod",
-                    format!("binding output '{}' has no valid LOD", role),
+                    format!(
+                        "binding output '{}' has invalid LOD {:?}",
+                        role,
+                        output.get("lod")
+                    ),
                 );
                 plan_error = true;
             }
@@ -1137,17 +1862,32 @@ pub fn evaluate_checks(
                     plan_error = true;
                 }
             }
-            if let Some(parent_sha) = output.get("parent_sha256") {
-                let expected_sha = context.binding["freeze"]["source_blend_sha256"].as_str();
-                if parent_sha.as_str() != expected_sha {
+            if expected_parent == "freeze" {
+                if let Some(parent_sha) = output.get("parent_sha256") {
+                    let expected_sha = context.binding["freeze"]["source_blend_sha256"].as_str();
+                    if parent_sha.as_str() != expected_sha {
+                        block(
+                            &mut blocking,
+                            "delivery.binding",
+                            "wrong_binding_parent",
+                            format!(
+                                "binding output '{}' parent digest does not match the frozen source",
+                                role
+                            ),
+                        );
+                        plan_error = true;
+                    }
+                }
+            }
+            if integrated_derived_role(role) {
+                if let Err((status, message)) =
+                    validate_derived_output(role, output, &binding_outputs_map, &plan.target_parts)
+                {
                     block(
                         &mut blocking,
                         "delivery.binding",
-                        "wrong_binding_parent",
-                        format!(
-                            "binding output '{}' parent digest does not match the frozen source",
-                            role
-                        ),
+                        status,
+                        format!("binding output '{role}': {message}"),
                     );
                     plan_error = true;
                 }
@@ -2133,6 +2873,568 @@ mod tests {
         let gate = evaluate_checks(&[unbound], &plan, &ctx);
         assert!(!gate.passed);
         assert!(gate.blocking.iter().any(|b| b.status == "unbound_evidence"));
+    }
+
+    fn game_parts() -> Vec<String> {
+        vec![
+            "asset-root".to_string(),
+            "bracket".to_string(),
+            "shell".to_string(),
+        ]
+    }
+
+    fn valid_derivation(
+        kind: &str,
+        base_sha: &str,
+        artifact_sha: &str,
+        artifact_path: &str,
+        artifact_bytes: u64,
+        artifact_triangles: u64,
+        source_triangles: u64,
+    ) -> Value {
+        let removed = source_triangles - artifact_triangles;
+        let kept_ratio = artifact_triangles as f64 / source_triangles as f64;
+        let diagonal = 0.73545062_f64;
+        let bounds_ratio = 0.02_f64;
+        let surface_ratio = 0.05_f64;
+        let mut parameters = json!({
+            "action": "derive",
+            "kind": kind,
+            "ratio": if kind == "lod" { 0.5 } else { 0.2 },
+            "min_part_triangles": 16,
+            "preserve_boundaries": true,
+            "preserve_sharp": true,
+            "preserve_uv_seams": true,
+            "weld_duplicate_vertices": true,
+            "max_bounds_error_ratio": bounds_ratio,
+            "max_surface_error_ratio": surface_ratio,
+            "method": "ba.mesh.decimate",
+            "decimate_type": "COLLAPSE",
+            "device": "CPU",
+            "units": "meters",
+        });
+        if kind == "lod" {
+            parameters["level"] = json!(1);
+        }
+        let mut derivation = json!({
+            "kind": kind,
+            "level": if kind == "lod" { json!(1) } else { Value::Null },
+            "independent": true,
+            "parent_role": "glb",
+            "parent_sha256": base_sha,
+            "parent_path": "web/asset.glb",
+            "parent_lod": 0,
+            "parent_bytes": 146_904,
+            "source_triangles": source_triangles,
+            "artifact_triangles": artifact_triangles,
+            "source_diagonal_m": diagonal,
+            "parameters": parameters,
+            "tool": {
+                "script": "baku-kit/optimize/1",
+                "schema": "bk.optimize/1",
+                "runtime_version": "0.7.5",
+                "runtime_commit": "9664773",
+                "blender": "5.3.0",
+                "device": "CPU",
+                "gpu_enabled": false,
+            },
+            "budget": {
+                "max_triangles": GAME_MAX_TRIANGLES,
+                "max_texture_px": GAME_MAX_TEXTURE_PX,
+                "actual_triangles": artifact_triangles,
+                "triangle_budget_met": true,
+                "max_bounds_error_ratio": bounds_ratio,
+                "max_surface_error_ratio": surface_ratio,
+            },
+            "parts": {
+                "source_ids": ["asset-root", "bracket", "shell"],
+                "artifact_ids": ["asset-root", "bracket", "shell"],
+                "source_count": 3,
+                "artifact_count": 3,
+                "mesh_count": 2,
+                "empty_count": 1,
+                "reduced_meshes": ["shell"],
+                "preserved_meshes": ["bracket"],
+                "missing": [],
+            },
+            "errors": {
+                "triangles_removed": removed,
+                "kept_ratio": kept_ratio,
+                "geometry_changed": true,
+                "duplicate_of_parent": false,
+                "bounds": {
+                    "max_error_m": 0.00016484,
+                    "tolerance_m": bounds_ratio * diagonal,
+                    "within_tolerance": true,
+                },
+                "surface": {
+                    "max_error_m": 0.0012692,
+                    "rms_error_m": 0.00028084,
+                    "tolerance_m": surface_ratio * diagonal,
+                    "within_tolerance": true,
+                },
+            },
+        });
+        if kind == "lod" {
+            derivation["chain"] = json!([
+                {
+                    "role": "glb",
+                    "lod": 0,
+                    "path": "web/asset.glb",
+                    "sha256": base_sha,
+                    "bytes": 146_904,
+                    "triangles": source_triangles,
+                },
+                {
+                    "role": "lod",
+                    "lod": 1,
+                    "path": artifact_path,
+                    "sha256": artifact_sha,
+                    "bytes": artifact_bytes,
+                    "triangles": artifact_triangles,
+                },
+            ]);
+        }
+        derivation
+    }
+
+    fn game_binding() -> Value {
+        let base_sha = "c".repeat(64);
+        let lod_sha = "d".repeat(64);
+        let collision_sha = "e".repeat(64);
+        let lod_derivation = valid_derivation(
+            "lod",
+            &base_sha,
+            &lod_sha,
+            "game/lod1.glb",
+            27_980,
+            1_036,
+            2_060,
+        );
+        let collision_derivation = valid_derivation(
+            "collision",
+            &base_sha,
+            &collision_sha,
+            "game/collision.glb",
+            14_472,
+            422,
+            2_060,
+        );
+        let mut binding = binding_with_outputs(json!({
+            "glb": {
+                "format": "glb",
+                "lod": 0,
+                "path": "web/asset.glb",
+                "sha256": base_sha,
+                "bytes": 146_904,
+                "units": "meters",
+                "parent_role": "freeze",
+                "parent_sha256": "b".repeat(64),
+                "raw_triangles": 2_060,
+                "raw_diagonal_m": 0.73545062,
+            },
+            "lod": {
+                "format": "glb",
+                "lod": 1,
+                "path": "game/lod1.glb",
+                "sha256": lod_sha,
+                "bytes": 27_980,
+                "units": "meters",
+                "parent_role": "glb",
+                "parent_sha256": base_sha,
+                "derivation": lod_derivation,
+            },
+            "collision": {
+                "format": "glb",
+                "lod": Value::Null,
+                "path": "game/collision.glb",
+                "sha256": collision_sha,
+                "bytes": 14_472,
+                "units": "meters",
+                "parent_role": "glb",
+                "parent_sha256": base_sha,
+                "derivation": collision_derivation,
+            },
+        }));
+        binding["profile"] = json!("game");
+        binding
+    }
+
+    fn game_derived_plan() -> CheckPlan {
+        let parts = game_parts();
+        CheckPlan {
+            schema: CHECK_PLAN_SCHEMA.into(),
+            policy_version: POLICY_VERSION.into(),
+            profile: "game".into(),
+            outputs: vec!["collision".into(), "glb".into(), "lod".into()],
+            target_parts: parts,
+            checks: vec![
+                check!(
+                    "game.lod_chain",
+                    "game",
+                    "lod",
+                    Some(1),
+                    CheckScope::Artifact,
+                    "LOD levels",
+                    json!(2),
+                    CheckComparison::GreaterOrEqual,
+                    Some("glb"),
+                    "optimization_lod",
+                ),
+                check!(
+                    "game.collision_mesh",
+                    "game",
+                    "collision",
+                    None,
+                    CheckScope::Artifact,
+                    "collision meshes",
+                    json!(1),
+                    CheckComparison::GreaterOrEqual,
+                    Some("glb"),
+                    "optimization_collision",
+                ),
+            ],
+        }
+    }
+
+    fn game_artifact(binding: &Value, role: &str, parts: &[String]) -> Value {
+        let out = &binding["outputs"][role];
+        let transform_kind = if role == "lod" {
+            "optimization_lod"
+        } else {
+            "optimization_collision"
+        };
+        json!({
+            "role": role,
+            "lod": out["lod"],
+            "path": out["path"],
+            "sha256": out["sha256"],
+            "bytes": out["bytes"],
+            "parent_sha256": binding["outputs"]["glb"]["sha256"],
+            "transform": {
+                "kind": transform_kind,
+                "runtime_version": out["derivation"]["tool"]["runtime_version"],
+                "derivation": out["derivation"],
+            },
+            "part_mapping": parts.iter().map(|part| json!({
+                "source_id": part,
+                "output_id": part,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn game_record(
+        planned: &PlannedCheck,
+        measured: Value,
+        binding: &Value,
+        parts: &[String],
+    ) -> CheckRecord {
+        let artifact = game_artifact(binding, &planned.role, parts);
+        let mut record = CheckRecord::required(
+            planned.stage.clone(),
+            planned.rule.clone(),
+            CheckMeasurement::new(measured, planned.unit.clone(), planned.threshold.clone()),
+            json!({
+                "binding": binding,
+                "measurement": {
+                    "role": planned.role,
+                    "lod": binding["outputs"][planned.role.as_str()]["lod"],
+                    "artifact": artifact,
+                },
+            }),
+            true,
+            "derived fixture",
+        );
+        record.role = Some(planned.role.clone());
+        record.lod = planned.lod;
+        record.scope = Some("artifact".into());
+        record
+    }
+
+    fn game_records(plan: &CheckPlan, binding: &Value, parts: &[String]) -> Vec<CheckRecord> {
+        plan.checks
+            .iter()
+            .map(|planned| {
+                let measured = if planned.role == "lod" {
+                    json!(2)
+                } else {
+                    json!(1)
+                };
+                game_record(planned, measured, binding, parts)
+            })
+            .collect()
+    }
+
+    fn assert_game_gate_rejects(binding: &Value, status: &str) {
+        let plan = game_derived_plan();
+        let parts = game_parts();
+        let records = game_records(&plan, binding, &parts);
+        let gate = evaluate_checks(&records, &plan, &context(binding, &parts));
+        assert!(!gate.passed, "expected rejection with {status}");
+        assert!(
+            gate.blocking.iter().any(|item| item.status == status),
+            "expected blocking status '{status}', got {:?}",
+            gate.blocking
+        );
+    }
+
+    #[test]
+    fn game_derived_binding_accepts_two_level_lod_and_independent_collision() {
+        let binding = game_binding();
+        let plan = game_derived_plan();
+        let parts = game_parts();
+        assert!(plan_valid(&plan).is_ok());
+        let records = game_records(&plan, &binding, &parts);
+        let gate = evaluate_checks(&records, &plan, &context(&binding, &parts));
+        assert!(
+            gate.passed,
+            "valid game derived binding blocked: {:?}",
+            gate.blocking
+        );
+        assert_eq!(gate.counts.pass, 2);
+    }
+
+    #[test]
+    fn game_derived_binding_rejects_identity_chain_and_independence_counterexamples() {
+        let mut wrong_binding_path = game_binding();
+        wrong_binding_path["outputs"]["lod"]["path"] = json!("game/other.glb");
+        assert_game_gate_rejects(&wrong_binding_path, "wrong_binding_path");
+
+        let mut wrong_chain_digest = game_binding();
+        wrong_chain_digest["outputs"]["lod"]["sha256"] = json!("f".repeat(64));
+        assert_game_gate_rejects(&wrong_chain_digest, "wrong_derivation_triangles");
+
+        let mut wrong_chain_bytes = game_binding();
+        wrong_chain_bytes["outputs"]["lod"]["bytes"] = json!(1);
+        assert_game_gate_rejects(&wrong_chain_bytes, "wrong_derivation_triangles");
+
+        let mut wrong_parent = game_binding();
+        wrong_parent["outputs"]["lod"]["parent_sha256"] = json!("f".repeat(64));
+        assert_game_gate_rejects(&wrong_parent, "wrong_derivation_parent");
+
+        let mut wrong_parent_path = game_binding();
+        wrong_parent_path["outputs"]["lod"]["derivation"]["parent_path"] = json!("web/other.glb");
+        assert_game_gate_rejects(&wrong_parent_path, "wrong_derivation_parent");
+
+        let mut non_decreasing = game_binding();
+        non_decreasing["outputs"]["lod"]["derivation"]["artifact_triangles"] = json!(2_060);
+        assert_game_gate_rejects(&non_decreasing, "wrong_derivation_triangles");
+
+        let mut forged_chain = game_binding();
+        forged_chain["outputs"]["lod"]["derivation"]["chain"][0]["triangles"] = json!(1_036);
+        assert_game_gate_rejects(&forged_chain, "wrong_derivation_triangles");
+
+        let mut wrong_lod = game_binding();
+        wrong_lod["outputs"]["lod"]["lod"] = json!(2);
+        assert_game_gate_rejects(&wrong_lod, "wrong_binding_lod");
+
+        let mut wrong_base_lod = game_binding();
+        wrong_base_lod["outputs"]["glb"]["lod"] = json!(7);
+        assert_game_gate_rejects(&wrong_base_lod, "invalid_derived_binding");
+
+        let mut collision_alias = game_binding();
+        collision_alias["outputs"]["collision"]["sha256"] =
+            collision_alias["outputs"]["lod"]["sha256"].clone();
+        assert_game_gate_rejects(&collision_alias, "collision_not_independent");
+
+        let mut collision_base_alias = game_binding();
+        collision_base_alias["outputs"]["collision"]["sha256"] =
+            collision_base_alias["outputs"]["glb"]["sha256"].clone();
+        assert_game_gate_rejects(&collision_base_alias, "duplicate_derived_artifact");
+
+        let mut collision_claims_chain = game_binding();
+        collision_claims_chain["outputs"]["collision"]["derivation"]["chain"] = json!([]);
+        assert_game_gate_rejects(&collision_claims_chain, "collision_not_independent");
+
+        let mut collision_not_independent = game_binding();
+        collision_not_independent["outputs"]["collision"]["derivation"]["independent"] =
+            json!(false);
+        assert_game_gate_rejects(&collision_not_independent, "collision_not_independent");
+    }
+
+    #[test]
+    fn game_derived_binding_rejects_parameter_tool_budget_part_and_error_counterexamples() {
+        let mut wrong_parameters = game_binding();
+        wrong_parameters["outputs"]["lod"]["derivation"]["parameters"]["ratio"] = json!(0.0);
+        assert_game_gate_rejects(&wrong_parameters, "wrong_derivation_parameters");
+
+        let mut wrong_parameters_kind = game_binding();
+        wrong_parameters_kind["outputs"]["collision"]["derivation"]["parameters"]["kind"] =
+            json!("lod");
+        assert_game_gate_rejects(&wrong_parameters_kind, "wrong_derivation_parameters");
+
+        let mut wrong_tool = game_binding();
+        wrong_tool["outputs"]["lod"]["derivation"]["tool"]["device"] = json!("GPU");
+        assert_game_gate_rejects(&wrong_tool, "wrong_derivation_tool");
+
+        let mut wrong_tool_commit = game_binding();
+        wrong_tool_commit["outputs"]["collision"]["derivation"]["tool"]["runtime_commit"] =
+            json!("");
+        assert_game_gate_rejects(&wrong_tool_commit, "wrong_derivation_tool");
+
+        let mut wrong_budget = game_binding();
+        wrong_budget["outputs"]["lod"]["derivation"]["budget"]["max_triangles"] = json!(100);
+        assert_game_gate_rejects(&wrong_budget, "wrong_derivation_budget");
+
+        let mut wrong_budget_actual = game_binding();
+        wrong_budget_actual["outputs"]["collision"]["derivation"]["budget"]["actual_triangles"] =
+            json!(999);
+        assert_game_gate_rejects(&wrong_budget_actual, "wrong_derivation_budget");
+
+        let mut wrong_parts = game_binding();
+        wrong_parts["outputs"]["lod"]["derivation"]["parts"]["artifact_ids"] =
+            json!(["asset-root", "shell"]);
+        assert_game_gate_rejects(&wrong_parts, "wrong_derivation_parts");
+
+        let mut wrong_parts_missing = game_binding();
+        wrong_parts_missing["outputs"]["collision"]["derivation"]["parts"]["missing"] =
+            json!(["shell"]);
+        assert_game_gate_rejects(&wrong_parts_missing, "wrong_derivation_parts");
+
+        let mut wrong_error_bounds = game_binding();
+        wrong_error_bounds["outputs"]["lod"]["derivation"]["errors"]["bounds"]["max_error_m"] =
+            json!(1.0);
+        assert_game_gate_rejects(&wrong_error_bounds, "wrong_derivation_error");
+
+        let mut wrong_error_surface = game_binding();
+        wrong_error_surface["outputs"]["collision"]["derivation"]["errors"]["surface"]
+            ["within_tolerance"] = json!(false);
+        assert_game_gate_rejects(&wrong_error_surface, "wrong_derivation_error");
+
+        let mut wrong_error_tolerance = game_binding();
+        wrong_error_tolerance["outputs"]["lod"]["derivation"]["errors"]["bounds"]["tolerance_m"] =
+            json!(0.5);
+        assert_game_gate_rejects(&wrong_error_tolerance, "wrong_derivation_error");
+    }
+
+    #[test]
+    fn game_derived_records_reject_forged_measurements_and_transform_metadata() {
+        let binding = game_binding();
+        let plan = game_derived_plan();
+        let parts = game_parts();
+        let ctx = context(&binding, &parts);
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[0].measured = Some(json!(3));
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_derived_measurement"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[1].measured = Some(json!(2));
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_derived_measurement"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[0].evidence["measurement"]["artifact"]["transform"]["runtime_version"] =
+            json!("0.7.4");
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_transform"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[1].evidence["measurement"]["artifact"]["transform"]["derivation"]["parameters"]
+            ["ratio"] = json!(0.25);
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_transform"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[0].evidence["measurement"]["artifact"]["sha256"] = json!("f".repeat(64));
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_measurement_artifact"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[1].evidence["measurement"]["artifact"]["bytes"] = json!(1);
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_measurement_artifact"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[0].evidence["measurement"]["artifact"]["parent_sha256"] = json!("f".repeat(64));
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "wrong_parent_digest"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[1].evidence["measurement"]["artifact"]["part_mapping"] = json!([
+            {"source_id": "asset-root", "output_id": "asset-root"},
+            {"source_id": "bracket", "output_id": "bracket"},
+        ]);
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "incomplete_part_mapping"));
+
+        let mut records = game_records(&plan, &binding, &parts);
+        records[0].evidence["measurement"]["artifact"]["part_mapping"][0]["output_id"] =
+            json!("renamed");
+        let gate = evaluate_checks(&records, &plan, &ctx);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "invalid_part_mapping"));
+    }
+
+    #[test]
+    fn game_derived_plan_rejects_partial_derived_outputs_or_non_game_profiles() {
+        let mut partial = game_derived_plan();
+        partial.outputs = vec!["glb".into(), "lod".into()];
+        let binding = game_binding();
+        let parts = game_parts();
+        let records = game_records(&game_derived_plan(), &binding, &parts);
+        let gate = evaluate_checks(&records, &partial, &context(&binding, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "invalid_plan"));
+
+        let mut non_game = game_derived_plan();
+        non_game.profile = "web".into();
+        let mut non_game_binding = binding;
+        non_game_binding["profile"] = json!("web");
+        let gate = evaluate_checks(&records, &non_game, &context(&non_game_binding, &parts));
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "invalid_plan"));
+
+        let full_binding = game_binding();
+        let full_records = game_records(&game_derived_plan(), &full_binding, &parts);
+        let mut missing_collision = full_binding;
+        missing_collision["outputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("collision");
+        let gate = evaluate_checks(
+            &full_records,
+            &game_derived_plan(),
+            &context(&missing_collision, &parts),
+        );
+        assert!(!gate.passed);
+        assert!(gate
+            .blocking
+            .iter()
+            .any(|item| item.status == "plan_outputs_mismatch"));
     }
 
     #[test]
