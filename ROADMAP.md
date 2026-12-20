@@ -97,15 +97,15 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ## Phase 3: Surfaces, rendering and delivery
 
-| Area | Planned capabilities |
+| Area | Supported workflow |
 | --- | --- |
-| Materials | PBR texture channels and slots, wood, metal, glass, plastic, stone, fabric, skin and eyes. Procedural patterns, blending, scratches, edge wear, rust and dirt. |
-| UVs and baking | Seam marking, unwrap, packing, texel density, overlap and bounds checks. Bake color, normals, ambient occlusion and high-to-low detail. |
-| Rendering | Auto-framing, focal length, depth of field, studio and three-point lighting, HDRI, transparent backgrounds, batch views and turntables. Separate review previews from final renders. |
-| Validation | Check intersections, clearance, symmetry, wall thickness, missing textures, naming, transforms and budgets. Distinguish errors, warnings and skipped checks. Locate issues by part and preview repairs. |
-| Optimization | Work on delivery copies. Reduce triangles, generate levels of detail and collision meshes, merge materials, compress textures and convert axes and units. |
+| [Materials](docs/material.md) | Assign PBR textures and presets by slot or face, layer patterns and wear, and isolate edits to shared materials. |
+| [UVs](docs/uv.md) and baking | Mark seams, unwrap, pack and check density, overlap and bounds. Bake [direct base color](docs/basecolor.md), [high-to-low normals](docs/normal.md) and [self-occlusion](docs/ao.md) on frozen copies. Normal and AO targets require flat shading. |
+| [Rendering](docs/render.md) | Frame review and final views with lens, depth of field, lighting, HDRI and transparency controls. Render turntables and [compare materials](docs/studio.md) under fixed lighting. |
+| [Validation](docs/validation.md) | Locate geometry, texture and budget issues by part, distinguish skipped checks from passes and preview repairs in isolation. |
+| [Optimization](docs/optimize.md) | Derive a reduced LOD and a separate collision mesh for games. On [standalone copies](docs/asset_copy.md), merge equivalent anonymous materials, recompress PNGs losslessly or convert axes and units to mesh JSON. |
 
-Plan profiles for games, mobile, web, film, 3D printing and product visualization. Check triangle and texture budgets for real-time assets, watertightness and physical dimensions for print, and editable detail for film. Keep the `.blend` source. Publish format support only after round-trip tests, starting with GLB. Report lost materials, rig data or motion explicitly.
+`bk deliver` freezes the editable scene and dependencies and reopens the exported GLB and STL. Choose a [profile](docs/delivery.md) for game, mobile, web, film, print or product checks. Only the explicit print profile screens sampled wall thickness. The default dual export does not certify printability.
 
 **Acceptance:** Produce web and print copies of one asset without altering the source. Reopen each output and report measured budgets, missing dependencies, format losses and failed checks. Compare two materials under identical lighting.
 

@@ -12,7 +12,7 @@ Only declare `closed_asset` when no external consumer depends on the original ma
 
 Check `data.status`: `applied` publishes a verified file, while `skipped` succeeds without creating a file. The CLI computes SHA-256 and byte counts from disk, reads the staged file back against the requested operation, rechecks the source and publishes by hard link without replacing existing files. The destination filesystem must support hard links. These checks do not certify a delivery profile.
 
-The module is pure Rust and uses only `std`, `serde_json` and the already-present `image` dependency. It adds no direct Cargo dependency, requires no Node.js runtime and contains no SHA-256 implementation. Delivery computes and binds parent, child and attachment SHA-256 digests and byte counts. The module reads actual parent/artifact bytes, validates a caller-supplied `sha256` format if present and echoes it as `digest_source: "caller_supplied"`; that digest is not treated as proof of content. Report `tool_versions` identifies the module schema and crate version; delivery binds the pinned Baku 0.7.5 freeze and tool version around operations.
+The Rust module reads actual parent and artifact bytes. It validates the format of an optional caller-supplied `sha256` and echoes it as `digest_source: "caller_supplied"`. The CLI computes the digests itself. The standalone operation does not create a Baku freeze or modify a delivery manifest.
 
 ## Internal Rust interface
 
@@ -125,10 +125,9 @@ The test suite covers material merge positives with index shifts and full mappin
 
 When Baku 0.7.5 is available through `BK_BA` or `PATH`, tests create a real centimeter-scene Baku GLB with embedded low-compression PNG and two named materials `LeftPaint` and `RightPaint`, then exercise: named material merge skip without name stripping; PNG repack applied/verified with fresh-session Baku reopen; coordinate conversion applied/verified with `LeftPart` remaining on target `+X`; and fresh-session reopen of the merged/PNG GLBs. If Baku 0.7.5 is absent, Baku-dependent tests print a skip notice.
 
-## First-sample limits
+## Limits
 
 - All operations require embedded self-contained, extension-free GLBs. External buffers/images, relative URIs and unknown extensions are rejected in both derive and verify.
 - `merge_materials` only merges explicit closed-asset anonymous extension-free byte-equivalent material records. Named materials, `bk_id`/extras, external index addressing, variants and unknown dependencies are skipped, never deleted or renamed.
 - `repack_png` only recompresses supported 8-bit non-interlaced PNGs with safe chunks. 16-bit, palette, interlaced, `tRNS`, APNG, unknown chunks and shared bufferViews are rejected; JPEG and other formats are untouched. Byte compression does not change image count or maximum edge pixel budgets.
 - `convert_basis` is geometry-only for static single-scene extension-free triangle meshes. Material definitions and texture/image payloads remain external dependencies; reflections, singular transforms, dynamic content, cameras and unsupported attributes are rejected. Its output is a versioned JSON mesh/coordinate artifact, not a replacement GLB/STL, and it is not a byte-size optimization.
-- Shared CLI wiring, delivery digest/storage binding, CLI reporting envelopes, broader material merging rules, broader PNG formats, texture compression and additional axis/unit targets remain for later expansion after review.

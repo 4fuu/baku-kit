@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Phase 3 delivery regression test for Baku 0.7.5 and the bk delivery command.
 #
-# Requires the shared CLI wiring for `bk deliver` (see docs/delivery.md), the
-# pinned Baku runtime, jq, python3 and ImageMagick 6 or 7 (`convert` or
+# Requires bk, the pinned Baku runtime, jq, python3 and ImageMagick 6 or 7 (`convert` or
 # `magick`). Set BK to the bk executable when it is not on PATH, BK_BA to the
 # pinned ba executable, or MAGICK to the ImageMagick executable.
 #

@@ -1,6 +1,5 @@
 """Phase 3 same-source surfaces and delivery acceptance test for Baku 0.7.5.
 
-Requires the shared CLI wiring for `bk deliver` (see docs/delivery.md).
 Run with bk and Baku 0.7.5 on PATH, or set BK and BK_BA. Set SURFACES_KEEP to
 a new directory on a short path to retain evidence, packages and comparison
 images; an existing path is refused without modification. Baku session socket
