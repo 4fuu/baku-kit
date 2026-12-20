@@ -37,15 +37,16 @@ RT="$WORK/rt"
 SOURCE="$WORK/source"
 DELIVERY="$WORK/delivery"
 MOVED="$WORK/moved"
-mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_world" "$DELIVERY/out_world_fail" "$DELIVERY/out_bvh" "$MOVED"
+mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_world" "$DELIVERY/out_world_fail" "$DELIVERY/out_world_cm" "$DELIVERY/out_world_cm_fail" "$DELIVERY/out_bvh" "$MOVED"
 export BAKU_GPU=0
 
 S_BUILD="bkn-build-$$"
 S_MAIN="bkn-main-$$"
 S_WORLD="bkn-world-$$"
+S_WORLD_CM="bkn-world-cm-$$"
 S_BVH="bkn-bvh-$$"
 S_REOPEN="bkn-reopen-$$"
-SESSIONS="$S_BUILD $S_MAIN $S_WORLD $S_BVH $S_REOPEN"
+SESSIONS="$S_BUILD $S_MAIN $S_WORLD $S_WORLD_CM $S_BVH $S_REOPEN"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -332,16 +333,23 @@ for (const ob of C.scene.objects) ob.select_set(false);
 const s1 = D.objects.get("WorldLowScale1");
 s1.select_set(true);
 C.view_layer.objects.active = s1;
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 1.0;
 bpy.ops.wm.save_as_mainfile({ filepath: params.root + "/world_source.blend" });
+C.scene.unit_settings.scale_length = 0.01;
+bpy.ops.wm.save_as_mainfile({ filepath: params.root + "/world_cm_source.blend" });
 return { ok: true, objects: Array.from(C.scene.objects, (o) => o.name) };
 JS
 reset_empty "$S_BUILD"
 run_script "$S_BUILD" "$WORK/build_world.js" "{\"root\":\"$SOURCE\"}" "$WORK/build_world.json"
 close_session "$S_BUILD"
 cp "$SOURCE/world_source.blend" "$DELIVERY/world_delivery.blend"
-chmod u+w "$DELIVERY/world_delivery.blend" "$SOURCE/world_source.blend"
+cp "$SOURCE/world_cm_source.blend" "$DELIVERY/world_cm_delivery.blend"
+chmod u+w "$DELIVERY/world_delivery.blend" "$DELIVERY/world_cm_delivery.blend" "$SOURCE/world_source.blend" "$SOURCE/world_cm_source.blend"
 sha256sum "$SOURCE/world_source.blend" >> "$WORK/source.sha256"
+sha256sum "$SOURCE/world_cm_source.blend" >> "$WORK/source.sha256"
 sha256sum "$DELIVERY/world_delivery.blend" >> "$WORK/delivery.sha256"
+sha256sum "$DELIVERY/world_cm_delivery.blend" >> "$WORK/delivery.sha256"
 
 # BVH-vs-naive fixture: flat target (all rays parallel to -Z), two crossing
 # near-equidistant source planes with distinct normals separated by 5e-4 at
@@ -472,6 +480,7 @@ const images = Array.from(D.images, (im) => ({
 })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 return {
   objects, meshes, materials, images,
+  unit_settings: { system: C.scene.unit_settings.system, scale_length: C.scene.unit_settings.scale_length },
   active: C.view_layer.objects.active ? C.view_layer.objects.active.name : null,
   selected: Array.from(C.scene.objects).filter((o) => o.select_get()).map((o) => o.name).sort(),
   engine: C.scene.render.engine, device: C.scene.cycles.device, samples: C.scene.cycles.samples,
@@ -536,12 +545,14 @@ for g in cov["groups"]:
     assert "candidate_range" not in vs
 
 assert res["report"]["shading"]["target"]["supported"] is True and res["report"]["shading"]["source"]["supported"] is True
-assert res["report"]["binding_units"] == {
-    "cage_extrusion_world": 1.2, "max_ray_distance_world": 1.2,
-    "target_effective_world_uniform_scale": 1.0,
-    "operator_cage_extrusion": 1.2, "operator_max_ray_distance": 1.2,
-    "cage_range_units": "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
-}
+bu_main = res["report"]["binding_units"]
+assert bu_main["scene_unit_system"] == "METRIC" and bu_main["scene_unit_scale_length"] == 1.0
+assert bu_main["scene_meters_per_bu"] == 1.0
+assert bu_main["cage_extrusion_m"] == 1.2 and bu_main["max_ray_distance_m"] == 1.2
+assert bu_main["cage_extrusion_world_bu"] == 1.2 and bu_main["max_ray_distance_world_bu"] == 1.2
+assert bu_main["target_effective_world_uniform_scale"] == 1.0
+assert bu_main["operator_cage_extrusion"] == 1.2 and bu_main["operator_max_ray_distance"] == 1.2
+assert "METRIC" in bu_main["cage_range_units"] and "world BU" in bu_main["cage_range_units"]
 proj = res["report"]["projection"]
 rp = proj["ray_prediction"]
 assert rp["passed"] is True and rp["counts"] == {
@@ -852,6 +863,20 @@ done
 run_script "$S_WORLD" "$WORK/probe.js" "{}" "$WORK/probe_world_after.json"
 close_session "$S_WORLD"
 
+open_existing "$S_WORLD_CM" "$DELIVERY/world_cm_delivery.blend"
+run_script "$S_WORLD_CM" "$WORK/probe.js" "{}" "$WORK/probe_world_cm_before.json"
+for spec in "scale1:world/scale1:world/high-scale1" "object2:world/object2:world/high-object2" "parent2:world/parent2:world/high-parent2"; do
+  IFS=: read -r label part src <<< "$spec"
+  run_normal "$S_WORLD_CM" "{\"op\":\"normal\",\"part\":\"$part\",\"source_part\":\"$src\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_world_cm/$label.png\",\"cage_extrusion\":0.014,\"max_ray_distance\":0.025}" "$WORK/world_cm_$label.json"
+done
+run_normal "$S_WORLD_CM" "{\"op\":\"normal\",\"part\":\"world/scale1\",\"source_part\":\"world/high-scale1\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_world_cm_fail/cm_range13.png\",\"cage_extrusion\":1.4,\"max_ray_distance\":1.3}" "$WORK/world_cm_range13.json"
+for spec in "short_scale1:world/scale1:world/high-scale1" "short_object2:world/object2:world/high-object2" "short_parent2:world/parent2:world/high-parent2"; do
+  IFS=: read -r label part src <<< "$spec"
+  run_normal "$S_WORLD_CM" "{\"op\":\"normal\",\"part\":\"$part\",\"source_part\":\"$src\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_world_cm_fail/$label.png\",\"cage_extrusion\":0.014,\"max_ray_distance\":0.011}" "$WORK/world_cm_$label.json"
+done
+run_script "$S_WORLD_CM" "$WORK/probe.js" "{}" "$WORK/probe_world_cm_after.json"
+close_session "$S_WORLD_CM"
+
 python3 - "$WORK" "$DELIVERY" "$MOVED" "$CONVERT" <<'PY'
 import collections, hashlib, json, math, os, subprocess, sys
 w, delivery, moved, convert = sys.argv[1:5]
@@ -875,11 +900,19 @@ for label, part, scale in [("scale1", "world/scale1", 1.0), ("object2", "world/o
     r = load("world_" + label)
     assert r["ok"] is True and r["changed"] is False and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
     bu = r["report"]["binding_units"]
-    assert bu["cage_extrusion_world"] == 1.4 and bu["max_ray_distance_world"] == 2.5
+    assert bu["scene_unit_system"] == "METRIC" and bu["scene_meters_per_bu"] == 1.0
+    assert bu["cage_extrusion_m"] == 1.4 and bu["max_ray_distance_m"] == 2.5
+    assert bu["cage_extrusion_world_bu"] == 1.4 and bu["max_ray_distance_world_bu"] == 2.5
     assert bu["target_effective_world_uniform_scale"] == scale
     assert abs(bu["operator_cage_extrusion"] - 1.4 / scale) < 1e-12
     assert bu["operator_max_ray_distance"] == 2.5
-    assert r["report"]["projection"]["binding"]["target_effective_world_uniform_scale"] == scale
+    pb = r["report"]["projection"]["binding"]
+    assert pb["target_effective_world_uniform_scale"] == scale
+    assert pb["cage_extrusion_m"] == 1.4 and pb["cage_extrusion_world_bu"] == 1.4
+    assert pb["max_ray_distance_m"] == 2.5 and pb["max_ray_distance_world_bu"] == 2.5
+    assert pb["operator_cage_extrusion"] == bu["operator_cage_extrusion"]
+    assert pb["operator_max_ray_distance"] == 2.5
+    assert "BU" in r["report"]["projection"]["ray_length_units"]
     rp = r["report"]["projection"]["ray_prediction"]
     assert rp["passed"] is True and rp["counts"] == {"total_rays": 7680, "valid_source_hits": 7680, "empty_rays": 0, "source_backface_hits": 0, "invalid_predictions": 0}, rp["counts"]
     nr = r["report"]["projection"]["unselected_neighbor_risk"]
@@ -942,7 +975,8 @@ for label in ["scale1", "object2", "parent2"]:
 for label, rng in [("object2_range245", 2.45), ("object2_range150", 1.5)]:
     r = load("world_" + label)
     assert r["ok"] is True and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
-    assert r["report"]["binding_units"]["max_ray_distance_world"] == rng
+    assert r["report"]["binding_units"]["max_ray_distance_m"] == rng
+    assert r["report"]["binding_units"]["max_ray_distance_world_bu"] == rng
     assert r["report"]["binding_units"]["operator_max_ray_distance"] == rng
     assert abs(r["report"]["binding_units"]["operator_cage_extrusion"] - 0.7) < 1e-12
     assert r["report"]["projection"]["actual_hit_transmission"]["strict_interior_actual_hits"] == 7680
@@ -956,7 +990,8 @@ for label, scale in [("short_scale1", 1.0), ("short_object2", 2.0), ("short_pare
     assert r["ok"] is False and r["changed"] is False and r["error"]["code"] == "PROJECTION_EMPTY_RAYS", (label, r.get("error"))
     d = r["error"]["details"]
     assert abs(d["binding_units"]["operator_cage_extrusion"] - 1.4 / scale) < 1e-12
-    assert d["binding_units"]["max_ray_distance_world"] == 1.1 and d["binding_units"]["operator_max_ray_distance"] == 1.1
+    assert d["binding_units"]["max_ray_distance_m"] == 1.1 and d["binding_units"]["max_ray_distance_world_bu"] == 1.1
+    assert d["binding_units"]["operator_max_ray_distance"] == 1.1
     rp = d["projection"]["ray_prediction"]
     c = rp["counts"]
     assert c["empty_rays"] > 0 and c["valid_source_hits"] > 0 and c["source_backface_hits"] == 0 and c["invalid_predictions"] == 0, (label, c)
@@ -968,6 +1003,81 @@ for label, scale in [("short_scale1", 1.0), ("short_object2", 2.0), ("short_pare
     short_counts.append((c["total_rays"], c["valid_source_hits"], c["empty_rays"], c["source_backface_hits"], c["invalid_predictions"], act["strict_interior_actual_hits"]))
     assert not os.path.exists(os.path.join(delivery, "out_world_fail", label + ".png"))
 assert short_counts[0] == short_counts[1] == short_counts[2], short_counts
+
+# METRIC scale_length=0.01 scene: metres are divided by 0.01 to world BU
+# before ray prediction/operator range, and only operator cage is then divided
+# by target effective world scale. Bidirectional controls:
+# 1.4/1.3 m -> 140/130 BU cannot reach source, while 0.014/0.025 m -> 1.4/2.5 BU hits all.
+cm_counts = None
+for label, part, scale in [("scale1", "world/scale1", 1.0), ("object2", "world/object2", 2.0), ("parent2", "world/parent2", 2.0)]:
+    r = load("world_cm_" + label)
+    assert r["ok"] is True and r["changed"] is False and r["report"]["checks"]["all_ok"] is True, (label, r.get("error"))
+    bu = r["report"]["binding_units"]
+    assert bu["scene_unit_system"] == "METRIC" and abs(bu["scene_unit_scale_length"] - 0.01) < 1e-7
+    mpb = bu["scene_meters_per_bu"]
+    assert abs(mpb - 0.01) < 1e-7
+    assert abs(bu["cage_extrusion_m"] - 0.014) < 1e-15 and abs(bu["max_ray_distance_m"] - 0.025) < 1e-15
+    assert abs(bu["cage_extrusion_world_bu"] - 0.014 / mpb) < 1e-9 and abs(bu["max_ray_distance_world_bu"] - 0.025 / mpb) < 1e-9
+    assert bu["target_effective_world_uniform_scale"] == scale
+    assert abs(bu["operator_cage_extrusion"] - (0.014 / mpb) / scale) < 1e-9
+    assert abs(bu["operator_max_ray_distance"] - 0.025 / mpb) < 1e-9
+    pb = r["report"]["projection"]["binding"]
+    assert pb["scene_meters_per_bu"] == bu["scene_meters_per_bu"]
+    assert abs(pb["cage_extrusion_world_bu"] - 0.014 / mpb) < 1e-9 and abs(pb["max_ray_distance_world_bu"] - 0.025 / mpb) < 1e-9
+    assert abs(pb["operator_cage_extrusion"] - (0.014 / mpb) / scale) < 1e-9 and abs(pb["operator_max_ray_distance"] - 0.025 / mpb) < 1e-9
+    rp = r["report"]["projection"]["ray_prediction"]
+    assert rp["passed"] is True and rp["counts"] == {"total_rays": 7680, "valid_source_hits": 7680, "empty_rays": 0, "source_backface_hits": 0, "invalid_predictions": 0}, (label, rp["counts"])
+    act = r["report"]["projection"]["actual_hit_transmission"]
+    assert act["passed"] is True and act["strict_interior_actual_hits"] == 7680 and act["mismatch_count"] == 0, (label, act)
+    assert abs(act["operator_cage_extrusion"] - (0.014 / mpb) / scale) < 1e-9 and abs(act["operator_max_ray_distance"] - 0.025 / mpb) < 1e-9
+    assert r["report"]["normal"]["actual_normal_check"]["strict_interior_checked"] == 7680
+    raw = decode(os.path.join(delivery, "out_world_cm", label + ".png"))
+    assert raw == raws["scale1"], (label, "centimetre scene should match the same physical unit-1 output")
+    assert hashlib.sha256(raw).hexdigest() == hashlib.sha256(raws["scale1"]).hexdigest(), label
+
+cm_range13 = load("world_cm_range13")
+assert cm_range13["ok"] is False and cm_range13["changed"] is False
+assert cm_range13["error"]["code"] == "PROJECTION_EMPTY_RAYS", cm_range13["error"]
+d13 = cm_range13["error"]["details"]
+bu13 = d13["binding_units"]
+mpb13 = bu13["scene_meters_per_bu"]
+assert abs(mpb13 - 0.01) < 1e-7
+assert bu13["cage_extrusion_m"] == 1.4 and abs(bu13["cage_extrusion_world_bu"] - 1.4 / mpb13) < 1e-6
+assert bu13["max_ray_distance_m"] == 1.3 and abs(bu13["max_ray_distance_world_bu"] - 1.3 / mpb13) < 1e-6
+assert abs(bu13["operator_cage_extrusion"] - 1.4 / mpb13) < 1e-6 and abs(bu13["operator_max_ray_distance"] - 1.3 / mpb13) < 1e-6
+c13 = d13["projection"]["ray_prediction"]["counts"]
+assert c13["total_rays"] == 7680 and c13["source_backface_hits"] == 0 and c13["invalid_predictions"] == 0, c13
+assert c13["empty_rays"] == 7680 and c13["valid_source_hits"] == 0, c13
+assert d13["projection"]["actual_hit_transmission"]["strict_interior_actual_hits"] == 0, d13["projection"]["actual_hit_transmission"]
+assert not os.path.exists(os.path.join(delivery, "out_world_cm_fail", "cm_range13.png"))
+
+for label, scale in [("short_scale1", 1.0), ("short_object2", 2.0), ("short_parent2", 2.0)]:
+    r = load("world_cm_" + label)
+    assert r["ok"] is False and r["changed"] is False and r["error"]["code"] == "PROJECTION_EMPTY_RAYS", (label, r.get("error"))
+    d = r["error"]["details"]
+    bu = d["binding_units"]
+    mpb = bu["scene_meters_per_bu"]
+    assert abs(mpb - 0.01) < 1e-7
+    assert abs(bu["cage_extrusion_world_bu"] - 0.014 / mpb) < 1e-9 and abs(bu["max_ray_distance_world_bu"] - 0.011 / mpb) < 1e-9
+    assert abs(bu["operator_cage_extrusion"] - (0.014 / mpb) / scale) < 1e-9 and abs(bu["operator_max_ray_distance"] - 0.011 / mpb) < 1e-9
+    rp = d["projection"]["ray_prediction"]
+    c = rp["counts"]
+    act = d["projection"]["actual_hit_transmission"]
+    cm_counts = (c["total_rays"], c["valid_source_hits"], c["empty_rays"], c["source_backface_hits"], c["invalid_predictions"], act["strict_interior_actual_hits"]) if cm_counts is None else cm_counts
+    short_row = (c["total_rays"], c["valid_source_hits"], c["empty_rays"], c["source_backface_hits"], c["invalid_predictions"], act["strict_interior_actual_hits"])
+    assert cm_counts == short_row, (label, cm_counts, short_row)
+    assert not os.path.exists(os.path.join(delivery, "out_world_cm_fail", label + ".png"))
+assert cm_counts == short_counts[0], (cm_counts, short_counts)
+
+before_cm = json.load(open(os.path.join(w, "probe_world_cm_before.json.result")))
+after_cm = json.load(open(os.path.join(w, "probe_world_cm_after.json.result")))
+assert before_cm == after_cm, "centimetre-scale normal script changed or left residue"
+assert before_cm["unit_settings"]["system"] == "METRIC"
+assert abs(before_cm["unit_settings"]["scale_length"] - 0.01) < 1e-7
+for fn in ["scale1.png", "object2.png", "parent2.png"]:
+    os.replace(os.path.join(delivery, "out_world_cm", fn), os.path.join(moved, "world_cm_" + fn))
+assert os.listdir(os.path.join(delivery, "out_world_cm")) == []
+assert os.listdir(os.path.join(delivery, "out_world_cm_fail")) == []
 
 before = json.load(open(os.path.join(w, "probe_world_before.json.result")))
 after = json.load(open(os.path.join(w, "probe_world_after.json.result")))
@@ -1081,5 +1191,7 @@ sha256sum -c "$WORK/source.sha256" >/dev/null
 sha256sum -c "$WORK/delivery.sha256" >/dev/null
 [[ -z "$(ls -A "$DELIVERY/out")" ]] || fail "delivery out directory not empty after moving PNGs"
 [[ -z "$(ls -A "$DELIVERY/out_bvh")" ]] || fail "delivery out_bvh directory not empty after moving PNGs"
+[[ -z "$(ls -A "$DELIVERY/out_world_cm")" ]] || fail "delivery out_world_cm directory not empty after moving PNGs"
 [[ -z "$(find "$DELIVERY/out_fail" -type f)" ]] || fail "failure outputs wrote files"
+[[ -z "$(find "$DELIVERY/out_world_cm_fail" -type f)" ]] || fail "centimetre failure outputs wrote files"
 log "PASS: all normal/projection checks passed"

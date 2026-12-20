@@ -88,6 +88,29 @@ function bkClean(value) {
   return value === 0 ? 0 : value;
 }
 
+function bkSceneUnitInfo() {
+  let system = null;
+  let scaleLength = null;
+  try {
+    const settings = C.scene.unit_settings;
+    if (settings !== null && settings !== undefined) {
+      system = typeof settings.system === "string" ? settings.system : settings.system;
+      scaleLength = settings.scale_length;
+    }
+  } catch (err) {}
+  const systemName = typeof system === "string" ? system : (system === null || system === undefined ? null : String(system));
+  const finiteScale = bkIsFiniteNumber(scaleLength) ? scaleLength : null;
+  const usesMetric = systemName === "METRIC" && finiteScale !== null && finiteScale > 0;
+  const metersPerBu = usesMetric ? finiteScale : 1;
+  return {
+    system: systemName,
+    scale_length: finiteScale === null ? null : bkClean(finiteScale),
+    meters_per_bu: bkClean(metersPerBu),
+    uses_metric_scale_length: usesMetric,
+    convention: "METRIC scale_length is metres per Blender unit (BU), matching scripts/glb.js and scripts/inspect.js; other unit systems use factor 1"
+  };
+}
+
 function bkFormatValue(value) {
   if (value === undefined) return "undefined";
   let text;
@@ -230,14 +253,14 @@ function bkResolveNormalParams(rawParams) {
   const cageExtrusion = source.cage_extrusion;
   if (!bkIsFiniteNumber(cageExtrusion) || cageExtrusion <= 0 || cageExtrusion > 1000) {
     throw bkFail("INVALID_OPTION",
-      "cage_extrusion must be a finite number greater than 0 and at most 1000 (got " + bkFormatValue(cageExtrusion) + ")",
-      "Bind the implicit cage offset explicitly; this first sample rejects zero/unset cage offsets");
+      "cage_extrusion must be a finite metre length greater than 0 and at most 1000 (got " + bkFormatValue(cageExtrusion) + ")",
+      "Bind the implicit cage offset explicitly in metres; this first sample rejects zero/unset cage offsets");
   }
   const maxRayDistance = source.max_ray_distance;
   if (!bkIsFiniteNumber(maxRayDistance) || maxRayDistance <= 0 || maxRayDistance > 1000) {
     throw bkFail("INVALID_OPTION",
-      "max_ray_distance must be a finite number greater than 0 and at most 1000 (got " + bkFormatValue(maxRayDistance) + ")",
-      "Bind a positive maximum inward ray distance from the cage origin; 0/unlimited is rejected in this first sample");
+      "max_ray_distance must be a finite metre length greater than 0 and at most 1000 (got " + bkFormatValue(maxRayDistance) + ")",
+      "Bind a positive maximum inward ray distance from the cage origin in metres; 0/unlimited is rejected in this first sample");
   }
   let projectionEngine = source.projection_engine;
   if (projectionEngine === undefined || projectionEngine === null) projectionEngine = "bvh";
@@ -326,8 +349,8 @@ function bkResolveAoParams(rawParams) {
   const distance = source.distance;
   if (!bkIsFiniteNumber(distance) || distance <= 0 || distance > 1000) {
     throw bkFailAo("INVALID_OPTION",
-      "distance must be a finite world length greater than 0 and at most 1000 (got " + bkFormatValue(distance) + ")",
-      "Pass the fixed Cycles AO world distance in meters");
+      "distance must be a finite metre length greater than 0 and at most 1000 (got " + bkFormatValue(distance) + ")",
+      "Pass the fixed Cycles AO distance in metres; it is converted to world BU using the METRIC scale_length");
   }
   const samples = source.samples;
   if (!Number.isInteger(samples) || samples < 1 || samples > BK_AO_MAX_SAMPLES) {
@@ -2592,7 +2615,7 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
     selected_objects: actualInput.selected_objects.slice(),
     operator_error: actualInput.operator_error,
     operator_cage_extrusion: actualInput.operator_cage_extrusion,
-    operator_max_ray_distance: p.max_ray_distance
+    operator_max_ray_distance: actualInput.max_ray_distance_world_bu
   };
   let sourceBvh = null;
   let neighborBvh = null;
@@ -2603,8 +2626,8 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
     neighborBvh = bkBuildBVH(neighborTris);
   }
   const ctx = {
-    cageExtrusion: p.cage_extrusion,
-    maxRayDistance: p.max_ray_distance,
+    cageExtrusion: actualInput.cage_extrusion_world_bu,
+    maxRayDistance: actualInput.max_ray_distance_world_bu,
     greenChannel: p.green_channel,
     sourceTriangles: sourceWorld.triangles,
     neighborTriangles: neighborWorld.triangles,
@@ -2753,19 +2776,28 @@ function bkAuditProjection(uvReport, sourceWorld, neighborWorld, p, actualInput)
         neighbor_triangles: neighborWorld.triangles.length,
         leaf_size: BK_BVH_LEAF_SIZE,
         orientation_rule: "nearest any-hit only; front/back classification happens after the cast; no validation-style opposite-face filtering or skipping",
-        world_distance_preserved: true
+        world_distance_preserved: true,
+        ray_length_units: "world Blender units (BU)"
       },
       binding: {
         target_part: p.part,
         source_part: p.source_part,
-        cage_extrusion_world: p.cage_extrusion,
-        max_ray_distance_world: p.max_ray_distance,
+        scene_unit_system: actualInput.scene_units.system,
+        scene_unit_scale_length: actualInput.scene_units.scale_length,
+        scene_meters_per_bu: actualInput.scene_units.meters_per_bu,
+        scene_unit_convention: actualInput.scene_units.convention,
+        cage_extrusion_m: p.cage_extrusion,
+        cage_extrusion_world_bu: actualInput.cage_extrusion_world_bu,
+        max_ray_distance_m: p.max_ray_distance,
+        max_ray_distance_world_bu: actualInput.max_ray_distance_world_bu,
         target_effective_world_uniform_scale: actualInput.target_world_scale,
         operator_cage_extrusion: actualInput.operator_cage_extrusion,
-        operator_max_ray_distance: p.max_ray_distance,
-        cage_range_units: "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
+        operator_max_ray_distance: actualInput.max_ray_distance_world_bu,
+        cage_range_units: "inputs are metres; METRIC scene scale_length converts metres to world BU (world_bu = m / scene_meters_per_bu); operator cage_extrusion = world BU / target effective world uniform scale (target local BU); operator max_ray_distance = world BU"
       },
-      ray_model: "origin = flat-shaded evaluated target surface point + target geometric face normal * world cage_extrusion; direction = -target geometric face normal; positive world max_ray_distance is measured from origin; source prediction considers only the bound source; every other evaluated scene MESH is evaluated separately as unselected neighbor risk; the target low mesh is excluded",
+      ray_length_units: "world Blender units (BU); ray origin, hit_distance, max_ray_distance examples and neighbor risk distances are BU",
+      input_length_units: "metres for cage_extrusion and max_ray_distance params",
+      ray_model: "origin = flat-shaded evaluated target surface point + target geometric face normal * cage_extrusion_world_bu; direction = -target geometric face normal; positive max_ray_distance_world_bu is measured from origin; prediction, BVH and nearest-hit distances are in world Blender units (BU) after metres / scene_meters_per_bu conversion; source prediction considers only the bound source; every other evaluated scene MESH is evaluated separately as unselected neighbor risk; the target low mesh is excluded",
       audit_scope: "every strict interior target pixel center of every target UV triangle (not a sample); target occupancy alpha and normal-bake alpha are never used as source-hit evidence",
       ray_prediction: {
         counts: totals,
@@ -3065,6 +3097,13 @@ function bkVerifyStrictAo(uvReport, linearPixels, strictCenters) {
 
 async function bkRunAo(rawParams) {
   const p = bkResolveAoParams(rawParams);
+  const sceneUnits = bkSceneUnitInfo();
+  const distanceWorldBu = p.distance / sceneUnits.meters_per_bu;
+  if (!bkIsFiniteNumber(distanceWorldBu) || distanceWorldBu <= 0) {
+    throw bkFailAo("INVALID_OPTION", "distance in metres could not be converted to a valid world BU length",
+      "Use a METRIC scene with finite positive scale_length and a finite positive distance",
+      { distance_m: p.distance, scene_units: sceneUnits });
+  }
   const target = bkResolvePart(p.part, "target");
   const targetMe = target.data;
   if (!targetMe || targetMe.polygons.length === 0 || targetMe.loops.length === 0) {
@@ -3191,7 +3230,7 @@ async function bkRunAo(rawParams) {
       created.worlds.push(tempWorld);
       C.scene.world = tempWorld;
     }
-    try { C.scene.world.light_settings.distance = p.distance; } catch (err) {}
+    try { C.scene.world.light_settings.distance = distanceWorldBu; } catch (err) {}
     try { C.scene.world.light_settings.ao_factor = 1.0; } catch (err) {}
 
     const tempMesh = targetEvalInfo.baseMe.copy();
@@ -3328,7 +3367,7 @@ async function bkRunAo(rawParams) {
     try { C.scene.cycles.use_denoising = false; } catch (err) {}
     try { C.scene.cycles.use_adaptive_sampling = false; } catch (err) {}
     try { C.scene.cycles.use_animated_seed = false; } catch (err) {}
-    C.scene.world.light_settings.distance = p.distance;
+    C.scene.world.light_settings.distance = distanceWorldBu;
     try { C.scene.world.light_settings.ao_factor = 1.0; } catch (err) {}
     tex.image = bakeImg;
     for (const node of nt.nodes) {
@@ -3484,14 +3523,17 @@ async function bkRunAo(rawParams) {
       adaptive_sampling: false,
       denoising: false,
       animated_seed: false,
-      ao_distance_world: p.distance,
+      ao_distance_m: p.distance,
+      ao_distance_world_bu: bkClean(distanceWorldBu),
       ao_factor: 1.0,
       operator_parameters: aoBaseParams,
       final_operator_parameters: finalParams,
       restored_external_check_required: true
     };
     const reproducibility = {
-      fixed_world_distance: p.distance,
+      fixed_distance_m: p.distance,
+      fixed_distance_world_bu: bkClean(distanceWorldBu),
+      fixed_scene_meters_per_bu: sceneUnits.meters_per_bu,
       fixed_samples: p.samples,
       fixed_seed: p.seed,
       fixed_adaptive_sampling: false,
@@ -3526,8 +3568,10 @@ async function bkRunAo(rawParams) {
         ao: {
           mode: "static_self_bake",
           occlusion_set: occlusionSet,
-          world_distance: p.distance,
-          distance_units: "world meters; Cycles world light_settings.distance is passed unchanged and never divided by target scale",
+          scene_units: sceneUnits,
+          distance_m: p.distance,
+          distance_world_bu: bkClean(distanceWorldBu),
+          distance_units: "input distance is in metres; world BU = distance_m / scene_meters_per_bu (METRIC scale_length, otherwise factor 1); Cycles world.light_settings.distance receives world BU and target/parent scale does not change AO distance",
           sampling: sampling,
           encoding: {
             color_space: "Non-Color",
@@ -3647,7 +3691,9 @@ async function bkRunAo(rawParams) {
       ao: {
         mode: "static_self_bake",
         occlusion_set: occlusionSet,
-        world_distance: p.distance,
+        scene_units: sceneUnits,
+        distance_m: p.distance,
+        distance_world_bu: bkClean(distanceWorldBu),
         sampling: sampling,
         encoding: result.report.ao.encoding,
         reproducibility: reproducibility,
@@ -3675,7 +3721,11 @@ async function bkRunAo(rawParams) {
         operator_result: finalResultList,
         target_image: bakeImg.name,
         occupancy_image: maskImg.name,
-        world_distance: p.distance,
+        scene_unit_system: sceneUnits.system,
+        scene_unit_scale_length: sceneUnits.scale_length,
+        scene_meters_per_bu: sceneUnits.meters_per_bu,
+        distance_m: p.distance,
+        distance_world_bu: bkClean(distanceWorldBu),
         samples: p.samples,
         seed: p.seed,
         occluder_objects: [tempObj.name],
@@ -3776,7 +3826,20 @@ async function bkRunNormal(rawParams) {
       "Use a uniform positive target world transform",
       { target_world_scale: targetWorldScale, transform: targetTransform });
   }
-  const operatorCageExtrusion = p.cage_extrusion / targetWorldScale;
+  const sceneUnits = bkSceneUnitInfo();
+  const cageExtrusionWorldBu = p.cage_extrusion / sceneUnits.meters_per_bu;
+  const maxRayDistanceWorldBu = p.max_ray_distance / sceneUnits.meters_per_bu;
+  if (!bkIsFiniteNumber(cageExtrusionWorldBu) || cageExtrusionWorldBu <= 0 ||
+      !bkIsFiniteNumber(maxRayDistanceWorldBu) || maxRayDistanceWorldBu <= 0) {
+    throw bkFail("INVALID_OPTION", "metre cage/range could not be converted to valid world BU lengths",
+      "Use a METRIC scene with finite positive scale_length and finite positive cage_extrusion/max_ray_distance",
+      {
+        cage_extrusion_m: p.cage_extrusion,
+        max_ray_distance_m: p.max_ray_distance,
+        scene_units: sceneUnits
+      });
+  }
+  const operatorCageExtrusion = cageExtrusionWorldBu / targetWorldScale;
   const targetEvalMe = targetEvalInfo.evalMe;
   if (bkFindUvLayer(targetEvalMe, p.target_uv) < 0) {
     throw bkFail("UV_LAYER_NOT_FOUND",
@@ -4013,7 +4076,7 @@ async function bkRunNormal(rawParams) {
       target: "IMAGE_TEXTURES",
       use_selected_to_active: true,
       cage_extrusion: operatorCageExtrusion,
-      max_ray_distance: p.max_ray_distance
+      max_ray_distance: maxRayDistanceWorldBu
     };
 
     // Actual source-hit transmission with a non-neutral constant emission
@@ -4041,7 +4104,7 @@ async function bkRunNormal(rawParams) {
         target: "IMAGE_TEXTURES",
         use_selected_to_active: true,
         cage_extrusion: operatorCageExtrusion,
-        max_ray_distance: p.max_ray_distance
+        max_ray_distance: maxRayDistanceWorldBu
       });
     } catch (err) {
       transmitError = String(err && err.message ? err.message : err);
@@ -4052,13 +4115,13 @@ async function bkRunNormal(rawParams) {
         throw bkFail("BAKE_FAILED",
           "Cycles CPU EMIT actual-hit transmission bake did not return FINISHED (got " + bkFormatValue(transmitResultList) + ")",
           "Check the temporary source emission material, selection and cage/range",
-          { phase: "actual_hit_transmission", operator_result: transmitResultList, cage_extrusion: operatorCageExtrusion, max_ray_distance: p.max_ray_distance });
+          { phase: "actual_hit_transmission", operator_result: transmitResultList, cage_extrusion: operatorCageExtrusion, max_ray_distance: maxRayDistanceWorldBu });
       }
     } else if (transmitError.toLowerCase().indexOf("wrote 0 texels") === -1) {
       throw bkFail("BAKE_FAILED",
         "Cycles CPU EMIT actual-hit transmission bake threw: " + transmitError,
         "Check the temporary source emission material, selection and cage/range",
-        { phase: "actual_hit_transmission", error: transmitError, cage_extrusion: operatorCageExtrusion, max_ray_distance: p.max_ray_distance });
+        { phase: "actual_hit_transmission", error: transmitError, cage_extrusion: operatorCageExtrusion, max_ray_distance: maxRayDistanceWorldBu });
     }
     let transmitLinear = new Float32Array(transmitImg.pixels);
     if (transmitError !== null) transmitLinear = new Float32Array(pixelCount * 4);
@@ -4066,6 +4129,9 @@ async function bkRunNormal(rawParams) {
       linear: transmitLinear,
       operator_error: transmitError,
       selected_objects: transmitSelectedObjects,
+      scene_units: sceneUnits,
+      cage_extrusion_world_bu: cageExtrusionWorldBu,
+      max_ray_distance_world_bu: maxRayDistanceWorldBu,
       target_world_scale: targetWorldScale,
       operator_cage_extrusion: operatorCageExtrusion
     };
@@ -4082,12 +4148,18 @@ async function bkRunNormal(rawParams) {
       used_for_source_hits: false
     };
     const bindingUnits = {
-      cage_extrusion_world: p.cage_extrusion,
-      max_ray_distance_world: p.max_ray_distance,
+      scene_unit_system: sceneUnits.system,
+      scene_unit_scale_length: sceneUnits.scale_length,
+      scene_meters_per_bu: sceneUnits.meters_per_bu,
+      scene_unit_convention: sceneUnits.convention,
+      cage_extrusion_m: p.cage_extrusion,
+      cage_extrusion_world_bu: bkClean(cageExtrusionWorldBu),
+      max_ray_distance_m: p.max_ray_distance,
+      max_ray_distance_world_bu: bkClean(maxRayDistanceWorldBu),
       target_effective_world_uniform_scale: targetWorldScale,
       operator_cage_extrusion: operatorCageExtrusion,
-      operator_max_ray_distance: p.max_ray_distance,
-      cage_range_units: "world lengths; only the Baku operator cage_extrusion is divided by the target effective world uniform scale"
+      operator_max_ray_distance: bkClean(maxRayDistanceWorldBu),
+      cage_range_units: "inputs are metres; METRIC scene scale_length converts metres to world BU (world_bu = m / scene_meters_per_bu); operator cage_extrusion = world BU / target effective world uniform scale (target local BU); operator max_ray_distance = world BU"
     };
     if (!audit.rayPredictionPassed) {
       const c = projection.ray_prediction.counts;
@@ -4507,11 +4579,16 @@ async function bkRunNormal(rawParams) {
         target_image: bakeImg.name,
         occupancy_image: maskImg.name,
         transmission_image: transmitImg.name,
-        cage_extrusion_world: p.cage_extrusion,
-        max_ray_distance_world: p.max_ray_distance,
+        scene_unit_system: sceneUnits.system,
+        scene_unit_scale_length: sceneUnits.scale_length,
+        scene_meters_per_bu: sceneUnits.meters_per_bu,
+        cage_extrusion_m: p.cage_extrusion,
+        cage_extrusion_world_bu: bkClean(cageExtrusionWorldBu),
+        max_ray_distance_m: p.max_ray_distance,
+        max_ray_distance_world_bu: bkClean(maxRayDistanceWorldBu),
         target_effective_world_uniform_scale: targetWorldScale,
         operator_cage_extrusion: operatorCageExtrusion,
-        operator_max_ray_distance: p.max_ray_distance,
+        operator_max_ray_distance: bkClean(maxRayDistanceWorldBu),
         dilation_excluded_from_coverage: true,
         alpha_not_used_for_source_hits: true,
         scene_restore_external_check_required: true

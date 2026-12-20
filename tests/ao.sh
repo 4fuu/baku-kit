@@ -33,13 +33,14 @@ RT="$WORK/rt"
 SOURCE="$WORK/source"
 DELIVERY="$WORK/delivery"
 MOVED="$WORK/moved"
-mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_reopen" "$MOVED"
+mkdir -p "$RT" "$SOURCE" "$DELIVERY/out" "$DELIVERY/out_fail" "$DELIVERY/out_reopen" "$WORK/cm/out" "$MOVED"
 export BAKU_GPU=0
 
 S_BUILD="bkao-build-$$"
 S_MAIN="bkao-main-$$"
 S_REOPEN="bkao-reopen-$$"
-SESSIONS="$S_BUILD $S_MAIN $S_REOPEN"
+S_CM="bkao-cm-$$"
+SESSIONS="$S_BUILD $S_MAIN $S_REOPEN $S_CM"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -162,6 +163,8 @@ C.scene.collection.objects.link(parent);
 parent.scale = [2, 2, 2];
 const parent2 = makeCorner("AoCornerParent2Same", "ao/corner-parent2-same", 0.5, 0.5, 0.5);
 parent2.parent = parent;
+const parent2World2 = makeCorner("AoCornerParent2World2", "ao/corner-parent2-world2", 1, 1, 1);
+parent2World2.parent = parent;
 makeCorner("AoCornerWorld2", "ao/corner-world2", 1, 1, 1).scale = [2, 2, 2];
 
 // Floor plus ceiling in the same target mesh for near/far AO distance control.
@@ -172,6 +175,8 @@ makeCorner("AoCornerWorld2", "ao/corner-world2", 1, 1, 1).scale = [2, 2, 2];
   const faces = [[0, 1, 2, 3], [4, 5, 6, 7]];
   const uvs = floor.uvs.concat(ceil.uvs);
   makeObject("AoCeiling", "ao/ceiling", verts, faces, uvs, mat);
+  const scale10 = makeObject("AoCeilingScale10", "ao/ceiling-scale10", verts, faces, uvs, mat);
+  scale10.scale = [10, 10, 10];
 }
 // Floor plus coplanar-behind plane in the same target mesh for hemisphere direction.
 {
@@ -278,6 +283,7 @@ const worldInfo = (() => {
 })();
 return {
   objects, meshes, materials, images, worlds, world: worldInfo,
+  unit_settings: { system: C.scene.unit_settings.system, scale_length: C.scene.unit_settings.scale_length },
   active: C.view_layer.objects.active ? C.view_layer.objects.active.name : null,
   selected: Array.from(C.scene.objects).filter((o) => o.select_get()).map((o) => o.name).sort(),
   engine: C.scene.render.engine, device: C.scene.cycles.device,
@@ -357,7 +363,7 @@ def region(raw, u0, u1, v0, v1):
     assert vals, (u0, u1, v0, v1)
     return {"count": len(vals), "mean": sum(vals) / len(vals), "min": min(vals), "max": max(vals)}
 
-def check_success(name, part, distance, samples=16, seed=7, margin=0):
+def check_success(name, part, distance, samples=16, seed=7, margin=0, meters_per_bu=1.0, scene_system="METRIC", scene_scale=1.0):
     r = load(name)
     assert r["ok"] is True and r["changed"] is False and r["read_only"] is False, (name, r.get("error"))
     assert r["generator"] == "baku-kit/ao" and r["schema"] == 1 and r["operation"] == "ao", name
@@ -368,8 +374,15 @@ def check_success(name, part, distance, samples=16, seed=7, margin=0):
     assert rep["checks"]["all_ok"] is True, (name, rep["checks"])
     assert rep["checks"]["ao_values_valid"] is True and rep["checks"]["ao_encoding_valid"] is True
     ao = rep["ao"]
-    assert ao["mode"] == "static_self_bake" and ao["world_distance"] == distance
-    assert ao["world_distance"] == ao["sampling"]["ao_distance_world"]
+    expected_bu = distance / meters_per_bu
+    sunits = ao["scene_units"]
+    assert sunits["system"] == scene_system and abs(sunits["scale_length"] - scene_scale) < 1e-15, sunits
+    assert abs(sunits["meters_per_bu"] - meters_per_bu) < 1e-15, sunits
+    assert ao["mode"] == "static_self_bake" and ao["distance_m"] == distance
+    assert abs(ao["distance_world_bu"] - expected_bu) < 1e-9, ao
+    assert abs(r["derived"]["ao"]["distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(r["derived"]["bake"]["distance_world_bu"] - expected_bu) < 1e-9
+    assert r["derived"]["bake"]["scene_meters_per_bu"] == meters_per_bu
     oc = ao["occlusion_set"]
     assert oc["only_target_occludes"] is True and oc["temporary_target_only"] is True
     assert oc["higher_low_source_used"] is False and oc["unrelated_neighbors_used"] is False
@@ -382,7 +395,8 @@ def check_success(name, part, distance, samples=16, seed=7, margin=0):
     assert sm["engine"] == "CYCLES" and sm["device"] == "CPU" and sm["bake_type"] == "AO"
     assert sm["samples"] == samples and sm["seed"] == seed
     assert sm["adaptive_sampling"] is False and sm["denoising"] is False and sm["animated_seed"] is False
-    assert sm["ao_factor"] == 1 and sm["ao_distance_world"] == distance
+    assert sm["ao_factor"] == 1 and sm["ao_distance_m"] == distance
+    assert abs(sm["ao_distance_world_bu"] - expected_bu) < 1e-9
     enc = ao["encoding"]
     assert enc["color_space"] == "Non-Color" and "linear" in enc["value"]
     assert enc["bit_depth"] == 8 and enc["alpha"] == "opaque 255" and enc["clamp_linear_0_1"] is True
@@ -401,7 +415,9 @@ def check_success(name, part, distance, samples=16, seed=7, margin=0):
     assert occ["strict_center_pixels"] == v["strict_interior_expected"]
     assert "boundary_hit_pixels" in occ and occ["boundary_hit_pixels"] >= 0
     repro = ao["reproducibility"]
-    assert repro["fixed_world_distance"] == distance and repro["fixed_samples"] == samples and repro["fixed_seed"] == seed
+    assert repro["fixed_distance_m"] == distance and abs(repro["fixed_distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(repro["fixed_scene_meters_per_bu"] - meters_per_bu) < 1e-15
+    assert repro["fixed_samples"] == samples and repro["fixed_seed"] == seed
     assert repro["linear_tolerance"] == 0.004 and repro["byte_tolerance"] == 1
     return r, ao
 
@@ -578,6 +594,90 @@ assert r["report"]["ao"]["occlusion_set"]["visible_render_objects"] == ["BK_AoTa
 os.replace(os.path.join(delivery, "out_reopen", "corner_ref_reopen.png"), os.path.join(moved, "corner_ref_reopen.png"))
 assert os.listdir(os.path.join(delivery, "out_reopen")) == []
 print("ok: reopened delivery reproduces AO bytes and scene state/restore is unchanged")
+PY
+
+# ---------------------------------------------------------------------------
+# 5. METRIC unit conversion and parent/object scale overlay
+# ---------------------------------------------------------------------------
+log "5. METRIC 0.01/0.1 scene AO distance conversion and scale overlay"
+cat > "$WORK/set_cm.js" <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = params.scale;
+C.view_layer.update();
+return { unit_settings: { system: C.scene.unit_settings.system, scale_length: C.scene.unit_settings.scale_length } };
+JS
+cp "$DELIVERY/ao_delivery.blend" "$WORK/cm/ao_cm_delivery.blend"
+chmod u+w "$WORK/cm/ao_cm_delivery.blend"
+open_existing "$S_CM" "$WORK/cm/ao_cm_delivery.blend"
+run_script "$S_CM" "$WORK/set_cm.js" "{\"scale\":0.01}" "$WORK/cm/set_cm.json"
+run_script "$S_CM" "$WORK/probe.js" "{}" "$WORK/probe_cm_before.json"
+run_ao "$S_CM" "{\"op\":\"ao\",\"part\":\"ao/ceiling\",\"output\":\"$WORK/cm/out/ceiling_cm.png\",\"distance\":0.01,$BASE}" "$WORK/cm/ceiling_cm.json" "$WORK/cm"
+run_ao "$S_CM" "{\"op\":\"ao\",\"part\":\"ao/corner-parent2-same\",\"output\":\"$WORK/cm/out/corner_parent2_same_cm.png\",\"distance\":0.01,$BASE}" "$WORK/cm/corner_parent2_same_cm.json" "$WORK/cm"
+run_ao "$S_CM" "{\"op\":\"ao\",\"part\":\"ao/corner-parent2-world2\",\"output\":\"$WORK/cm/out/corner_parent2_world2_cm.png\",\"distance\":0.02,$BASE}" "$WORK/cm/corner_parent2_world2_cm.json" "$WORK/cm"
+run_script "$S_CM" "$WORK/probe.js" "{}" "$WORK/probe_cm_after.json"
+run_script "$S_CM" "$WORK/set_cm.js" "{\"scale\":0.1}" "$WORK/cm/set_scale01.json"
+run_script "$S_CM" "$WORK/probe.js" "{}" "$WORK/probe_cm01_before.json"
+run_ao "$S_CM" "{\"op\":\"ao\",\"part\":\"ao/ceiling\",\"output\":\"$WORK/cm/out/ceiling_scale01_cm.png\",\"distance\":0.1,$BASE}" "$WORK/cm/ceiling_scale01_cm.json" "$WORK/cm"
+run_ao "$S_CM" "{\"op\":\"ao\",\"part\":\"ao/ceiling-scale10\",\"output\":\"$WORK/cm/out/ceiling_scale10_cm.png\",\"distance\":1.0,$BASE}" "$WORK/cm/ceiling_scale10_cm.json" "$WORK/cm"
+run_script "$S_CM" "$WORK/probe.js" "{}" "$WORK/probe_cm01_after.json"
+close_session "$S_CM"
+
+python3 - "$WORK" "$MOVED" "$CONVERT" <<'PY'
+import json, os, subprocess, sys
+w, moved, convert = sys.argv[1:4]
+def load(name): return json.load(open(os.path.join(w, name + ".json.result")))
+def decode(path): return subprocess.run([convert, path, "-depth", "8", "rgba:-"], check=True, capture_output=True).stdout
+cm_units = load("cm/set_cm")["unit_settings"]
+assert cm_units["system"] == "METRIC" and abs(cm_units["scale_length"] - 0.01) < 1e-7, cm_units
+before = load("probe_cm_before")
+after = load("probe_cm_after")
+assert before == after, "AO script changed centimetre-scene state or left residue"
+assert before["unit_settings"]["system"] == "METRIC" and abs(before["unit_settings"]["scale_length"] - 0.01) < 1e-7, before["unit_settings"]
+scale01_units = load("cm/set_scale01")["unit_settings"]
+assert scale01_units["system"] == "METRIC" and abs(scale01_units["scale_length"] - 0.1) < 1e-7, scale01_units
+before01 = load("probe_cm01_before")
+after01 = load("probe_cm01_after")
+assert before01 == after01, "AO script changed 0.1 m/BU scene state or left residue"
+assert before01["unit_settings"]["system"] == "METRIC" and abs(before01["unit_settings"]["scale_length"] - 0.1) < 1e-7, before01["unit_settings"]
+
+def check_cm(name, part, distance, target_scale, mpb_value=0.01):
+    r = load("cm/" + name)
+    assert r["ok"] is True and r["changed"] is False and r["report"]["checks"]["all_ok"] is True, (name, r.get("error"))
+    assert r["part"]["id"] == part and r["params"]["distance"] == distance
+    ao = r["report"]["ao"]
+    assert ao["scene_units"]["system"] == "METRIC"
+    assert abs(ao["scene_units"]["scale_length"] - mpb_value) < 1e-7
+    mpb = ao["scene_units"]["meters_per_bu"]
+    assert abs(mpb - mpb_value) < 1e-7
+    expected_bu = distance / mpb
+    assert ao["distance_m"] == distance
+    assert abs(ao["distance_world_bu"] - expected_bu) < 1e-9, (name, ao["distance_world_bu"], expected_bu)
+    assert abs(r["report"]["target_effective_world_uniform_scale"] - target_scale) < 1e-12
+    assert abs(ao["sampling"]["ao_distance_m"] - distance) < 1e-15
+    assert abs(ao["sampling"]["ao_distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(ao["reproducibility"]["fixed_distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(r["derived"]["ao"]["distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(r["derived"]["bake"]["distance_world_bu"] - expected_bu) < 1e-9
+    assert abs(r["derived"]["bake"]["scene_meters_per_bu"] - mpb) < 1e-15
+    return r
+
+# 0.01 m at 0.01 m/BU is 1 world BU: must match the 1 m/BU distance=1 image.
+check_cm("ceiling_cm", "ao/ceiling", 0.01, 1.0)
+assert decode(os.path.join(w, "cm", "out", "ceiling_cm.png")) == decode(os.path.join(moved, "ceiling_d1.png"))
+# Parent scale 2 with local half geometry keeps world shape; distance 0.01 m is still 1 BU.
+check_cm("corner_parent2_same_cm", "ao/corner-parent2-same", 0.01, 2.0)
+assert decode(os.path.join(w, "cm", "out", "corner_parent2_same_cm.png")) == decode(os.path.join(moved, "corner_ref.png"))
+# Parent scale 2 with full local geometry doubles world geometry; 0.02 m is 2 BU.
+check_cm("corner_parent2_world2_cm", "ao/corner-parent2-world2", 0.02, 2.0)
+assert decode(os.path.join(w, "cm", "out", "corner_parent2_world2_cm.png")) == decode(os.path.join(moved, "corner_ref.png"))
+# Artifact v17 physical-scale rows at 0.1 m/BU: object scale 1 with 0.1 m
+# and object scale 10 with 1.0 m both convert to 1 and 10 BU, matching the
+# same normalized 0.5-gap / 1-BU reference image.
+check_cm("ceiling_scale01_cm", "ao/ceiling", 0.1, 1.0, mpb_value=0.1)
+assert decode(os.path.join(w, "cm", "out", "ceiling_scale01_cm.png")) == decode(os.path.join(moved, "ceiling_d1.png"))
+check_cm("ceiling_scale10_cm", "ao/ceiling-scale10", 1.0, 10.0, mpb_value=0.1)
+assert decode(os.path.join(w, "cm", "out", "ceiling_scale10_cm.png")) == decode(os.path.join(moved, "ceiling_d1.png"))
+print("ok: METRIC centimetre/0.1 scale AO distance conversion and parent/object scale overlay match world BU controls")
 PY
 
 rm -f "$DELIVERY/out_fail/sentinel.png"
