@@ -68,7 +68,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok productbad wax waxread"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok productbad wax waxread clisolid cliwax strictmat"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -1746,14 +1746,13 @@ jq -e '.ok == false and .data.published == false and .data.allowed_to_publish ==
 [[ -z "$(find "$PRODUCT_BAD_DIAG/renders" -type f -print -quit 2>/dev/null)" ]] \
   || fail "unsupported product input emitted render files"
 
-# A simple Principled input unsupported by glTF (subsurface weight) is not
-# silently reported as preserved. Web records the exact parameter loss as
-# partial; product requires full material fidelity and blocks publication.
-bk_session wax session reset --width 64 --height 64 >/dev/null
-bk_session wax script - >/dev/null <<'JS'
+# Principled material fidelity across CLI-created and directly built materials.
+# Unsafe/inactive values are separated only when their controlling weights are
+# unlinked and exactly zero; active parameter losses still block product.
+cat > "$WORK/src/material_probe_box.js" <<'JS'
 C.scene.unit_settings.system = "METRIC";
 C.scene.unit_settings.scale_length = 1.0;
-const me = D.meshes.new("WaxMesh");
+const me = D.meshes.new("ProbeMesh");
 const x = 0.05, y = 0.03, z = 0.011;
 me.from_pydata(
   [[-x,-y,-z],[x,-y,-z],[x,y,-z],[-x,y,-z],[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]],
@@ -1761,16 +1760,23 @@ me.from_pydata(
   [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
 );
 me.update();
-const ob = D.objects.new("WaxBox", me);
+const ob = D.objects.new("ProbeBox", me);
 C.scene.collection.objects.link(ob);
-ob["bk_id"] = "wax-box";
-ob["bk_label"] = "Wax Box";
+ob["bk_id"] = "probe-box";
+ob["bk_label"] = "Probe Box";
+return true;
+JS
+
+# Directly constructed Principled material (original regression control).
+bk_session wax session reset --width 64 --height 64 >/dev/null
+bk_session wax script "$WORK/src/material_probe_box.js" >/dev/null
+bk_session wax script - >/dev/null <<'JS'
 const mat = D.materials.new("Wax");
 mat.use_nodes = true;
 const bsdf = mat.node_tree.nodes.get("Principled BSDF");
 bsdf.inputs.get("Base Color").default_value = [1.0, 0.24620132670783548, 0.05780543019106723, 1.0];
 bsdf.inputs.get("Subsurface Weight").default_value = 0.87;
-me.materials.append(mat);
+D.objects.get("ProbeBox").data.materials.append(mat);
 C.view_layer.update();
 return true;
 JS
@@ -1794,7 +1800,8 @@ jq -e '
 jq -e '
   .preservation.glb.materials == "partial" and
   any(.checks.records[]; .rule == "web.materials" and .status == "pass" and
-    .evidence.issues == [] and (.evidence.parameter_losses | length) == 1 and
+    .evidence.issues == [] and .evidence.inactive_parameter_changes == [] and
+    (.evidence.parameter_losses | length) == 1 and
     .evidence.parameter_losses[0].material == "Wax" and
     .evidence.parameter_losses[0].field == "subsurface" and
     (.evidence.parameter_losses[0].before > 0.869 and .evidence.parameter_losses[0].before < 0.871) and
@@ -1819,8 +1826,8 @@ print("raw Wax GLB retains base color/roughness and drops subsurface")
 PY
 bk_session waxread session reset --width 64 --height 64 >/dev/null
 bk_session waxread script "$GLB" --params "{\"action\":\"import\",\"path\":\"$WAX_PKG/web/asset.glb\"}" >/dev/null
-bk_session waxread material inspect wax-box > "$WORK/wax-readback-material.json"
-bk_session wax material inspect wax-box > "$WORK/wax-source-material.json"
+bk_session waxread material inspect probe-box > "$WORK/wax-readback-material.json"
+bk_session wax material inspect probe-box > "$WORK/wax-source-material.json"
 python3 - "$WORK/wax-source-material.json" "$WORK/wax-readback-material.json" <<'PY'
 import json, sys
 source = json.load(open(sys.argv[1], encoding="utf-8"))["data"]["materials"][0]["pbr"]
@@ -1847,11 +1854,165 @@ jq -e '
 jq -e '
   .preservation.glb.materials == "partial" and
   any(.checks.records[]; .rule == "product.material" and .status == "fail" and
+    .evidence.inactive_parameter_changes == [] and
     (.evidence.parameter_losses | length) == 1 and
     .evidence.parameter_losses[0].material == "Wax" and
     .evidence.parameter_losses[0].field == "subsurface" and
     .evidence.parameter_losses[0].after == 0)
 ' "$WAX_PRODUCT_DIAG/manifest.json" >/dev/null || fail "product partial material diagnostics wrong"
+
+# CLI-created Wax: black emission color is inactive at zero emission strength,
+# while subsurface scale and the 0.87 subsurface weight remain active losses.
+bk_session cliwax session reset --width 64 --height 64 >/dev/null
+bk_session cliwax script "$WORK/src/material_probe_box.js" >/dev/null
+"$BK" --session cliwax --json material create probe-box \
+  '{"slot":0,"faces":"all","name":"Wax","base_color":"#ff8844","subsurface":0.87}' \
+  > "$WORK/create-cliwax.json" || fail "CLI Wax material create failed"
+jq -e '.ok == true and .data.result.ok == true and .data.result.changed == true and
+  .data.result.losses == []' "$WORK/create-cliwax.json" >/dev/null \
+  || fail "CLI Wax material create result wrong"
+CLIWAX_PKG="$WORK/out/cliwax-web"
+"$BK" --session cliwax --json deliver "$CLIWAX_PKG" --profile web > "$WORK/deliver-cliwax-web.json" \
+  || { cat "$WORK/deliver-cliwax-web.json" >&2; fail "CLI Wax web delivery failed"; }
+jq -e '
+  .ok == true and .data.published == true and .data.checks.total == 16 and
+  .data.checks.fail == 0 and .data.preservation.glb.materials == "partial" and
+  any(.data.losses[]; .format == "glb" and .kind == "material_parameters" and
+    ([.items[].field] | sort) == ["subsurface", "subsurface_scale_m"] and
+    any(.items[]; .material == "Wax" and .field == "subsurface" and
+      (.before > 0.869 and .before < 0.871) and .after == 0) and
+    any(.items[]; .material == "Wax" and .field == "subsurface_scale_m" and
+      (.before > 0.0009 and .before < 0.0011) and
+      (.after > 0.0049 and .after < 0.0051)))
+' "$WORK/deliver-cliwax-web.json" >/dev/null || fail "CLI Wax active losses wrong"
+jq -e '
+  .preservation.glb.materials == "partial" and
+  any(.checks.records[]; .rule == "web.materials" and .status == "pass" and
+    .evidence.issues == [] and (.evidence.parameter_losses | length) == 2 and
+    (.evidence.inactive_parameter_changes | length) == 1 and
+    .evidence.inactive_parameter_changes[0].material == "Wax" and
+    .evidence.inactive_parameter_changes[0].field == "emission_color" and
+    .evidence.inactive_parameter_changes[0].before == [0,0,0,1] and
+    .evidence.inactive_parameter_changes[0].after == [1,1,1,1] and
+    .evidence.inactive_parameter_changes[0].weight_field == "emission_strength" and
+    .evidence.inactive_parameter_changes[0].weight_before == 0 and
+    .evidence.inactive_parameter_changes[0].weight_after == 0 and
+    .evidence.inactive_parameter_changes[0].source_linked == false and
+    .evidence.inactive_parameter_changes[0].readback_linked == false and
+    .evidence.inactive_parameter_changes[0].weight_source_linked == false and
+    .evidence.inactive_parameter_changes[0].weight_readback_linked == false)
+' "$CLIWAX_PKG/manifest.json" >/dev/null || fail "CLI Wax inactive evidence wrong"
+bk_session waxread session reset --width 64 --height 64 >/dev/null
+bk_session waxread script "$GLB" --params "{\"action\":\"import\",\"path\":\"$CLIWAX_PKG/web/asset.glb\"}" >/dev/null
+bk_session waxread material inspect probe-box > "$WORK/cliwax-readback-material.json"
+bk_session cliwax material inspect probe-box > "$WORK/cliwax-source-material.json"
+python3 - "$WORK/cliwax-source-material.json" "$WORK/cliwax-readback-material.json" <<'PY'
+import json, sys
+source = json.load(open(sys.argv[1], encoding="utf-8"))["data"]["materials"][0]["pbr"]
+readback = json.load(open(sys.argv[2], encoding="utf-8"))["data"]["materials"][0]["pbr"]
+assert abs(source["subsurface"]["value"] - 0.87) < 1e-6, source["subsurface"]
+assert readback["subsurface"]["value"] == 0, readback["subsurface"]
+for field in ("base_color", "roughness", "metallic"):
+    assert source[field]["value"] == readback[field]["value"], (field, source[field], readback[field])
+print("independent CLI Wax source/readback parameters match expected loss")
+PY
+CLIWAX_PRODUCT="$WORK/out/cliwax-product"
+set +e
+"$BK" --session cliwax --json deliver "$CLIWAX_PRODUCT" --profile product > "$WORK/deliver-cliwax-product.json"
+CLIWAX_PRODUCT_CODE=$?
+set -e
+[[ $CLIWAX_PRODUCT_CODE -eq 5 ]] || fail "product profile accepted CLI Wax active losses"
+[[ ! -e "$CLIWAX_PRODUCT" ]] || fail "product profile published CLI Wax active losses"
+CLIWAX_PRODUCT_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-cliwax-product.json")
+jq -e '
+  .ok == false and .error.code == "CHECKS_BLOCKED" and
+  any(.data.blocking[]; .rule == "product.material")
+' "$WORK/deliver-cliwax-product.json" >/dev/null || fail "CLI Wax product block wrong"
+jq -e '
+  .preservation.glb.materials == "partial" and
+  any(.checks.records[]; .rule == "product.material" and .status == "fail" and
+    ([.evidence.parameter_losses[].field] | sort) == ["subsurface", "subsurface_scale_m"] and
+    any(.evidence.parameter_losses[]; .field == "subsurface" and
+      (.before > 0.869 and .before < 0.871) and .after == 0) and
+    (.evidence.inactive_parameter_changes | length) == 1 and
+    .evidence.inactive_parameter_changes[0].field == "emission_color")
+' "$CLIWAX_PRODUCT_DIAG/manifest.json" >/dev/null || fail "CLI Wax product diagnostics wrong"
+
+# Ordinary CLI-created solid material has only inactive zero-weight changes,
+# so product material fidelity passes and records them as non-blocking evidence.
+bk_session clisolid session reset --width 64 --height 64 >/dev/null
+bk_session clisolid script "$WORK/src/material_probe_box.js" >/dev/null
+"$BK" --session clisolid --json material create probe-box \
+  '{"slot":0,"faces":"all","name":"SolidClay","base_color":"#C86428","roughness":0.55}' \
+  > "$WORK/create-clisolid.json" || fail "CLI solid material create failed"
+jq -e '.ok == true and .data.result.ok == true and .data.result.changed == true and
+  .data.result.losses == []' "$WORK/create-clisolid.json" >/dev/null \
+  || fail "CLI solid material create result wrong"
+CLISOLID_PKG="$WORK/out/clisolid-product"
+"$BK" --session clisolid --json deliver "$CLISOLID_PKG" --profile product \
+  > "$WORK/deliver-clisolid-product.json" \
+  || { cat "$WORK/deliver-clisolid-product.json" >&2; fail "CLI solid product delivery failed"; }
+jq -e '
+  .ok == true and .data.published == true and .data.profile.name == "product" and
+  .data.checks.total == 15 and .data.checks.fail == 0 and .data.checks.skipped == 0 and
+  .data.checks.blocking == 0 and .data.preservation.glb.materials == "preserved" and
+  ([.data.losses[] | select(.format == "glb" and .kind == "material_parameters")] | length) == 0
+' "$WORK/deliver-clisolid-product.json" >/dev/null || fail "CLI solid product result wrong"
+jq -e '
+  .preservation.glb.materials == "preserved" and
+  any(.checks.records[]; .rule == "product.material" and .status == "pass" and
+    .evidence.issues == [] and .evidence.parameter_losses == [] and
+    (.evidence.inactive_parameter_changes | length) == 2 and
+    any(.evidence.inactive_parameter_changes[]; .material == "SolidClay" and
+      .field == "emission_color" and .socket == "Emission Color" and
+      .before == [0,0,0,1] and .after == [1,1,1,1] and
+      .source_linked == false and .readback_linked == false and
+      .weight_field == "emission_strength" and .weight_socket == "Emission Strength" and
+      .weight_before == 0 and .weight_after == 0 and
+      .weight_source_linked == false and .weight_readback_linked == false) and
+    any(.evidence.inactive_parameter_changes[]; .material == "SolidClay" and
+      .field == "subsurface_scale_m" and .socket == "Subsurface Scale" and
+      (.before > 0.0009 and .before < 0.0011) and
+      (.after > 0.0049 and .after < 0.0051) and
+      .source_linked == false and .readback_linked == false and
+      .weight_field == "subsurface" and .weight_socket == "Subsurface Weight" and
+      .weight_before == 0 and .weight_after == 0 and
+      .weight_source_linked == false and .weight_readback_linked == false)) and
+  any(.checks.records[]; .rule == "web.materials" and .status == "pass" and
+    .evidence.parameter_losses == [] and
+    (.evidence.inactive_parameter_changes | length) == 2)
+' "$CLISOLID_PKG/manifest.json" >/dev/null || fail "CLI solid inactive evidence wrong"
+
+# Muted/invalid surface connections cannot be treated as verified material.
+for state in muted-link invalid-link muted-principled; do
+  bk_session strictmat session reset --width 64 --height 64 >/dev/null
+  bk_session strictmat script "$WORK/src/material_probe_box.js" >/dev/null
+  bk_session strictmat script - --params "{\"state\":\"$state\"}" >/dev/null <<'JS'
+const mat = D.materials.new("Unverified");
+mat.use_nodes = true;
+const tree = mat.node_tree;
+const bsdf = tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [1.0, 0.24620132670783548, 0.05780543019106723, 1.0];
+if (params.state === "muted-link") tree.links[0].is_muted = true;
+else if (params.state === "invalid-link") tree.links[0].is_valid = false;
+else bsdf.mute = true;
+D.objects.get("ProbeBox").data.materials.append(mat);
+C.view_layer.update();
+return true;
+JS
+  STRICT_PKG="$WORK/out/strict-$state"
+  "$BK" --session strictmat --json deliver "$STRICT_PKG" --profile web \
+    > "$WORK/deliver-strict-$state.json" \
+    || { cat "$WORK/deliver-strict-$state.json" >&2; fail "strict material web delivery failed"; }
+  jq -e --arg state "$state" '
+    .ok == true and .data.published == true and
+    .data.preservation.glb.materials == "partial" and
+    any(.data.losses[]; .format == "glb" and .kind == "material_parameters" and
+      any(.items[]; .material == "Unverified" and .field == "principled" and
+        .kind == "material_parameters_unverified"))
+  ' "$WORK/deliver-strict-$state.json" >/dev/null \
+    || fail "strict material $state was treated as verified"
+done
 
 FILM_PKG="$WORK/out/film-profile"
 "$BK" --session live --json deliver "$FILM_PKG" --profile film > "$WORK/deliver-film.json" \

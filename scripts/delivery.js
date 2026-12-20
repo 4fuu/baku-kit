@@ -434,32 +434,117 @@ function imageInfo(img, usages) {
   };
 }
 
+function nodeUsable(node) {
+  if (!node) return false;
+  try {
+    if (node.mute === true) return false;
+  } catch (err) {
+    return false;
+  }
+  try {
+    const type = node.type === undefined || node.type === null ? null : String(node.type);
+    return type !== null && type !== "" && type !== "INVALID";
+  } catch (err) {
+    return false;
+  }
+}
+
+function linkUsable(link) {
+  if (!link) return false;
+  let fromNode = null;
+  let toNode = null;
+  try {
+    fromNode = link.from_node;
+    toNode = link.to_node;
+    if (!link.from_socket || !link.to_socket) return false;
+  } catch (err) {
+    return false;
+  }
+  if (!fromNode || !toNode) return false;
+  try {
+    if (link.is_valid === false) return false;
+  } catch (err) {
+    return false;
+  }
+  try {
+    if (link.is_muted === true || link.mute === true) return false;
+  } catch (err) {
+    return false;
+  }
+  return nodeUsable(fromNode) && nodeUsable(toNode);
+}
+
 function linkedTo(tree, node, socket) {
   for (const link of tree.links) {
+    if (!linkUsable(link)) continue;
     if (link.to_node === node && link.to_socket === socket) return link;
   }
   return null;
+}
+
+function upstreamGraphUsable(tree, node, visiting, visited) {
+  if (!node) return false;
+  const key = String(node.name);
+  if (visiting.has(key)) return false;
+  if (visited.has(key)) return true;
+  visiting.add(key);
+  for (const link of tree.links) {
+    let targets = false;
+    try { targets = link.to_node === node; } catch (err) { targets = false; }
+    if (!targets) continue;
+    if (!linkUsable(link)) {
+      visiting.delete(key);
+      return false;
+    }
+    if (!upstreamGraphUsable(tree, link.from_node, visiting, visited)) {
+      visiting.delete(key);
+      return false;
+    }
+  }
+  visiting.delete(key);
+  visited.add(key);
+  return true;
 }
 
 function activePrincipled(tree) {
   if (!tree) return null;
   let output = null;
   for (const node of tree.nodes) {
-    if (node.type !== "OUTPUT_MATERIAL") continue;
+    const type = node.type === undefined || node.type === null ? null : String(node.type);
+    if (type !== "OUTPUT_MATERIAL") continue;
     let active = false;
     try { active = node.is_active_output === true; } catch (err) { active = false; }
-    if (active) {
-      output = node;
-      break;
-    }
-    if (output === null) output = node;
+    if (!active) continue;
+    if (output !== null) return null;
+    output = node;
   }
-  if (!output) return null;
+  if (!output || !nodeUsable(output)) return null;
   const surface = output.inputs.get("Surface");
   if (!surface) return null;
-  const link = linkedTo(tree, output, surface);
-  if (!link || !link.from_node || link.from_node.type !== "BSDF_PRINCIPLED") return null;
-  return link.from_node;
+  let chosen = null;
+  for (const link of tree.links) {
+    let targets = false;
+    try {
+      targets = link.to_node === output && link.to_socket === surface;
+    } catch (err) {
+      return null;
+    }
+    if (!targets) continue;
+    if (!linkUsable(link) || chosen !== null) return null;
+    chosen = link;
+  }
+  if (!chosen || !chosen.from_node) return null;
+  const principled = chosen.from_node;
+  let type = null;
+  try {
+    type = principled.type === undefined || principled.type === null
+      ? null
+      : String(principled.type);
+  } catch (err) {
+    type = null;
+  }
+  if (type !== "BSDF_PRINCIPLED" || !nodeUsable(principled)) return null;
+  return principled;
 }
 
 function socketValue(socket) {
@@ -488,6 +573,7 @@ function socketValue(socket) {
 function principledReport(tree) {
   const node = activePrincipled(tree);
   if (!node) return null;
+  if (!upstreamGraphUsable(tree, node, new Set(), new Set())) return null;
   const inputs = {};
   for (const socket of Array.from(node.inputs)) {
     const name = socket && typeof socket.name === "string" ? socket.name : null;
