@@ -1349,6 +1349,10 @@ for kind in ("boundary", "sliver"):
         assert t["missing_hit_pixels"] == 0 and t["unexpected_hit_pixels"] == 0, (kind, res, t)
         assert t["expected_pixels"] == t["actual_hit_pixels"], (kind, res, t)
         assert t["raw_alpha_hit_pixels"] == t["expected_pixels"] + t["boundary_hit_pixels"], (kind, res, t)
+        if kind == "sliver" and res in (128, 256):
+            assert t["excluded_boundary_pixels"] == t["boundary_hit_pixels"] > 0, t
+        else:
+            assert t["excluded_boundary_pixels"] == 0, t
         assert t["strict_center_pixels"] > 0, (kind, res, t)
         assert "0.002 px" in cov["policy"]["boundary_hits"], cov["policy"]
         rows[res] = t
