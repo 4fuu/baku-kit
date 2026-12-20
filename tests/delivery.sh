@@ -68,7 +68,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/delivery.XXXXXX")
 export BK_HOME="$WORK/home"
 export BK_BA="$BA"
 mkdir -p "$BK_HOME" "$WORK/src" "$WORK/out" "$WORK/rhome"
-SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok productbad"
+SESSIONS="live two missing dirty packed filmmod cache cachemiss cachepresent cachecloth printplate printthin printbelow printdisc gameok productbad wax waxread"
 cleanup() {
   local s
   for s in $SESSIONS; do
@@ -1745,6 +1745,113 @@ jq -e '.ok == false and .data.published == false and .data.allowed_to_publish ==
   "$WORK/deliver-product-bad.json" >/dev/null || fail "unsupported product input failure not explicit"
 [[ -z "$(find "$PRODUCT_BAD_DIAG/renders" -type f -print -quit 2>/dev/null)" ]] \
   || fail "unsupported product input emitted render files"
+
+# A simple Principled input unsupported by glTF (subsurface weight) is not
+# silently reported as preserved. Web records the exact parameter loss as
+# partial; product requires full material fidelity and blocks publication.
+bk_session wax session reset --width 64 --height 64 >/dev/null
+bk_session wax script - >/dev/null <<'JS'
+C.scene.unit_settings.system = "METRIC";
+C.scene.unit_settings.scale_length = 1.0;
+const me = D.meshes.new("WaxMesh");
+const x = 0.05, y = 0.03, z = 0.011;
+me.from_pydata(
+  [[-x,-y,-z],[x,-y,-z],[x,y,-z],[-x,y,-z],[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]],
+  [],
+  [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]
+);
+me.update();
+const ob = D.objects.new("WaxBox", me);
+C.scene.collection.objects.link(ob);
+ob["bk_id"] = "wax-box";
+ob["bk_label"] = "Wax Box";
+const mat = D.materials.new("Wax");
+mat.use_nodes = true;
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [1.0, 0.24620132670783548, 0.05780543019106723, 1.0];
+bsdf.inputs.get("Subsurface Weight").default_value = 0.87;
+me.materials.append(mat);
+C.view_layer.update();
+return true;
+JS
+WAX_PKG="$WORK/out/wax-web"
+"$BK" --session wax --json deliver "$WAX_PKG" --profile web > "$WORK/deliver-wax-web.json" \
+  || { cat "$WORK/deliver-wax-web.json" >&2; fail "web profile with partial material report failed"; }
+jq -e '
+  .ok == true and .data.published == true and .data.checks.total == 16 and
+  .data.checks.fail == 0 and .data.checks.skipped == 0 and .data.checks.blocking == 0 and
+  .data.preservation.glb.materials == "partial" and
+  (.data.losses | length) == 1 and .data.losses[0].format == "glb" and
+  .data.losses[0].kind == "material_parameters" and
+  (.data.losses[0].items | length) == 1 and
+  .data.losses[0].items[0].material == "Wax" and
+  .data.losses[0].items[0].field == "subsurface" and
+  .data.losses[0].items[0].socket == "Subsurface Weight" and
+  .data.losses[0].items[0].kind == "material_parameter_mismatch" and
+  (.data.losses[0].items[0].before > 0.869 and .data.losses[0].items[0].before < 0.871) and
+  .data.losses[0].items[0].after == 0
+' "$WORK/deliver-wax-web.json" >/dev/null || fail "web partial material loss result wrong"
+jq -e '
+  .preservation.glb.materials == "partial" and
+  any(.checks.records[]; .rule == "web.materials" and .status == "pass" and
+    .evidence.issues == [] and (.evidence.parameter_losses | length) == 1 and
+    .evidence.parameter_losses[0].material == "Wax" and
+    .evidence.parameter_losses[0].field == "subsurface" and
+    (.evidence.parameter_losses[0].before > 0.869 and .evidence.parameter_losses[0].before < 0.871) and
+    .evidence.parameter_losses[0].after == 0) and
+  any(.checks.records[]; .rule == "preservation.reported" and .status == "pass" and
+    (.evidence.losses[0].items | length) == 1)
+' "$WAX_PKG/manifest.json" >/dev/null || fail "web partial material loss manifest wrong"
+python3 - "$WAX_PKG/web/asset.glb" <<'PY'
+import json, struct, sys
+blob = open(sys.argv[1], "rb").read()
+jlen, jtype = struct.unpack_from("<II", blob, 12)
+assert jtype == 0x4e4f534a
+doc = json.loads(blob[20:20 + jlen])
+mat = doc["materials"][0]
+assert mat["name"] == "Wax" and mat.get("doubleSided") is True
+pbr = mat["pbrMetallicRoughness"]
+for got, want in zip(pbr["baseColorFactor"], [1.0, 0.24620132670783548, 0.05780543019106723, 1.0]):
+    assert abs(got - want) < 1e-6, (got, want)
+assert pbr["metallicFactor"] == 0 and pbr["roughnessFactor"] == 0.5
+assert not mat.get("extensions")
+print("raw Wax GLB retains base color/roughness and drops subsurface")
+PY
+bk_session waxread session reset --width 64 --height 64 >/dev/null
+bk_session waxread script "$GLB" --params "{\"action\":\"import\",\"path\":\"$WAX_PKG/web/asset.glb\"}" >/dev/null
+bk_session waxread material inspect wax-box > "$WORK/wax-readback-material.json"
+bk_session wax material inspect wax-box > "$WORK/wax-source-material.json"
+python3 - "$WORK/wax-source-material.json" "$WORK/wax-readback-material.json" <<'PY'
+import json, sys
+source = json.load(open(sys.argv[1], encoding="utf-8"))["data"]["materials"][0]["pbr"]
+readback = json.load(open(sys.argv[2], encoding="utf-8"))["data"]["materials"][0]["pbr"]
+assert abs(source["subsurface"]["value"] - 0.87) < 1e-6, source["subsurface"]
+assert readback["subsurface"]["value"] == 0, readback["subsurface"]
+for field in ("base_color", "roughness", "metallic"):
+    assert source[field]["value"] == readback[field]["value"], (field, source[field], readback[field])
+print("independent source/readback Wax material parameters match expected loss")
+PY
+WAX_PRODUCT="$WORK/out/wax-product"
+set +e
+"$BK" --session wax --json deliver "$WAX_PRODUCT" --profile product > "$WORK/deliver-wax-product.json"
+WAX_PRODUCT_CODE=$?
+set -e
+[[ $WAX_PRODUCT_CODE -eq 5 ]] || fail "product profile accepted lost Principled parameters (exit $WAX_PRODUCT_CODE)"
+[[ ! -e "$WAX_PRODUCT" ]] || fail "product profile published lost Principled parameters"
+WAX_PRODUCT_DIAG=$(jq -r '.data.diagnostics' "$WORK/deliver-wax-product.json")
+jq -e '
+  .ok == false and .data.published == false and .data.allowed_to_publish == false and
+  .data.command_ok == false and .error.code == "CHECKS_BLOCKED" and
+  any(.data.blocking[]; .rule == "product.material")
+' "$WORK/deliver-wax-product.json" >/dev/null || fail "product partial material block wrong"
+jq -e '
+  .preservation.glb.materials == "partial" and
+  any(.checks.records[]; .rule == "product.material" and .status == "fail" and
+    (.evidence.parameter_losses | length) == 1 and
+    .evidence.parameter_losses[0].material == "Wax" and
+    .evidence.parameter_losses[0].field == "subsurface" and
+    .evidence.parameter_losses[0].after == 0)
+' "$WAX_PRODUCT_DIAG/manifest.json" >/dev/null || fail "product partial material diagnostics wrong"
 
 FILM_PKG="$WORK/out/film-profile"
 "$BK" --session live --json deliver "$FILM_PKG" --profile film > "$WORK/deliver-film.json" \

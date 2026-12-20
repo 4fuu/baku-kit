@@ -1205,10 +1205,210 @@ fn analyze_web_ids(
 
 struct MaterialAnalysis {
     issues: Vec<Value>,
+    parameter_losses: Vec<Value>,
     complex_materials: Vec<String>,
     expected_materials: Vec<String>,
     raw_materials: Vec<String>,
     readback_materials: Vec<String>,
+}
+
+fn principled_field_name(socket: &str) -> String {
+    match socket {
+        "Base Color" => "base_color".into(),
+        "Metallic" => "metallic".into(),
+        "Roughness" => "roughness".into(),
+        "IOR" => "ior".into(),
+        "Alpha" => "alpha".into(),
+        "Normal" => "normal".into(),
+        "Specular IOR Level" => "specular".into(),
+        "Transmission Weight" => "transmission".into(),
+        "Coat Weight" => "coat".into(),
+        "Coat Roughness" => "coat_roughness".into(),
+        "Sheen Weight" => "sheen".into(),
+        "Sheen Roughness" => "sheen_roughness".into(),
+        "Subsurface Weight" => "subsurface".into(),
+        "Subsurface Scale" => "subsurface_scale_m".into(),
+        "Subsurface Radius" => "subsurface_radius".into(),
+        "Emission Color" => "emission_color".into(),
+        "Emission Strength" => "emission_strength".into(),
+        "Anisotropic" => "anisotropic".into(),
+        other => other
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    }
+}
+
+fn numeric_parameter_equal(before: f64, after: f64) -> bool {
+    before.is_finite()
+        && after.is_finite()
+        && (before - after).abs() <= 1.0e-6 * before.abs().max(after.abs()).max(1.0)
+}
+
+fn comparable_parameter_value(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+        Value::Bool(_) => true,
+        Value::Array(items) => {
+            !items.is_empty()
+                && items.len() <= 16
+                && items
+                    .iter()
+                    .all(|item| item.as_f64().is_some_and(f64::is_finite))
+        }
+        _ => false,
+    }
+}
+
+fn parameter_values_equal(before: &Value, after: &Value) -> bool {
+    if !comparable_parameter_value(before) || !comparable_parameter_value(after) {
+        return false;
+    }
+    match (before, after) {
+        (Value::Number(a), Value::Number(b)) => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => numeric_parameter_equal(a, b),
+            _ => false,
+        },
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| parameter_values_equal(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn compare_material_principled(name: &str, source_mat: &Value, readback_mat: &Value) -> Vec<Value> {
+    let mut losses = Vec::new();
+    match (
+        source_mat
+            .get("use_backface_culling")
+            .and_then(Value::as_bool),
+        readback_mat
+            .get("use_backface_culling")
+            .and_then(Value::as_bool),
+    ) {
+        (Some(before), Some(after)) if before != after => losses.push(json!({
+            "kind": "material_setting_mismatch",
+            "material": name,
+            "field": "use_backface_culling",
+            "before": before,
+            "after": after,
+        })),
+        (Some(_), Some(_)) => {}
+        _ => losses.push(json!({
+            "kind": "material_parameters_unverified",
+            "material": name,
+            "field": "use_backface_culling",
+            "before": source_mat["use_backface_culling"],
+            "after": readback_mat["use_backface_culling"],
+            "reason": "backface-culling state is unavailable in source or readback inventory",
+        })),
+    }
+    let Some(source_inputs) = source_mat
+        .get("principled")
+        .and_then(|value| value.get("inputs"))
+        .and_then(Value::as_object)
+        .filter(|inputs| !inputs.is_empty())
+    else {
+        losses.push(json!({
+            "kind": "material_parameters_unverified",
+            "material": name,
+            "field": "principled",
+            "before": Value::Null,
+            "after": Value::Null,
+            "reason": "source material has no active Principled BSDF connected to Material Output",
+        }));
+        return losses;
+    };
+    let Some(readback_inputs) = readback_mat
+        .get("principled")
+        .and_then(|value| value.get("inputs"))
+        .and_then(Value::as_object)
+        .filter(|inputs| !inputs.is_empty())
+    else {
+        losses.push(json!({
+            "kind": "material_parameters_unverified",
+            "material": name,
+            "field": "principled",
+            "before": Value::Null,
+            "after": Value::Null,
+            "reason": "readback material has no active Principled BSDF inputs",
+        }));
+        return losses;
+    };
+    let mut sockets: Vec<&String> = source_inputs.keys().collect();
+    sockets.sort();
+    for socket in sockets {
+        let source = &source_inputs[socket];
+        let field = principled_field_name(socket);
+        let Some(readback) = readback_inputs.get(socket) else {
+            losses.push(json!({
+                "kind": "material_parameter_missing_in_readback",
+                "material": name,
+                "field": field,
+                "socket": socket,
+                "before": source.get("value").cloned().unwrap_or(Value::Null),
+                "after": Value::Null,
+            }));
+            continue;
+        };
+        let source_linked = source.get("linked").and_then(Value::as_bool);
+        let readback_linked = readback.get("linked").and_then(Value::as_bool);
+        let before = source.get("value").cloned().unwrap_or(Value::Null);
+        let after = readback.get("value").cloned().unwrap_or(Value::Null);
+        let (Some(source_linked), Some(readback_linked)) = (source_linked, readback_linked) else {
+            losses.push(json!({
+                "kind": "material_parameters_unverified",
+                "material": name,
+                "field": field,
+                "socket": socket,
+                "before": before,
+                "after": after,
+                "reason": "Principled input link state is missing from inventory",
+            }));
+            continue;
+        };
+        if source_linked != readback_linked {
+            losses.push(json!({
+                "kind": "material_parameter_link_mismatch",
+                "material": name,
+                "field": field,
+                "socket": socket,
+                "before": before,
+                "after": after,
+                "source_linked": source_linked,
+                "readback_linked": readback_linked,
+            }));
+        } else if !source_linked {
+            if !comparable_parameter_value(&before) || !comparable_parameter_value(&after) {
+                losses.push(json!({
+                    "kind": "material_parameters_unverified",
+                    "material": name,
+                    "field": field,
+                    "socket": socket,
+                    "before": before,
+                    "after": after,
+                    "reason": "Principled input value is not a comparable finite scalar or vector",
+                }));
+            } else if !parameter_values_equal(&before, &after) {
+                losses.push(json!({
+                    "kind": "material_parameter_mismatch",
+                    "material": name,
+                    "field": field,
+                    "socket": socket,
+                    "before": before,
+                    "after": after,
+                }));
+            }
+        }
+    }
+    losses
 }
 
 fn analyze_materials(
@@ -1265,6 +1465,7 @@ fn analyze_materials(
         })
         .collect();
     let mut issues = Vec::new();
+    let mut parameter_losses = Vec::new();
     let mut complex_materials = Vec::new();
     for name in &expected_materials {
         if !raw_materials.contains_key(name) {
@@ -1292,6 +1493,9 @@ fn analyze_materials(
         });
         if complex {
             complex_materials.push(name.clone());
+        }
+        if let Some(readback_mat) = readback_materials.get(name) {
+            parameter_losses.extend(compare_material_principled(name, source_mat, readback_mat));
         }
         for link in source_mat["image_links"].as_array().into_iter().flatten() {
             let image_name = link["image"].as_str().unwrap_or("");
@@ -1399,6 +1603,7 @@ fn analyze_materials(
     }
     MaterialAnalysis {
         issues,
+        parameter_losses,
         complex_materials,
         expected_materials,
         raw_materials: raw_materials.keys().cloned().collect(),
@@ -1538,7 +1743,10 @@ fn analyze_preservation(inputs: PreservationInputs<'_>) -> (Value, Vec<Value>) {
         let web = inputs.web.expect("GLB preservation needs web flags");
         let glb_materials = if !materials_present {
             "not_present"
-        } else if !materials.complex_materials.is_empty() || !web.materials {
+        } else if !materials.complex_materials.is_empty()
+            || !materials.parameter_losses.is_empty()
+            || !web.materials
+        {
             if materials.expected_materials.iter().all(|name| {
                 materials.raw_materials.contains(name)
                     && materials.readback_materials.contains(name)
@@ -1569,6 +1777,14 @@ fn analyze_preservation(inputs: PreservationInputs<'_>) -> (Value, Vec<Value>) {
                 "kind": "material_nodes",
                 "detail": "Procedural material node graphs are reduced to glTF PBR channels.",
                 "items": materials.complex_materials,
+            }));
+        }
+        if !materials.parameter_losses.is_empty() {
+            losses.push(json!({
+                "format": "glb",
+                "kind": "material_parameters",
+                "detail": "Simple Principled BSDF inputs or settings differ after GLB export and fresh-session readback or could not be verified.",
+                "items": materials.parameter_losses,
             }));
         }
         if armatures > 0 {
@@ -4138,8 +4354,9 @@ fn deliver_stage(
                 "raw_materials": materials.raw_materials,
                 "readback_materials": materials.readback_materials,
                 "complex_node_materials": materials.complex_materials,
+                "parameter_losses": materials.parameter_losses,
                 "issues": materials.issues,
-                "note": "complex node graphs are reported as losses; material names and PBR texture channels must survive",
+                "note": "complex node graphs and lost or unverified Principled inputs are reported as losses; material names and PBR texture channels must survive",
             }),
             materials.issues.is_empty(),
             "material names and image-backed channels survive GLB export and readback",
@@ -4572,7 +4789,8 @@ fn deliver_stage(
                     .count();
                 let material_ok = matched >= 1
                     && matched == materials.expected_materials.len()
-                    && materials.issues.is_empty();
+                    && materials.issues.is_empty()
+                    && materials.parameter_losses.is_empty();
                 add_check(
                     &mut records,
                     &plan,
@@ -4582,10 +4800,11 @@ fn deliver_stage(
                         "expected_materials": materials.expected_materials,
                         "raw_materials": materials.raw_materials,
                         "readback_materials": materials.readback_materials,
+                        "parameter_losses": materials.parameter_losses,
                         "issues": materials.issues,
                     }),
                     material_ok,
-                    "product profile requires a source material that survives raw GLB and readback",
+                    "product profile requires source material names, Principled parameters and PBR texture channels to survive raw GLB and readback",
                 )?;
                 if let Some(render) = &render_stage {
                     add_check(
@@ -5784,5 +6003,156 @@ mod tests {
             canonical_editable_structure(&editable),
             canonical_editable_structure(&baked)
         );
+    }
+
+    #[test]
+    fn principled_comparison_reports_exact_parameter_losses_generically() {
+        let source = json!({
+            "use_backface_culling": false,
+            "principled": {
+                "name": "Principled BSDF",
+                "inputs": {
+                    "Base Color": {"linked": false, "value": [1.0, 0.24620132670783548, 0.05780543019106723, 1.0]},
+                    "Roughness": {"linked": false, "value": 0.4},
+                    "Subsurface Weight": {"linked": false, "value": 0.8700000047683716},
+                    "Coat Weight": {"linked": true, "value": 0.0},
+                    "Thin Film IOR": {"linked": false, "value": 1.33}
+                }
+            }
+        });
+        let readback = json!({
+            "use_backface_culling": false,
+            "principled": {
+                "name": "Principled BSDF",
+                "inputs": {
+                    "Base Color": {"linked": false, "value": [1.0, 0.246202, 0.0578054, 1.0]},
+                    "Roughness": {"linked": false, "value": 0.4},
+                    "Subsurface Weight": {"linked": false, "value": 0.0},
+                    "Coat Weight": {"linked": false, "value": 0.0},
+                    "Thin Film IOR": {"linked": false, "value": 1.5}
+                }
+            }
+        });
+        let losses = compare_material_principled("Wax", &source, &readback);
+        assert_eq!(losses.len(), 3, "{losses:?}");
+        let subsurface = losses
+            .iter()
+            .find(|loss| loss["field"] == "subsurface")
+            .expect("subsurface loss");
+        assert_eq!(subsurface["kind"], "material_parameter_mismatch");
+        assert_eq!(subsurface["material"], "Wax");
+        assert_eq!(subsurface["socket"], "Subsurface Weight");
+        assert_eq!(subsurface["before"], json!(0.8700000047683716));
+        assert_eq!(subsurface["after"], json!(0.0));
+        let coat = losses
+            .iter()
+            .find(|loss| loss["field"] == "coat")
+            .expect("coat link loss");
+        assert_eq!(coat["kind"], "material_parameter_link_mismatch");
+        assert_eq!(coat["source_linked"], true);
+        assert_eq!(coat["readback_linked"], false);
+        let film = losses
+            .iter()
+            .find(|loss| loss["field"] == "thin_film_ior")
+            .expect("generic Principled socket loss");
+        assert_eq!(film["kind"], "material_parameter_mismatch");
+        assert_eq!(film["socket"], "Thin Film IOR");
+        assert_eq!(film["before"], json!(1.33));
+        assert_eq!(film["after"], json!(1.5));
+
+        assert!(compare_material_principled("Wax", &readback, &readback).is_empty());
+        let mut culled = readback.clone();
+        culled["use_backface_culling"] = json!(true);
+        let setting = compare_material_principled("Wax", &source, &culled);
+        assert!(setting.iter().any(|loss| {
+            loss["field"] == "use_backface_culling"
+                && loss["before"] == false
+                && loss["after"] == true
+        }));
+
+        let no_shader = json!({"use_backface_culling": false});
+        let unverified = compare_material_principled("Plain", &no_shader, &readback);
+        assert!(unverified.iter().any(|loss| {
+            loss["kind"] == "material_parameters_unverified"
+                && loss["material"] == "Plain"
+                && loss["field"] == "principled"
+        }));
+    }
+
+    fn preservation_fixture(parameter_losses: Vec<Value>) -> MaterialAnalysis {
+        MaterialAnalysis {
+            issues: Vec::new(),
+            parameter_losses,
+            complex_materials: Vec::new(),
+            expected_materials: vec!["Wax".into()],
+            raw_materials: vec!["Wax".into()],
+            readback_materials: vec!["Wax".into()],
+        }
+    }
+
+    fn preservation_result(materials: &MaterialAnalysis) -> (Value, Vec<Value>) {
+        let inventory = json!({
+            "counts": {"armatures": 0, "actions": 0},
+            "objects": []
+        });
+        let dependencies = json!({"images": []});
+        let textures = TextureAnalysis {
+            expected_hashes: BTreeMap::new(),
+            matched: Vec::new(),
+            missing_hashes: Vec::new(),
+            readback_packed: true,
+            raw_embedded_hashes: Vec::new(),
+            readback_images: json!([]),
+            source_material_images: 0,
+        };
+        let ids = WebIdsAnalysis {
+            issues: Vec::new(),
+            id_mismatches: 0,
+            hierarchy_mismatches: 0,
+            export_ids: json!([]),
+            raw_ids: json!([]),
+            readback_ids: json!([]),
+        };
+        analyze_preservation(PreservationInputs {
+            inventory: &inventory,
+            dependencies: &dependencies,
+            materials: Some(materials),
+            textures: Some(&textures),
+            ids: Some(&ids),
+            web: Some(WebPreservationFlags {
+                materials: true,
+                ids: true,
+                hierarchy: true,
+                textures: true,
+            }),
+            include_glb: true,
+            include_stl: false,
+        })
+    }
+
+    #[test]
+    fn preservation_marks_material_parameters_partial_with_explicit_losses() {
+        let loss = json!({
+            "kind": "material_parameter_mismatch",
+            "material": "Wax",
+            "field": "subsurface",
+            "socket": "Subsurface Weight",
+            "before": 0.8700000047683716,
+            "after": 0.0
+        });
+        let lossy = preservation_fixture(vec![loss]);
+        let (preservation, losses) = preservation_result(&lossy);
+        assert_eq!(preservation["glb"]["materials"], "partial");
+        assert_eq!(losses.len(), 1);
+        assert_eq!(losses[0]["kind"], "material_parameters");
+        assert_eq!(losses[0]["items"][0]["material"], "Wax");
+        assert_eq!(losses[0]["items"][0]["field"], "subsurface");
+        assert_eq!(losses[0]["items"][0]["before"], json!(0.8700000047683716));
+        assert_eq!(losses[0]["items"][0]["after"], json!(0.0));
+
+        let lossless = preservation_fixture(Vec::new());
+        let (preservation, losses) = preservation_result(&lossless);
+        assert_eq!(preservation["glb"]["materials"], "preserved");
+        assert!(losses.is_empty());
     }
 }

@@ -434,6 +434,72 @@ function imageInfo(img, usages) {
   };
 }
 
+function linkedTo(tree, node, socket) {
+  for (const link of tree.links) {
+    if (link.to_node === node && link.to_socket === socket) return link;
+  }
+  return null;
+}
+
+function activePrincipled(tree) {
+  if (!tree) return null;
+  let output = null;
+  for (const node of tree.nodes) {
+    if (node.type !== "OUTPUT_MATERIAL") continue;
+    let active = false;
+    try { active = node.is_active_output === true; } catch (err) { active = false; }
+    if (active) {
+      output = node;
+      break;
+    }
+    if (output === null) output = node;
+  }
+  if (!output) return null;
+  const surface = output.inputs.get("Surface");
+  if (!surface) return null;
+  const link = linkedTo(tree, output, surface);
+  if (!link || !link.from_node || link.from_node.type !== "BSDF_PRINCIPLED") return null;
+  return link.from_node;
+}
+
+function socketValue(socket) {
+  try {
+    const value = socket.default_value;
+    if (typeof value === "number") return Number.isFinite(value) ? clean(value) : null;
+    if (typeof value === "boolean") return value;
+    if (value !== null && value !== undefined && typeof value !== "string") {
+      const length = Number(value.length);
+      if (Number.isFinite(length) && length > 0 && length <= 16) {
+        const out = [];
+        for (let i = 0; i < length; i++) {
+          const item = Number(value[i]);
+          if (!Number.isFinite(item)) return null;
+          out.push(clean(item));
+        }
+        return out;
+      }
+    }
+  } catch (err) {
+    return null;
+  }
+  return null;
+}
+
+function principledReport(tree) {
+  const node = activePrincipled(tree);
+  if (!node) return null;
+  const inputs = {};
+  for (const socket of Array.from(node.inputs)) {
+    const name = socket && typeof socket.name === "string" ? socket.name : null;
+    if (!name) continue;
+    inputs[name] = {
+      linked: !!linkedTo(tree, node, socket),
+      value: socketValue(socket),
+    };
+  }
+  return { name: String(node.name), inputs: inputs };
+}
+
 function nodeTreeReport(treeName, tree, objectsByMaterial) {
   const result = {
     tree: treeName,
@@ -441,6 +507,7 @@ function nodeTreeReport(treeName, tree, objectsByMaterial) {
     image_links: [],
   };
   if (!tree) return result;
+  if (treeName === "material") result.principled = principledReport(tree);
   const nodes = Array.from(tree.nodes);
   const links = Array.from(tree.links);
   for (const node of nodes) {
@@ -687,10 +754,14 @@ function gatherInspect() {
         }
       }
     }
+    let useBackfaceCulling = null;
+    try { useBackfaceCulling = !!mat.use_backface_culling; } catch (err) { useBackfaceCulling = null; }
     materials.push({
       name: mat.name,
       library: libraryName(mat),
       use_nodes: !!mat.use_nodes,
+      use_backface_culling: useBackfaceCulling,
+      principled: treeReport.principled || null,
       nodes: treeReport.nodes,
       image_links: treeReport.image_links,
       objects: users,
