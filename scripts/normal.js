@@ -1,10 +1,12 @@
-// Tangent-space normal and high-to-low projection first sample for Baku 0.7.5.
-// Shared preflight validates static evaluated target/source meshes, target UV
-// layout and unexpanded occupancy; channel checks separately verify tangent
-// normal encoding and every source projection ray.
+// Tangent-space normal/high-to-low projection and static self-baked ambient
+// occlusion first samples for Baku 0.7.5. Shared preflight validates static
+// evaluated meshes, target UV layout and unexpanded occupancy; channel checks
+// separately verify tangent normals, source projection rays and AO values.
 
 const BK_OP = "normal";
 const BK_GENERATOR = "baku-kit/normal";
+const BK_AO_OP = "ao";
+const BK_AO_GENERATOR = "baku-kit/ao";
 const BK_SCHEMA = 1;
 const BK_DEFAULT_RESOLUTION = 1024;
 const BK_MAX_RESOLUTION = 4096;
@@ -28,6 +30,12 @@ const BK_TRANSMIT_TOLERANCE = 0.0005;
 const BK_NEIGHBOR_RISK_EPS = 1e-9;
 const BK_RAY_TIE_EPS = 1e-12;
 const BK_BVH_LEAF_SIZE = 8;
+const BK_AO_MAX_SAMPLES = 256;
+const BK_AO_MAX_SEED = 2147483647;
+const BK_AO_CHANNEL_TOLERANCE = 0.0005;
+const BK_AO_RANGE_TOLERANCE = 0.0005;
+const BK_AO_REPRO_LINEAR_TOLERANCE = 0.004;
+const BK_AO_REPRO_BYTE_TOLERANCE = 1;
 const bkBvhStack = [];
 const bkFloat32Scratch = new Float32Array(1);
 const bkFloat32BitScratch = new Uint32Array(bkFloat32Scratch.buffer);
@@ -42,6 +50,16 @@ function bkFail(code, message, hint, details) {
   return err;
 }
 
+function bkFailAo(code, message, hint, details) {
+  const err = new Error("ao: " + message);
+  err.bkAo = true;
+  err.bkCode = code;
+  err.bkMessage = message;
+  err.bkHint = hint;
+  err.bkDetails = details;
+  return err;
+}
+
 function bkFailure(err) {
   const out = {
     ok: false,
@@ -49,7 +67,9 @@ function bkFailure(err) {
     error: {
       code: err.bkCode || "INTERNAL_ERROR",
       message: err.bkMessage || String(err.message || err),
-      hint: err.bkHint || "Check docs/normal.md for supported transforms, UV, projection and normal options"
+      hint: err.bkHint || (err.bkAo
+        ? "Check docs/ao.md for supported static self-bake AO options"
+        : "Check docs/normal.md for supported transforms, UV, projection and normal options")
     }
   };
   if (err.bkDetails !== undefined) out.error.details = err.bkDetails;
@@ -239,6 +259,99 @@ function bkResolveNormalParams(rawParams) {
     cage_extrusion: bkClean(cageExtrusion),
     max_ray_distance: bkClean(maxRayDistance),
     projection_engine: projectionEngine
+  };
+}
+
+function bkResolveAoParams(rawParams) {
+  const source = rawParams === undefined || rawParams === null ? {} : rawParams;
+  if (!bkIsObject(source)) {
+    throw bkFailAo("INVALID_PARAMS", "params must be an object",
+      "Pass {op:'ao', part, target_uv, output, distance, samples, seed, ...options}");
+  }
+  const allowed = [
+    "op", "part", "target_uv", "resolution", "margin_px", "output",
+    "encoding", "distance", "samples", "seed"
+  ];
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    if (allowed.indexOf(keys[i]) === -1) {
+      throw bkFailAo("INVALID_PARAMS",
+        "unknown parameter '" + keys[i] + "'; accepted: " + allowed.join(", "),
+        "Check docs/ao.md for supported static self-bake AO options");
+    }
+  }
+  if (source.op !== BK_AO_OP) {
+    throw bkFailAo("INVALID_OPTION", "op must be 'ao' for this operation (got " + bkFormatValue(source.op) + ")",
+      "Pass op:'ao'");
+  }
+  const part = source.part;
+  if (typeof part !== "string" || part.length === 0) {
+    throw bkFailAo("INVALID_TARGET", "part must be a nonempty string bk_id",
+      "Pass the unique string bk_id of the target low-poly MESH part");
+  }
+  const targetUv = source.target_uv;
+  if (typeof targetUv !== "string" || targetUv.length === 0) {
+    throw bkFailAo("INVALID_OPTION", "target_uv must be a nonempty UV layer name",
+      "Pass target_uv naming the existing target UV layer");
+  }
+  let resolution = source.resolution;
+  if (resolution === undefined || resolution === null) resolution = BK_DEFAULT_RESOLUTION;
+  if (!Number.isInteger(resolution) || resolution < 1 || resolution > BK_MAX_RESOLUTION) {
+    throw bkFailAo("INVALID_OPTION",
+      "resolution must be an integer in 1.." + BK_MAX_RESOLUTION + " (got " + bkFormatValue(resolution) + ")",
+      "Pass a square output resolution in pixels");
+  }
+  let marginPx = source.margin_px;
+  if (marginPx === undefined || marginPx === null) marginPx = BK_DEFAULT_MARGIN_PX;
+  if (!Number.isInteger(marginPx) || marginPx < 0 || marginPx > BK_MAX_MARGIN_PX) {
+    throw bkFailAo("INVALID_OPTION",
+      "margin_px must be an integer in 0.." + BK_MAX_MARGIN_PX + " (got " + bkFormatValue(marginPx) + ")",
+      "Pass a nonnegative integer bake and UV margin");
+  }
+  const output = source.output;
+  if (typeof output !== "string" || output.length === 0) {
+    throw bkFailAo("INVALID_OPTION", "output must be a nonempty .png path",
+      "Pass a new external PNG path in a new delivery output directory");
+  }
+  if (!/\.png$/i.test(output)) {
+    throw bkFailAo("INVALID_OPTION", "output must end in .png (got " + bkFormatValue(output) + ")",
+      "This first AO sample writes an external PNG only");
+  }
+  let encoding = source.encoding;
+  if (encoding === undefined || encoding === null) encoding = "noncolor";
+  if (encoding !== "noncolor") {
+    throw bkFailAo("INVALID_OPTION", "encoding must be 'noncolor' (got " + bkFormatValue(encoding) + ")",
+      "AO output is raw 8-bit linear Non-Color RGBA with no sRGB transfer");
+  }
+  const distance = source.distance;
+  if (!bkIsFiniteNumber(distance) || distance <= 0 || distance > 1000) {
+    throw bkFailAo("INVALID_OPTION",
+      "distance must be a finite world length greater than 0 and at most 1000 (got " + bkFormatValue(distance) + ")",
+      "Pass the fixed Cycles AO world distance in meters");
+  }
+  const samples = source.samples;
+  if (!Number.isInteger(samples) || samples < 1 || samples > BK_AO_MAX_SAMPLES) {
+    throw bkFailAo("INVALID_OPTION",
+      "samples must be an integer in 1.." + BK_AO_MAX_SAMPLES + " (got " + bkFormatValue(samples) + ")",
+      "Pass a fixed Cycles AO sample count");
+  }
+  const seed = source.seed;
+  if (!Number.isInteger(seed) || seed < 0 || seed > BK_AO_MAX_SEED) {
+    throw bkFailAo("INVALID_OPTION",
+      "seed must be an integer in 0.." + BK_AO_MAX_SEED + " (got " + bkFormatValue(seed) + ")",
+      "Pass a fixed Cycles seed for reproducible AO bakes");
+  }
+  return {
+    op: BK_AO_OP,
+    part: part,
+    target_uv: targetUv,
+    resolution: resolution,
+    margin_px: marginPx,
+    output: output,
+    encoding: encoding,
+    distance: bkClean(distance),
+    samples: samples,
+    seed: seed
   };
 }
 
@@ -2855,6 +2968,775 @@ function bkVerifyAllStrictNormals(uvReport, predData, p, linearPixels) {
   };
 }
 
+function bkCollectStrictCenters(uvReport) {
+  const resolution = uvReport.resolution;
+  const strictMask = new Uint8Array(resolution * resolution);
+  const strictPixels = [];
+  for (let ti = 0; ti < uvReport.tris.length; ti++) {
+    const tr = uvReport.tris[ti];
+    if (!tr) continue;
+    const gid = uvReport.coveragePlan.triGroup[ti];
+    if (gid < 0) continue;
+    const minJ = Math.max(0, Math.floor(tr.minV * resolution - 0.5) - 1);
+    const maxJ = Math.min(resolution - 1, Math.ceil(tr.maxV * resolution - 0.5) + 1);
+    for (let j = minJ; j <= maxJ; j++) {
+      const range = bkTriangleExactRowRange(tr, j, resolution, uvReport.scale);
+      if (!range) continue;
+      for (let i = range[0]; i <= range[1]; i++) {
+        const idx = j * resolution + i;
+        if (strictMask[idx] === 0) {
+          strictMask[idx] = 1;
+          strictPixels.push(idx);
+        }
+      }
+    }
+  }
+  return { mask: strictMask, pixels: strictPixels };
+}
+
+function bkVerifyStrictAo(uvReport, linearPixels, strictCenters) {
+  const resolution = uvReport.resolution;
+  const strictExpected = uvReport.report.coverage.totals.strict_center_pixels;
+  let checked = 0;
+  let finiteCount = 0;
+  let inRangeCount = 0;
+  let channelConsistentCount = 0;
+  let mismatches = 0;
+  let minValue = Infinity;
+  let maxValue = -Infinity;
+  let sum = 0;
+  const examples = [];
+  for (let k = 0; k < strictCenters.pixels.length; k++) {
+    const idx = strictCenters.pixels[k];
+    checked++;
+    const o = idx * 4;
+    const r = linearPixels[o];
+    const g = linearPixels[o + 1];
+    const b = linearPixels[o + 2];
+    const a = linearPixels[o + 3];
+    const finite = bkIsFiniteNumber(r) && bkIsFiniteNumber(g) && bkIsFiniteNumber(b) && bkIsFiniteNumber(a);
+    if (finite) finiteCount++;
+    const inRange = finite &&
+      r >= -BK_AO_RANGE_TOLERANCE && r <= 1 + BK_AO_RANGE_TOLERANCE &&
+      g >= -BK_AO_RANGE_TOLERANCE && g <= 1 + BK_AO_RANGE_TOLERANCE &&
+      b >= -BK_AO_RANGE_TOLERANCE && b <= 1 + BK_AO_RANGE_TOLERANCE;
+    if (inRange) inRangeCount++;
+    const spread = finite ? Math.max(Math.abs(r - g), Math.abs(r - b), Math.abs(g - b)) : Infinity;
+    const channelConsistent = finite && spread <= BK_AO_CHANNEL_TOLERANCE;
+    if (channelConsistent) channelConsistentCount++;
+    if (finite) {
+      const v = Math.min(1, Math.max(0, r));
+      if (v < minValue) minValue = v;
+      if (v > maxValue) maxValue = v;
+      sum += v;
+    }
+    if (!finite || !inRange || !channelConsistent) {
+      mismatches++;
+      if (examples.length < BK_MAX_MISSING_SAMPLES) {
+        examples.push({
+          pixel: [idx % resolution, Math.floor(idx / resolution)],
+          baked_rgba: [r, g, b, a],
+          finite: finite, in_range: inRange, channel_spread: spread
+        });
+      }
+    }
+  }
+  const mean = checked > 0 && finiteCount > 0 ? sum / finiteCount : null;
+  return {
+    scope: "all strict interior target pixel centers (full count, not verification points)",
+    strict_interior_expected: strictExpected,
+    strict_interior_checked: checked,
+    finite_count: finiteCount,
+    in_range_count: inRangeCount,
+    channel_consistent_count: channelConsistentCount,
+    mismatch_count: mismatches,
+    range_tolerance: BK_AO_RANGE_TOLERANCE,
+    channel_tolerance: BK_AO_CHANNEL_TOLERANCE,
+    linear_min: finiteCount > 0 ? bkClean(minValue) : null,
+    linear_max: finiteCount > 0 ? bkClean(maxValue) : null,
+    linear_mean: mean === null ? null : bkClean(mean),
+    examples: examples,
+    examples_capped: BK_MAX_MISSING_SAMPLES,
+    passed: checked === strictExpected && checked > 0 && mismatches === 0,
+    decoded_within_script: false,
+    external_png_decode_required: true
+  };
+}
+
+async function bkRunAo(rawParams) {
+  const p = bkResolveAoParams(rawParams);
+  const target = bkResolvePart(p.part, "target");
+  const targetMe = target.data;
+  if (!targetMe || targetMe.polygons.length === 0 || targetMe.loops.length === 0) {
+    throw bkFailAo("EMPTY_MESH", "target part '" + p.part + "' has no faces or loops",
+      "Choose a target MESH part with faces", { role: "target", part: p.part });
+  }
+  const targetModifiers = bkValidateModifiers(target, p.part, "target");
+  const targetShapeKeys = bkValidateNoShapeKeys(target, p.part, "target");
+  const targetShading = bkValidateShading(target, p.part, "target");
+  const targetTransform = bkValidateTransform(target, p.part, "target");
+  const targetEvalInfo = bkGetEvaluatedStaticMesh(target, p.part, "target");
+  const targetWorldScale = Math.sqrt(
+    targetEvalInfo.matrixWorld[0] * targetEvalInfo.matrixWorld[0] +
+    targetEvalInfo.matrixWorld[1] * targetEvalInfo.matrixWorld[1] +
+    targetEvalInfo.matrixWorld[2] * targetEvalInfo.matrixWorld[2]
+  );
+  if (!(targetWorldScale > 1e-12) || !bkIsFiniteNumber(targetWorldScale)) {
+    throw bkFailAo("UNSUPPORTED_TRANSFORM", "target effective world uniform scale is invalid",
+      "Use a uniform positive target world transform",
+      { target_world_scale: targetWorldScale, transform: targetTransform });
+  }
+  const targetEvalMe = targetEvalInfo.evalMe;
+  if (bkFindUvLayer(targetEvalMe, p.target_uv) < 0) {
+    throw bkFailAo("UV_LAYER_NOT_FOUND",
+      "target mesh '" + targetEvalMe.name + "' has no target UV layer '" + p.target_uv + "'",
+      "Add or name the target UV layer before AO baking",
+      { target_uv: p.target_uv, uv_layers: bkUvLayerNames(targetEvalMe) });
+  }
+  const uvReport = bkValidateTargetUv(targetEvalMe, p.target_uv, p.resolution, p.margin_px, targetEvalInfo.matrixWorld);
+  const failures = [];
+  if (!uvReport.report.checks.nondegenerate_geometry) failures.push({
+    code: "GEOMETRY_DEGENERATE",
+    message: uvReport.report.geometry.degenerate_3d.triangle_count + " degenerate 3D mesh-space triangle(s)",
+    details: uvReport.report.geometry.degenerate_3d
+  });
+  if (uvReport.report.degenerate_uv > 0) failures.push({
+    code: "UV_DEGENERATE",
+    message: uvReport.report.degenerate_uv + " degenerate target UV triangle(s)",
+    details: { faces: uvReport.report.degenerate_uv_faces }
+  });
+  if (uvReport.report.out_of_bounds.face_count > 0) failures.push({
+    code: "UV_OUT_OF_BOUNDS",
+    message: uvReport.report.out_of_bounds.face_count + " target UV face(s) leave [0,1]",
+    details: uvReport.report.out_of_bounds
+  });
+  if (uvReport.report.overlap.pair_count > 0) failures.push({
+    code: "UV_OVERLAP",
+    message: uvReport.report.overlap.pair_count + " positive-area target UV triangle overlap pair(s)",
+    details: uvReport.report.overlap
+  });
+  if (!uvReport.report.checks.margin_ok) failures.push({
+    code: "UV_MARGIN_TOO_SMALL",
+    message: "target UV minimum margin " + uvReport.report.margin.min_px + "px is below required " + p.margin_px + "px",
+    details: uvReport.report.margin
+  });
+  if (!uvReport.report.checks.no_empty_islands) failures.push({
+    code: "UV_EMPTY_ISLAND",
+    message: uvReport.report.islands.empty_count + " target UV island(s) and " +
+      uvReport.report.islands.empty_groups.length + " island/slot group(s) have no strict pixel center",
+    details: {
+      empty: uvReport.report.islands.empty,
+      empty_groups: uvReport.report.islands.empty_groups,
+      islands: uvReport.report.islands.count
+    }
+  });
+  if (!uvReport.report.checks.complete) failures.push({
+    code: "UV_CHECK_INCOMPLETE",
+    message: "target UV/geometry validation did not complete",
+    details: uvReport.report.checks
+  });
+  if (failures.length > 0) {
+    const primary = failures[0];
+    throw bkFailAo(primary.code, primary.message,
+      "Repair the target geometry/UV layer before AO baking",
+      {
+        violations: failures,
+        checks: uvReport.report.checks,
+        uv: uvReport.report,
+        target_uv: p.target_uv,
+        modifiers: { target: targetModifiers },
+        shape_keys: { target: targetShapeKeys },
+        shading: { target: targetShading },
+        static_evaluation: { target: targetEvalInfo.report }
+      });
+  }
+  const outputPreflight = bkValidateNewOutput(p.output, "preflight");
+  const targetUvIndex = bkFindUvLayer(targetEvalMe, p.target_uv);
+  const strictCenters = bkCollectStrictCenters(uvReport);
+  const created = { objects: [], meshes: [], materials: [], images: [], worlds: [] };
+  let prevActive = null;
+  let prevSelected = [];
+  let prevEngine = null;
+  let prevDevice = null;
+  let prevSamples = null;
+  let prevDenoise = null;
+  let prevSeed = null;
+  let prevAdaptive = null;
+  let prevAnimatedSeed = null;
+  let prevMode = null;
+  let prevWorld = null;
+  let prevAoDistance = null;
+  let prevAoFactor = null;
+  let visibility = [];
+  try {
+    prevActive = C.view_layer.objects.active;
+    prevSelected = [];
+    for (const ob of C.scene.objects) {
+      try { if (ob.select_get()) prevSelected.push(ob); } catch (err) {}
+    }
+    prevEngine = C.scene.render.engine;
+    prevDevice = C.scene.cycles.device;
+    prevSamples = C.scene.cycles.samples;
+    try { prevDenoise = C.scene.cycles.use_denoising; } catch (err) {}
+    try { prevSeed = C.scene.cycles.seed; } catch (err) {}
+    try { prevAdaptive = C.scene.cycles.use_adaptive_sampling; } catch (err) {}
+    try { prevAnimatedSeed = C.scene.cycles.use_animated_seed; } catch (err) {}
+    try { prevMode = C.object ? C.object.mode : null; } catch (err) {}
+    prevWorld = C.scene.world || null;
+    if (prevWorld) {
+      try { prevAoDistance = prevWorld.light_settings.distance; } catch (err) {}
+      try { prevAoFactor = prevWorld.light_settings.ao_factor; } catch (err) {}
+    } else {
+      const tempWorld = D.worlds.new("BK_AoTempWorld");
+      created.worlds.push(tempWorld);
+      C.scene.world = tempWorld;
+    }
+    try { C.scene.world.light_settings.distance = p.distance; } catch (err) {}
+    try { C.scene.world.light_settings.ao_factor = 1.0; } catch (err) {}
+
+    const tempMesh = targetEvalInfo.baseMe.copy();
+    created.meshes.push(tempMesh);
+    const maskImg = D.images.new("BK_AoOccupancyMask", p.resolution, p.resolution, { alpha: true, float_buffer: true });
+    maskImg.colorspace_settings.name = "Non-Color";
+    created.images.push(maskImg);
+    const bakeImg = D.images.new("BK_AoLinear", p.resolution, p.resolution, { alpha: true, float_buffer: true });
+    bakeImg.colorspace_settings.name = "Non-Color";
+    created.images.push(bakeImg);
+    const tempMat = D.materials.new("BK_AoTargetMat");
+    tempMat.use_nodes = true;
+    created.materials.push(tempMat);
+    const nt = tempMat.node_tree;
+    let outputNode = null;
+    for (const node of nt.nodes) {
+      if (node.bl_idname === "ShaderNodeOutputMaterial") { outputNode = node; break; }
+    }
+    if (!outputNode) outputNode = nt.nodes.new("ShaderNodeOutputMaterial");
+    const emissionNode = nt.nodes.new("ShaderNodeEmission");
+    emissionNode.inputs.get("Strength").default_value = 1.0;
+    emissionNode.inputs.get("Color").default_value = [1, 1, 1, 1];
+    const surfaceSocket = outputNode.inputs.get("Surface");
+    for (const link of Array.from(surfaceSocket.links)) nt.links.remove(link);
+    nt.links.new(emissionNode.outputs.get("Emission"), surfaceSocket);
+    const tex = nt.nodes.new("ShaderNodeTexImage");
+    tex.image = maskImg;
+    for (const node of nt.nodes) {
+      try { node.select = false; } catch (err) {}
+    }
+    try { tex.select = true; } catch (err) {}
+    nt.nodes.active = tex;
+    let maxSlot = 0;
+    for (let pi = 0; pi < tempMesh.polygons.length; pi++) {
+      const mi = tempMesh.polygons[pi].material_index;
+      if (mi > maxSlot) maxSlot = mi;
+    }
+    while (tempMesh.materials.length <= maxSlot) tempMesh.materials.append(tempMat);
+    for (let i = 0; i <= maxSlot; i++) tempMesh.materials[i] = tempMat;
+    tempMesh.uv_layers.active_index = targetUvIndex;
+    for (let i = 0; i < tempMesh.uv_layers.length; i++) {
+      tempMesh.uv_layers[i].active_render = (i === targetUvIndex);
+    }
+    const tempObj = D.objects.new("BK_AoTargetTemp", tempMesh);
+    tempObj.matrix_world = targetEvalInfo.evalOb.matrix_world;
+    C.scene.collection.objects.link(tempObj);
+    created.objects.push(tempObj);
+
+    const hiddenObjects = [];
+    for (const ob of C.scene.objects) {
+      let hideRender = false;
+      let hideViewport = false;
+      try { hideRender = ob.hide_render === true; } catch (err) {}
+      try { hideViewport = ob.hide_viewport === true; } catch (err) {}
+      visibility.push({ ob: ob, hideRender: hideRender, hideViewport: hideViewport });
+      if (ob !== tempObj) {
+        hiddenObjects.push(ob.name);
+        try { ob.hide_render = true; } catch (err) {
+          throw bkFailAo("OCCLUDER_ISOLATION_FAILED",
+            "could not hide scene object '" + ob.name + "' from AO rays",
+            "Ensure all non-target scene objects can be hidden before self-bake AO");
+        }
+        try { ob.hide_viewport = true; } catch (err) {}
+      } else {
+        try { ob.hide_render = false; } catch (err) {}
+        try { ob.hide_viewport = false; } catch (err) {}
+      }
+    }
+    const visibleRenderObjects = [];
+    for (const ob of C.scene.objects) {
+      let hidden = false;
+      try { hidden = ob.hide_render === true; } catch (err) {}
+      if (!hidden) visibleRenderObjects.push(ob.name);
+    }
+    if (visibleRenderObjects.length !== 1 || visibleRenderObjects[0] !== tempObj.name) {
+      throw bkFailAo("OCCLUDER_ISOLATION_FAILED",
+        "AO bake must see only the temporary target copy, found visible objects: " + visibleRenderObjects.join(", "),
+        "Isolate original target, temporary source copies and unrelated scene objects before AO bake",
+        { visible_render_objects: visibleRenderObjects, expected: [tempObj.name] });
+    }
+
+    for (const ob of C.scene.objects) {
+      try { ob.select_set(ob === tempObj); } catch (err) {}
+    }
+    C.view_layer.objects.active = tempObj;
+    C.scene.render.engine = "CYCLES";
+    C.scene.cycles.device = "CPU";
+    C.scene.cycles.samples = 1;
+    try { C.scene.cycles.use_denoising = false; } catch (err) {}
+    try { C.scene.cycles.use_adaptive_sampling = false; } catch (err) {}
+    if (prevMode && prevMode !== "OBJECT") {
+      try { bpy.ops.object.mode_set({ mode: "OBJECT" }); } catch (err) {}
+    }
+    C.view_layer.update();
+
+    let occupancyResult = null;
+    try {
+      occupancyResult = bpy.ops.object.bake({
+        type: "EMIT", margin: 0, use_clear: true, target: "IMAGE_TEXTURES", use_selected_to_active: false
+      });
+    } catch (err) {
+      throw bkFailAo("BAKE_FAILED",
+        "Cycles CPU EMIT unexpanded occupancy bake threw: " + String(err && err.message ? err.message : err),
+        "Check the temporary occupancy material graph and Cycles CPU availability",
+        { phase: "unexpanded_occupancy_mask", error: String(err && err.message ? err.message : err) });
+    }
+    const occupancyResultList = Array.from(occupancyResult || []);
+    if (occupancyResultList.indexOf("FINISHED") === -1) {
+      throw bkFailAo("BAKE_FAILED",
+        "Cycles CPU EMIT unexpanded occupancy bake did not return FINISHED (got " + bkFormatValue(occupancyResultList) + ")",
+        "Check the temporary occupancy material graph and Cycles CPU availability",
+        { operator_result: occupancyResultList, phase: "unexpanded_occupancy_mask" });
+    }
+    const hitLinear = new Float32Array(maskImg.pixels);
+    const pixelCount = p.resolution * p.resolution;
+    const hitMask = new Uint8Array(pixelCount);
+    for (let i = 0; i < pixelCount; i++) hitMask[i] = hitLinear[4 * i + 3] > 0.5 ? 1 : 0;
+    const coverageResult = bkVerifyBakeCoverage(uvReport, hitMask);
+    uvReport.report.checks.coverage_ok = coverageResult.ok;
+    if (!coverageResult.ok) {
+      throw bkFailAo("BAKE_COVERAGE_FAILED",
+        "unexpanded CPU EMIT occupancy hits do not match exact target geometric coverage",
+        "Check target geometry/UV and inspect coverage.missing_examples/unexpected_hit_examples",
+        {
+          checks: coverageResult.report.checks,
+          totals: coverageResult.report.totals,
+          coverage: coverageResult.report,
+          target_uv: uvReport.report
+        });
+    }
+
+    C.scene.cycles.samples = p.samples;
+    C.scene.cycles.seed = p.seed;
+    try { C.scene.cycles.use_denoising = false; } catch (err) {}
+    try { C.scene.cycles.use_adaptive_sampling = false; } catch (err) {}
+    try { C.scene.cycles.use_animated_seed = false; } catch (err) {}
+    C.scene.world.light_settings.distance = p.distance;
+    try { C.scene.world.light_settings.ao_factor = 1.0; } catch (err) {}
+    tex.image = bakeImg;
+    for (const node of nt.nodes) {
+      try { node.select = false; } catch (err) {}
+    }
+    try { tex.select = true; } catch (err) {}
+    nt.nodes.active = tex;
+    bakeImg.pixels.foreach_set(new Float32Array(pixelCount * 4));
+    C.view_layer.update();
+
+    const aoBaseParams = {
+      type: "AO",
+      margin: 0,
+      use_clear: true,
+      target: "IMAGE_TEXTURES",
+      use_selected_to_active: false
+    };
+    let hitOperatorResult = null;
+    try {
+      hitOperatorResult = bpy.ops.object.bake(aoBaseParams);
+    } catch (err) {
+      throw bkFailAo("BAKE_FAILED",
+        "Cycles CPU AO unexpanded bake threw: " + String(err && err.message ? err.message : err),
+        "Check the isolated temporary target, Cycles CPU, world AO distance and sampling settings",
+        { phase: "ao_unexpanded_bake", baku_flags: aoBaseParams, error: String(err && err.message ? err.message : err) });
+    }
+    const hitResultList = Array.from(hitOperatorResult || []);
+    if (hitResultList.indexOf("FINISHED") === -1) {
+      throw bkFailAo("BAKE_FAILED",
+        "Cycles CPU AO unexpanded bake did not return FINISHED (got " + bkFormatValue(hitResultList) + ")",
+        "Check the isolated temporary target and Cycles CPU availability",
+        { operator_result: hitResultList, phase: "ao_unexpanded_bake", baku_flags: aoBaseParams });
+    }
+    let finalResultList = hitResultList;
+    let finalParams = aoBaseParams;
+    if (p.margin_px > 0) {
+      finalParams = Object.assign({}, aoBaseParams, { margin: p.margin_px });
+      let finalOperatorResult = null;
+      try {
+        finalOperatorResult = bpy.ops.object.bake(finalParams);
+      } catch (err) {
+        throw bkFailAo("BAKE_FAILED",
+          "Cycles CPU AO dilated bake threw: " + String(err && err.message ? err.message : err),
+          "Check the isolated temporary target, margin and Cycles CPU availability",
+          { phase: "ao_margin_bake", margin_px: p.margin_px, baku_flags: finalParams, error: String(err && err.message ? err.message : err) });
+      }
+      finalResultList = Array.from(finalOperatorResult || []);
+      if (finalResultList.indexOf("FINISHED") === -1) {
+        throw bkFailAo("BAKE_FAILED",
+          "Cycles CPU AO dilated bake did not return FINISHED (got " + bkFormatValue(finalResultList) + ")",
+          "Check the isolated temporary target, margin and Cycles CPU availability",
+          { operator_result: finalResultList, phase: "ao_margin_bake", margin_px: p.margin_px, baku_flags: finalParams });
+      }
+    }
+
+    const linear = new Float32Array(bakeImg.pixels);
+    const aoVerify = bkVerifyStrictAo(uvReport, linear, strictCenters);
+    if (!aoVerify.passed) {
+      throw bkFailAo("AO_NUMERIC_MISMATCH",
+        "baked AO linear values are invalid or incomplete at strict interior centers",
+        "Inspect details.ao_verification; AO acceptance uses linear RGB values over all strict centers, never occupancy alpha",
+        { ao_verification: aoVerify, target_uv: uvReport.report });
+    }
+    const outputPostBake = bkValidateNewOutput(p.output, "post_bake");
+    const encoded = new Float32Array(pixelCount * 4);
+    const strictEncoding = {
+      rule: "strict interior centers keep checked linear AO values even when final bake alpha <= 0.5; white background is only for non-strict pixels outside occupied coverage",
+      checked_strict_centers: 0,
+      alpha_below_opaque_centers: 0,
+      encoded_recheck_mismatches: 0,
+      examples: [],
+      passed: false
+    };
+    for (let i = 0; i < pixelCount; i++) {
+      const idx = 4 * i;
+      const strict = strictCenters.mask[i] === 1;
+      const rawValue = linear[idx];
+      const clampedValue = bkIsFiniteNumber(rawValue) ? Math.min(1, Math.max(0, rawValue)) : 1.0;
+      if (strict || linear[idx + 3] > 0.5) {
+        encoded[idx] = clampedValue;
+        encoded[idx + 1] = clampedValue;
+        encoded[idx + 2] = clampedValue;
+      } else {
+        encoded[idx] = 1.0;
+        encoded[idx + 1] = 1.0;
+        encoded[idx + 2] = 1.0;
+      }
+      encoded[idx + 3] = 1.0;
+      if (strict) {
+        strictEncoding.checked_strict_centers++;
+        if (linear[idx + 3] <= 0.5) strictEncoding.alpha_below_opaque_centers++;
+        if (encoded[idx] !== clampedValue || encoded[idx + 1] !== clampedValue || encoded[idx + 2] !== clampedValue) {
+          strictEncoding.encoded_recheck_mismatches++;
+          if (strictEncoding.examples.length < BK_MAX_MISSING_SAMPLES) {
+            strictEncoding.examples.push({
+              pixel: [i % p.resolution, Math.floor(i / p.resolution)],
+              encoded_rgb: [encoded[idx], encoded[idx + 1], encoded[idx + 2]],
+              checked_linear_value: clampedValue,
+              bake_alpha: linear[idx + 3]
+            });
+          }
+        }
+      }
+    }
+    strictEncoding.passed =
+      strictEncoding.checked_strict_centers === uvReport.report.coverage.totals.strict_center_pixels &&
+      strictEncoding.encoded_recheck_mismatches === 0;
+    if (!strictEncoding.passed) {
+      throw bkFailAo("AO_NUMERIC_MISMATCH",
+        "final encoded buffer overwrote checked strict interior AO values",
+        "Inspect strict_encoding; strict interior centers must keep checked linear AO RGB regardless of bake alpha",
+        { strict_encoding: strictEncoding, ao_verification: aoVerify });
+    }
+    const outImg = D.images.new("BK_AoEncoded", p.resolution, p.resolution, { alpha: true });
+    outImg.colorspace_settings.name = "Non-Color";
+    outImg.pixels.foreach_set(encoded);
+    created.images.push(outImg);
+    const coverageTotals = uvReport.report.coverage.totals;
+    const occlusionSet = {
+      policy: "static self-bake of the target only",
+      only_target_occludes: true,
+      temporary_target_only: true,
+      higher_low_source_used: false,
+      unrelated_neighbors_used: false,
+      original_target_isolated: true,
+      all_other_scene_objects_isolated: true,
+      visible_render_objects: visibleRenderObjects.slice(),
+      baked_objects: [tempObj.name],
+      selected_objects: bkSelectedNames(),
+      isolated_object_count: hiddenObjects.length,
+      isolated_objects: hiddenObjects.slice(0, 64),
+      isolated_objects_truncated: hiddenObjects.length > 64,
+      note: "the original target and every unrelated scene object are hidden from Cycles render rays during the AO bake"
+    };
+    const occupancy = {
+      source: "unexpanded margin=0 CPU EMIT occupancy alpha > 0.5 (shared target coverage only)",
+      used_for_ao_values: false,
+      expected_pixels: coverageTotals.expected_pixels,
+      actual_hit_pixels: coverageTotals.actual_hit_pixels,
+      raw_alpha_hit_pixels: coverageTotals.raw_alpha_hit_pixels,
+      boundary_hit_pixels: coverageTotals.boundary_hit_pixels,
+      missing_hit_pixels: coverageTotals.missing_hit_pixels,
+      strict_center_pixels: coverageTotals.strict_center_pixels,
+      all_expected_cells_have_alpha: coverageTotals.actual_hit_pixels === coverageTotals.expected_pixels &&
+        coverageTotals.missing_hit_pixels === 0
+    };
+    const sampling = {
+      engine: "CYCLES",
+      device: "CPU",
+      bake_type: "AO",
+      samples: p.samples,
+      seed: p.seed,
+      adaptive_sampling: false,
+      denoising: false,
+      animated_seed: false,
+      ao_distance_world: p.distance,
+      ao_factor: 1.0,
+      operator_parameters: aoBaseParams,
+      final_operator_parameters: finalParams,
+      restored_external_check_required: true
+    };
+    const reproducibility = {
+      fixed_world_distance: p.distance,
+      fixed_samples: p.samples,
+      fixed_seed: p.seed,
+      fixed_adaptive_sampling: false,
+      fixed_denoising: false,
+      linear_tolerance: BK_AO_REPRO_LINEAR_TOLERANCE,
+      byte_tolerance: BK_AO_REPRO_BYTE_TOLERANCE,
+      note: "same scene, params, samples, seed and Baku 0.7.5 CPU settings must reproduce decoded linear values within the reported tolerance"
+    };
+    const allOk =
+      coverageResult.ok &&
+      aoVerify.passed &&
+      strictEncoding.passed &&
+      uvReport.report.checks.nondegenerate_geometry &&
+      uvReport.report.checks.complete &&
+      uvReport.report.checks.no_degenerate_uv &&
+      uvReport.report.checks.in_bounds &&
+      uvReport.report.checks.no_overlap &&
+      uvReport.report.checks.margin_ok &&
+      uvReport.report.checks.no_empty_islands &&
+      targetModifiers.length === 0 &&
+      targetShapeKeys.count === 0 &&
+      targetShading.supported;
+    const result = {
+      report: {
+        static_evaluation: { target: targetEvalInfo.report },
+        transform: { target: targetTransform },
+        modifiers: { target: { count: targetModifiers.length, items: targetModifiers } },
+        shape_keys: { target: targetShapeKeys },
+        shading: { target: targetShading },
+        target_effective_world_uniform_scale: targetWorldScale,
+        target_uv: uvReport.report,
+        ao: {
+          mode: "static_self_bake",
+          occlusion_set: occlusionSet,
+          world_distance: p.distance,
+          distance_units: "world meters; Cycles world light_settings.distance is passed unchanged and never divided by target scale",
+          sampling: sampling,
+          encoding: {
+            color_space: "Non-Color",
+            transfer: "none (raw linear values; no sRGB transfer)",
+            bit_depth: 8,
+            channels: "RGBA",
+            value: "scalar linear AO replicated to R,G,B and saved as round(255 * clamp(value, 0, 1))",
+            alpha: "opaque 255",
+            background: "white (1.0) outside strict interior centers and outside occupied bake coverage",
+            strict_interior_priority: strictEncoding,
+            clamp_linear_0_1: true
+          },
+          reproducibility: reproducibility,
+          verification: aoVerify,
+          occupancy: occupancy,
+          alpha_evidence: {
+            used_for_ao_values: false,
+            note: "occupancy alpha is shared target coverage evidence only; AO acceptance uses linear RGB values over all strict interior centers and external region decoding"
+          }
+        },
+        output: {
+          path: p.output,
+          width: p.resolution,
+          height: p.resolution,
+          bit_depth: 8,
+          encoding: "noncolor",
+          color_space: "Non-Color",
+          transfer: "none",
+          channels: "RGBA",
+          alpha: "opaque",
+          background: "white_1.0",
+          clamp_policy: "clamp_linear_0_1",
+          external_decode_required: true,
+          decoded_within_script: false,
+          output_check_preflight: outputPreflight,
+          output_check_post_bake: outputPostBake
+        },
+        verification: {
+          final_png: {
+            decoded_within_script: false,
+            external_decode_required: true,
+            note: "ao.verification checks every strict center in the pre-save linear bake; decode the saved 8-bit Non-Color PNG independently and verify open face, concave corner and near/far controls with region statistics and same-shape scaling, never four points or alpha"
+          },
+          occluder_set: occlusionSet,
+          sampling: sampling,
+          reproducibility: reproducibility,
+          scene_restore: {
+            checked_within_script: false,
+            external_snapshot_required: true
+          },
+          coverage: {
+            geometric: "exact positive-area float32 target-UV pixel cells",
+            actual_hits: "margin=0 CPU Cycles EMIT alpha > 0.5 shared target occupancy only; AO alpha ignored for AO values",
+            dilation_excluded: true,
+            all_covered_pixels_checked: true
+          }
+        },
+        checks: {
+          complete: true,
+          modifiers_ok: targetModifiers.length === 0,
+          shape_keys_ok: targetShapeKeys.count === 0,
+          shading_ok: targetShading.supported,
+          static_evaluation_ok: true,
+          transform_ok: true,
+          target_uv_complete: uvReport.report.checks.complete,
+          nondegenerate_geometry: uvReport.report.checks.nondegenerate_geometry,
+          no_degenerate_uv: uvReport.report.checks.no_degenerate_uv,
+          in_bounds: uvReport.report.checks.in_bounds,
+          no_overlap: uvReport.report.checks.no_overlap,
+          margin_ok: uvReport.report.checks.margin_ok,
+          no_empty_islands: uvReport.report.checks.no_empty_islands,
+          coverage_complete: coverageResult.ok,
+          coverage_expected_actual_match: uvReport.report.coverage.checks.expected_equals_actual,
+          ao_values_valid: aoVerify.passed,
+          ao_encoding_valid: strictEncoding.passed,
+          strict_interior_expected: aoVerify.strict_interior_expected,
+          strict_interior_checked: aoVerify.strict_interior_checked,
+          all_ok: allOk
+        }
+      }
+    };
+    const save = await ba.image.save({
+      image: outImg.name,
+      path: p.output,
+      raw: true,
+      bit_depth: 8
+    });
+    result.ok = true;
+    result.changed = false;
+    result.read_only = false;
+    result.generator = BK_AO_GENERATOR;
+    result.schema = BK_SCHEMA;
+    result.operation = BK_AO_OP;
+    result.params = p;
+    result.units = "meters";
+    result.axes = { up: "Z", width: "X", front: "-Y" };
+    result.part = bkPartInfo(target, p.part);
+    result.mesh = {
+      name: targetMe.name,
+      id: bkSimpleProp(targetMe, "bk_id"),
+      vertices: targetMe.vertices.length,
+      loops: targetMe.loops.length,
+      faces: targetMe.polygons.length,
+      triangles: uvReport.report.triangles,
+      users_before: targetMe.users,
+      users_after: targetMe.users
+    };
+    result.derived = {
+      target_part: p.part,
+      target_uv: p.target_uv,
+      static_evaluation: { target: targetEvalInfo.report },
+      modifiers: { target: targetModifiers },
+      shape_keys: { target: targetShapeKeys },
+      shading: { target: targetShading },
+      transform: { target: targetTransform },
+      target_effective_world_uniform_scale: targetWorldScale,
+      ao: {
+        mode: "static_self_bake",
+        occlusion_set: occlusionSet,
+        world_distance: p.distance,
+        sampling: sampling,
+        encoding: result.report.ao.encoding,
+        reproducibility: reproducibility,
+        verification: {
+          passed: aoVerify.passed,
+          strict_interior_expected: aoVerify.strict_interior_expected,
+          strict_interior_checked: aoVerify.strict_interior_checked,
+          mismatch_count: aoVerify.mismatch_count,
+          linear_min: aoVerify.linear_min,
+          linear_max: aoVerify.linear_max,
+          linear_mean: aoVerify.linear_mean
+        },
+        occupancy: occupancy
+      },
+      bake: {
+        engine: "CYCLES",
+        device: "CPU",
+        type: "AO",
+        resolution: p.resolution,
+        margin_px: p.margin_px,
+        hit_mask_margin_px: 0,
+        occupancy_bake_type: "EMIT",
+        occupancy_operator_result: occupancyResultList,
+        hit_mask_operator_result: hitResultList,
+        operator_result: finalResultList,
+        target_image: bakeImg.name,
+        occupancy_image: maskImg.name,
+        world_distance: p.distance,
+        samples: p.samples,
+        seed: p.seed,
+        occluder_objects: [tempObj.name],
+        dilation_excluded_from_coverage: true,
+        occupancy_alpha_not_used_for_ao_values: true,
+        scene_restore_external_check_required: true
+      },
+      output: {
+        path: save.path,
+        bytes: save.bytes,
+        format: save.format,
+        elapsed_ms: save.elapsed_ms,
+        check_preflight: outputPreflight,
+        check_post_bake: outputPostBake,
+        final_png_decode_required: true
+      }
+    };
+    return result;
+  } finally {
+    try {
+      for (const item of visibility) {
+        try { item.ob.hide_render = item.hideRender; } catch (err) {}
+        try { item.ob.hide_viewport = item.hideViewport; } catch (err) {}
+      }
+      for (const ob of C.scene.objects) {
+        const should = prevSelected.indexOf(ob) !== -1;
+        try { ob.select_set(should); } catch (err) {}
+      }
+      try { C.view_layer.objects.active = prevActive ? prevActive : null; } catch (err) {}
+    } catch (err) {}
+    for (let i = created.objects.length - 1; i >= 0; i--) {
+      try { D.objects.remove(created.objects[i], true); } catch (err) {}
+    }
+    for (let i = created.materials.length - 1; i >= 0; i--) {
+      try { D.materials.remove(created.materials[i], true); } catch (err) {}
+    }
+    for (let i = created.meshes.length - 1; i >= 0; i--) {
+      try { D.meshes.remove(created.meshes[i], true); } catch (err) {}
+    }
+    for (let i = created.images.length - 1; i >= 0; i--) {
+      try { D.images.remove(created.images[i], true); } catch (err) {}
+    }
+    try { C.scene.world = prevWorld; } catch (err) {}
+    if (prevWorld) {
+      try { if (prevAoDistance !== null) prevWorld.light_settings.distance = prevAoDistance; } catch (err) {}
+      try { if (prevAoFactor !== null) prevWorld.light_settings.ao_factor = prevAoFactor; } catch (err) {}
+    }
+    for (let i = created.worlds.length - 1; i >= 0; i--) {
+      try { D.worlds.remove(created.worlds[i], true); } catch (err) {}
+    }
+    try { if (prevEngine !== null) C.scene.render.engine = prevEngine; } catch (err) {}
+    try { if (prevDevice !== null) C.scene.cycles.device = prevDevice; } catch (err) {}
+    try { if (prevSamples !== null) C.scene.cycles.samples = prevSamples; } catch (err) {}
+    try { if (prevDenoise !== null) C.scene.cycles.use_denoising = prevDenoise; } catch (err) {}
+    try { if (prevSeed !== null) C.scene.cycles.seed = prevSeed; } catch (err) {}
+    try { if (prevAdaptive !== null) C.scene.cycles.use_adaptive_sampling = prevAdaptive; } catch (err) {}
+    try { if (prevAnimatedSeed !== null) C.scene.cycles.use_animated_seed = prevAnimatedSeed; } catch (err) {}
+    try { if (prevMode && prevMode !== "OBJECT") bpy.ops.object.mode_set({ mode: prevMode }); } catch (err) {}
+  }
+}
+
 async function bkRunNormal(rawParams) {
   const p = bkResolveNormalParams(rawParams);
   const target = bkResolvePart(p.part, "target");
@@ -3674,9 +4556,13 @@ async function bkRunNormal(rawParams) {
 }
 
 try {
-  return await bkRunNormal(params === undefined ? {} : params);
+  const __rawParams = params === undefined ? {} : params;
+  if (__rawParams && typeof __rawParams === "object" && __rawParams.op === "ao") {
+    return await bkRunAo(__rawParams);
+  }
+  return await bkRunNormal(__rawParams);
 } catch (err) {
-  if (err && err.bkNormal) return bkFailure(err);
+  if (err && (err.bkNormal || err.bkAo)) return bkFailure(err);
   throw err;
 }
 
