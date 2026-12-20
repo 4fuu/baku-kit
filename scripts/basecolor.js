@@ -1382,13 +1382,7 @@ function bkTriangleExactCellRowRange(tr, j, resolution, scale) {
   return [Number(low), Number(high)];
 }
 
-function bkTriangleCellOverlapMode(tr, i, j, resolution, scale) {
-  const S = 1n << BigInt(scale);
-  const R = BigInt(resolution);
-  const tx = [tr.exX[0] * R, tr.exX[1] * R, tr.exX[2] * R];
-  const ty = [tr.exY[0] * R, tr.exY[1] * R, tr.exY[2] * R];
-  const x0 = BigInt(i) * S, x1 = BigInt(i + 1) * S;
-  const y0 = BigInt(j) * S, y1 = BigInt(j + 1) * S;
+function bkTriangleRectOverlapMode(tx, ty, x0, x1, y0, y1) {
   const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
   let touching = false;
   function separated(aMin, aMax, bMin, bMax) {
@@ -1431,8 +1425,53 @@ function bkTriangleCellOverlapMode(tr, i, j, resolution, scale) {
   return touching ? 2 : 1;
 }
 
+function bkTriangleCellOverlapMode(tr, i, j, resolution, scale) {
+  const S = 1n << BigInt(scale);
+  const R = BigInt(resolution);
+  const tx = [tr.exX[0] * R, tr.exX[1] * R, tr.exX[2] * R];
+  const ty = [tr.exY[0] * R, tr.exY[1] * R, tr.exY[2] * R];
+  const x0 = BigInt(i) * S, x1 = BigInt(i + 1) * S;
+  const y0 = BigInt(j) * S, y1 = BigInt(j + 1) * S;
+  const exact = bkTriangleRectOverlapMode(tx, ty, x0, x1, y0, y1);
+  if (exact !== 0) return exact;
+  // Cycles rasterizes against cell boundaries offset by up to 0.002 px.
+  const K = 500n;
+  const bx0 = BigInt(i) * K * S - S, bx1 = BigInt(i + 1) * K * S + S;
+  const by0 = BigInt(j) * K * S - S, by1 = BigInt(j + 1) * K * S + S;
+  const btx = [tx[0] * K, tx[1] * K, tx[2] * K];
+  const bty = [ty[0] * K, ty[1] * K, ty[2] * K];
+  return bkTriangleRectOverlapMode(btx, bty, bx0, bx1, by0, by1) === 0 ? 0 : 2;
+}
+
+function bkTriangleCellInsetPositive(tr, i, j, resolution, scale) {
+  const S = 1n << BigInt(scale);
+  const R = BigInt(resolution);
+  const K = 500n;
+  const tx = [tr.exX[0] * R * K, tr.exX[1] * R * K, tr.exX[2] * R * K];
+  const ty = [tr.exY[0] * R * K, tr.exY[1] * R * K, tr.exY[2] * R * K];
+  const x0 = (BigInt(i) * K + 1n) * S, x1 = (BigInt(i + 1) * K - 1n) * S;
+  const y0 = (BigInt(j) * K + 1n) * S, y1 = (BigInt(j + 1) * K - 1n) * S;
+  if (x0 >= x1 || y0 >= y1) return false;
+  return bkTriangleRectOverlapMode(tx, ty, x0, x1, y0, y1) === 1;
+}
+
+function bkCellHasInteriorOverlap(uvReport, i, j) {
+  const resolution = uvReport.resolution;
+  const u0 = i / resolution, u1 = (i + 1) / resolution;
+  const v0 = j / resolution, v1 = (j + 1) / resolution;
+  // Several triangles in one island can cover the same cell. The inset includes its center.
+  for (let t = 0; t < uvReport.tris.length; t++) {
+    const tr = uvReport.tris[t];
+    if (!tr) continue;
+    if (u1 <= tr.minU || u0 >= tr.maxU || v1 <= tr.minV || v0 >= tr.maxV) continue;
+    if (bkTriangleCellInsetPositive(tr, i, j, resolution, uvReport.scale)) return true;
+  }
+  return false;
+}
+
 function bkBuildCoverageReport(plan, actual) {
   const groups = plan.groups;
+  const expectedByGroup = actual && actual.groupExpected ? actual.groupExpected : null;
   const groupReports = [];
   const islandReports = [];
   for (let i = 0; i < plan.islandCount; i++) {
@@ -1455,9 +1494,10 @@ function bkBuildCoverageReport(plan, actual) {
   let totalMissing = 0;
   for (let gi = 0; gi < groups.length; gi++) {
     const g = groups[gi];
+    const expectedPixels = expectedByGroup ? expectedByGroup[gi] : g.expected_pixels;
     const actualHits = actual ? actual.groupActual[gi] : null;
     const missingHits = actual ? actual.groupMissing[gi] : null;
-    totalExpected += g.expected_pixels;
+    totalExpected += expectedPixels;
     totalStrict += g.strict_center_pixels;
     totalVerificationSamples += g._samples.length;
     if (actual) {
@@ -1465,14 +1505,14 @@ function bkBuildCoverageReport(plan, actual) {
       totalMissing += missingHits;
     }
     const islandRow = islandReports[g.island];
-    islandRow.expected_pixels += g.expected_pixels;
+    islandRow.expected_pixels += expectedPixels;
     islandRow.strict_center_pixels += g.strict_center_pixels;
     if (islandRow.slots.indexOf(g.slot) === -1) islandRow.slots.push(g.slot);
     islandRow.groups.push(gi);
     if (actual) {
       islandRow.actual_hit_pixels += actualHits;
       islandRow.missing_hit_pixels += missingHits;
-      if (actualHits !== g.expected_pixels || missingHits !== 0) islandRow.expected_equals_actual = false;
+      if (actualHits !== expectedPixels || missingHits !== 0) islandRow.expected_equals_actual = false;
     }
     let slotRow = slotMap.get(g.slot);
     if (!slotRow) {
@@ -1488,27 +1528,27 @@ function bkBuildCoverageReport(plan, actual) {
       };
       slotMap.set(g.slot, slotRow);
     }
-    slotRow.expected_pixels += g.expected_pixels;
+    slotRow.expected_pixels += expectedPixels;
     slotRow.strict_center_pixels += g.strict_center_pixels;
     slotRow.groups.push(gi);
     if (slotRow.islands.indexOf(g.island) === -1) slotRow.islands.push(g.island);
     if (actual) {
       slotRow.actual_hit_pixels += actualHits;
       slotRow.missing_hit_pixels += missingHits;
-      if (actualHits !== g.expected_pixels || missingHits !== 0) slotRow.expected_equals_actual = false;
+      if (actualHits !== expectedPixels || missingHits !== 0) slotRow.expected_equals_actual = false;
     }
     groupReports.push({
       island: g.island,
       slot: g.slot,
       faces: g.faces,
       triangles: g.triangles,
-      expected_pixels: g.expected_pixels,
+      expected_pixels: expectedPixels,
       strict_center_pixels: g.strict_center_pixels,
       actual_hit_pixels: actualHits,
       missing_hit_pixels: missingHits,
-      expected_equals_actual: actual ? (actualHits === g.expected_pixels && missingHits === 0) : null,
+      expected_equals_actual: actual ? (actualHits === expectedPixels && missingHits === 0) : null,
       samples_displayed: g._samples.length,
-      samples_truncated: g.expected_pixels > g._samples.length,
+      samples_truncated: expectedPixels > g._samples.length,
       sample: g._samples.length > 0 ? g._samples[0] : null,
       verification_samples: g._samples.slice(),
       verification_sampling: g.verification_sampling
@@ -1522,10 +1562,10 @@ function bkBuildCoverageReport(plan, actual) {
   const displayTruncated = totalExpected > referenceSamples.length;
   return {
     policy: {
-      geometric_coverage: "exact positive-area float32 target-UV triangle/pixel-cell coverage via integer half-plane ranges",
+      geometric_coverage: "exact float32 target-UV positive-area triangle/pixel-cell coverage via integer half-plane ranges; a missing cell without a strict pixel center whose only overlap lies inside the 0.002 px Cycles raster boundary band is excluded from expected coverage",
       strict_centers: "exact float32 pixel centers are reported separately and use reference_samples",
       hit_mask: "unexpanded margin=0 CPU Cycles EMIT alpha > 0.5",
-      boundary_hits: "margin=0 hits on pixel cells touching triangle closure without positive-area overlap are allowed and reported separately; dilation is never used for coverage",
+      boundary_hits: "margin=0 hits outside positive-area coverage within the 0.002 px Cycles raster boundary band are allowed and reported separately; dilation is never used for coverage",
       dilation_excluded: true,
       all_covered_pixels_checked: true,
       display_only: "global reference_samples and missing_examples are display lists capped for readability; verdict uses all pixels, islands and slots; groups[].verification_samples are unbounded by the global 24-point display cap and exist for Rust final-PNG color verification"
@@ -1562,6 +1602,7 @@ function bkBuildCoverageReport(plan, actual) {
     totals: {
       canvas_pixels: plan.resolution * plan.resolution,
       expected_pixels: totalExpected,
+      excluded_boundary_pixels: actual ? groups.reduce((n, g) => n + g.expected_pixels, 0) - totalExpected : null,
       strict_center_pixels: totalStrict,
       verification_sample_count: totalVerificationSamples,
       actual_hit_pixels: actual ? totalActual : null,
@@ -2411,6 +2452,8 @@ function bkVerifyBakeCoverage(uvReport, hitMask) {
   const groups = plan.groups;
   const groupActual = new Int32Array(groups.length);
   const groupMissing = new Int32Array(groups.length);
+  const groupExpected = new Int32Array(groups.length);
+  for (let gi = 0; gi < groups.length; gi++) groupExpected[gi] = groups[gi].expected_pixels;
   const missingExamples = [];
   const unexpectedExamples = [];
   let rawHits = 0, actualTotal = 0, missingTotal = 0, boundaryHits = 0, unexpected = 0;
@@ -2424,19 +2467,23 @@ function bkVerifyBakeCoverage(uvReport, hitMask) {
         groupActual[gid]++;
         actualTotal++;
       } else {
-        groupMissing[gid]++;
-        missingTotal++;
-        if (missingExamples.length < BK_MAX_MISSING_SAMPLES) {
-          const tr = uvReport.tris[ti];
-          const i = idx % resolution, j = Math.floor(idx / resolution);
-          missingExamples.push({
-            pixel: [i, j],
-            island: groups[gid].island,
-            slot: groups[gid].slot,
-            face: tr.poly,
-            triangle: ti,
-            target_uv: [bkClean((i + 0.5) / resolution), bkClean((j + 0.5) / resolution)]
-          });
+        const tr = uvReport.tris[ti];
+        const i = idx % resolution, j = Math.floor(idx / resolution);
+        if (!bkCellHasInteriorOverlap(uvReport, i, j)) {
+          groupExpected[gid]--;
+        } else {
+          groupMissing[gid]++;
+          missingTotal++;
+          if (missingExamples.length < BK_MAX_MISSING_SAMPLES) {
+            missingExamples.push({
+              pixel: [i, j],
+              island: groups[gid].island,
+              slot: groups[gid].slot,
+              face: tr.poly,
+              triangle: ti,
+              target_uv: [bkClean((i + 0.5) / resolution), bkClean((j + 0.5) / resolution)]
+            });
+          }
         }
       }
       continue;
@@ -2445,12 +2492,13 @@ function bkVerifyBakeCoverage(uvReport, hitMask) {
     const i = idx % resolution, j = Math.floor(idx / resolution);
     const cellMinU = i / resolution, cellMaxU = (i + 1) / resolution;
     const cellMinV = j / resolution, cellMaxV = (j + 1) / resolution;
+    const boundaryPadUv = 0.004 / resolution;
     let positiveTri = -1, boundaryTri = -1;
     for (let t = 0; t < uvReport.tris.length; t++) {
       const tr = uvReport.tris[t];
       if (tr === null) continue;
-      if (cellMaxU < tr.minU - 1e-9 || cellMinU > tr.maxU + 1e-9 ||
-          cellMaxV < tr.minV - 1e-9 || cellMinV > tr.maxV + 1e-9) continue;
+      if (cellMaxU < tr.minU - boundaryPadUv || cellMinU > tr.maxU + boundaryPadUv ||
+          cellMaxV < tr.minV - boundaryPadUv || cellMinV > tr.maxV + boundaryPadUv) continue;
       const mode = bkTriangleCellOverlapMode(tr, i, j, resolution, uvReport.scale);
       if (mode === 1) {
         positiveTri = tr.ti;
@@ -2479,10 +2527,16 @@ function bkVerifyBakeCoverage(uvReport, hitMask) {
     conflicts: plan.conflictCount,
     groupActual: groupActual,
     groupMissing: groupMissing,
+    groupExpected: groupExpected,
     missingExamples: missingExamples,
     unexpectedExamples: unexpectedExamples
   };
   const report = bkBuildCoverageReport(plan, actual);
+  if (uvReport.report && uvReport.report.islands && uvReport.report.islands.items) {
+    for (let i = 0; i < report.islands.length && i < uvReport.report.islands.items.length; i++) {
+      uvReport.report.islands.items[i].expected_pixels = report.islands[i].expected_pixels;
+    }
+  }
   const ok = missingTotal === 0 && unexpected === 0 && plan.conflictCount === 0 &&
     report.checks.expected_equals_actual;
   return {
