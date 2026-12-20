@@ -80,6 +80,12 @@ External cache references are never copied or relocated; every non-empty cache i
 
 All required checks are produced inside the pipeline against the same freeze package and staged outputs. Each record carries the package binding; publication is blocked by a missing, duplicated, failed, skipped, wrong-role, wrong-LOD, wrong-scope or unbound record, by a threshold/threshold-unit mismatch, or by a forged or changed output. Immediately before publication the pipeline re-reads the staged bundle, re-hashes the freeze, dependencies and every output, re-evaluates the gate and rechecks the target path. Publication uses an OS no-replace directory rename; an existing path or concurrently created directory yields `OUTPUT_EXISTS` and is never replaced. Other failure codes include `OUTPUT_OVERLAP`, `OUTPUT_BUSY`, `CHECKS_BLOCKED`, `INVALID_CHECK_PLAN`, `DELIVERY_BINDING_MISMATCH` and `PUBLISH_UNSUPPORTED`.
 
+## Reading material losses
+
+A successful Web export can still lose shader settings. Check `preservation.glb.materials` and `losses` in `manifest.json`. For example, a Wax material with a subsurface weight of `0.87` reads back as `0` in GLB. The package reports `partial` and lists the material, socket and both values under `material_parameters`. The `product` profile blocks publication for changed or unverified active parameters.
+
+The comparison checks the active Principled shader's unlinked values, link state and backface culling after reimport. It does not prove arbitrary shader graphs render identically. For linked inputs, the material and texture checks examine image channels and dependencies separately. If a parameter and its controlling weight are unlinked on both sides and both weights are exactly zero, changes to that parameter appear in `evidence.inactive_parameter_changes` instead of blocking publication. For example, changing the emission color has no effect at zero emission strength.
+
 ## Limitations
 
 - Delivery checks and packages the current scene. It does not run material or UV authoring or `bk bake`; profile-specific checks (print wall measurement, fixed product capture, game optimization) run inside their own profiles.
