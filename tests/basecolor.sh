@@ -50,7 +50,8 @@ S_HOT_COLD="bkbc-hot-cold-$$"
 S_REVIEW="bkbc-review-$$"
 S_SELECT="bkbc-select-$$"
 S_SPECIAL="bkbc-special-$$"
-SESSIONS="$S_MAIN $S_GRAY $S_FAIL $S_REOPEN $S_HOT $S_HOT_COLD $S_REVIEW $S_SELECT $S_SPECIAL"
+S_GRID="bkbc-grid-$$"
+SESSIONS="$S_MAIN $S_GRAY $S_FAIL $S_REOPEN $S_HOT $S_HOT_COLD $S_REVIEW $S_SELECT $S_SPECIAL $S_GRID"
 
 ba() { "$BA" --runtime-dir "$RT" "$@"; }
 close_session() { ba --session "$1" session.shutdown >/dev/null 2>&1 || true; }
@@ -1283,7 +1284,86 @@ for s in last_vs:
 print("ok: shape keys rejected at weight 0/1, two-face group samples cover both faces/spread, 25-island last group has 4 samples outside global cap")
 PY
 
-log "7. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
+log "7. Near-grid UV boundary rasterization and out-of-bounds separation"
+cat > "$WORK/grid_boundary_build.js" <<'JS'
+const mat = D.materials.new("SimpleMat");
+mat.use_nodes = true;
+const bsdf = mat.node_tree.nodes.get("Principled BSDF");
+bsdf.inputs.get("Base Color").default_value = [0.18, 0.18, 0.18, 1];
+bsdf.inputs.get("Emission Strength").default_value = 0;
+function addPart(id, u0, u1, v0, v1) {
+  const verts = [[0,0,0],[1,0,0],[1,1,0],[0,1,0]];
+  const me = D.meshes.new(id + "Mesh");
+  me.from_pydata(verts, [], [[0,1,2,3]]);
+  me.update();
+  me.materials.append(mat);
+  const ob = D.objects.new(id, me);
+  C.scene.collection.objects.link(ob);
+  ob["bk_id"] = id;
+  const layer = me.uv_layers.new({ name: "BakeUV" });
+  const vals = [[u0,v0],[u1,v0],[u1,v1],[u0,v1]];
+  for (let i = 0; i < 4; i++) {
+    layer.data[i].uv.x = vals[i][0];
+    layer.data[i].uv.y = vals[i][1];
+  }
+}
+const edge = Math.fround(0.03125 + 2 * 2 ** -28);
+const sliverEdge = Math.fround(0.03125 + 2e-7);
+addPart("fixture/grid-boundary", 0.2531, 0.7319, edge, edge + 0.30);
+addPart("fixture/grid-sliver", 0.2531, 0.7319, sliverEdge, sliverEdge + 0.50);
+addPart("fixture/grid-oob", 0.2531, 1.00002, 0.2031, 0.7031);
+return { edge, sliverEdge, u: [0.2531, 0.7319], v: [edge, edge + 0.30, sliverEdge, sliverEdge + 0.50] };
+JS
+reset_empty "$S_GRID"
+run_script "$S_GRID" "$WORK/grid_boundary_build.js" "{}" "$WORK/grid_boundary_build.json"
+mkdir -p "$DELIVERY/out_grid"
+grid_run() {
+  local part="$1" res="$2" slot="$3"
+  local out="$DELIVERY/out_grid/${slot}_${res}.png"
+  rm -f "$out"
+  run_basecolor "$S_GRID" "{\"op\":\"basecolor\",\"part\":\"fixture/${part}\",\"target_uv\":\"BakeUV\",\"resolution\":${res},\"margin_px\":0,\"output\":\"$out\"}" "$WORK/grid_${slot}_${res}.json"
+}
+grid_run grid-boundary 128 boundary
+grid_run grid-boundary 256 boundary
+grid_run grid-boundary 257 boundary
+grid_run grid-sliver 128 sliver
+grid_run grid-sliver 256 sliver
+grid_run grid-sliver 257 sliver
+rm -f "$DELIVERY/out_grid/oob.png"
+run_basecolor "$S_GRID" "{\"op\":\"basecolor\",\"part\":\"fixture/grid-oob\",\"target_uv\":\"BakeUV\",\"resolution\":128,\"margin_px\":0,\"output\":\"$DELIVERY/out_grid/oob.png\"}" "$WORK/grid_oob.json"
+close_session "$S_GRID"
+python3 - "$WORK" "$DELIVERY/out_grid/oob.png" <<'PY'
+import json, os, sys
+w, oob_png = sys.argv[1:3]
+def load(name):
+    return json.load(open(os.path.join(w, name + ".json.result")))
+for kind in ("boundary", "sliver"):
+    rows = {}
+    for res in (128, 256, 257):
+        r = load("grid_%s_%d" % (kind, res))
+        assert r["ok"] is True and r["changed"] is False, r
+        assert r["report"]["checks"]["all_ok"] is True, r["report"]["checks"]
+        cov = r["report"]["target_uv"]["coverage"]
+        t = cov["totals"]
+        assert cov["checks"]["verified"] is True and cov["checks"]["expected_equals_actual"] is True, t
+        assert t["missing_hit_pixels"] == 0 and t["unexpected_hit_pixels"] == 0, (kind, res, t)
+        assert t["expected_pixels"] == t["actual_hit_pixels"], (kind, res, t)
+        assert t["raw_alpha_hit_pixels"] == t["expected_pixels"] + t["boundary_hit_pixels"], (kind, res, t)
+        assert t["strict_center_pixels"] > 0, (kind, res, t)
+        assert "0.002 px" in cov["policy"]["boundary_hits"], cov["policy"]
+        rows[res] = t
+    assert rows[128]["boundary_hit_pixels"] > 0, (kind, rows[128])
+    assert rows[256]["boundary_hit_pixels"] > rows[128]["boundary_hit_pixels"], (kind, rows)
+    assert rows[257]["boundary_hit_pixels"] == 0, (kind, rows[257])
+    assert rows[257]["raw_alpha_hit_pixels"] == rows[257]["expected_pixels"], (kind, rows[257])
+oob = load("grid_oob")
+assert oob["ok"] is False and oob["changed"] is False, oob
+assert oob["error"]["code"] == "UV_OUT_OF_BOUNDS", oob["error"]
+assert not os.path.exists(oob_png)
+print("ok: near-grid boundary hits separated at 128/256, 257 exact, boundary slivers tolerated, OOB rejected")
+PY
+
+log "8. Reopen delivery copy, no packed/temp residue, source bytes unchanged"
 open_existing "$S_REOPEN" "$DELIVERY/panel_delivery.blend"
 run_script "$S_REOPEN" "$WORK/probe.js" "{}" "$WORK/probe_reopen.json"
 close_session "$S_REOPEN"
