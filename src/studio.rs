@@ -3254,7 +3254,7 @@ fn publish_outputs(
     Ok(())
 }
 
-fn hash_file(path: &Path) -> Result<(String, u64), BkError> {
+pub(crate) fn hash_file(path: &Path) -> Result<(String, u64), BkError> {
     let bytes = fs::read(path)
         .map_err(|err| io_error(format!("Could not read {}: {err}", path.display())))?;
     Ok((sha256_hex(&bytes), bytes.len() as u64))

@@ -1,7 +1,9 @@
 #![allow(clippy::result_large_err)]
 
+pub mod asset_copy;
 mod codegen;
 mod compare;
+mod copy_command;
 pub mod history;
 pub mod images;
 mod live;
@@ -89,6 +91,8 @@ enum Command {
     Model(modeling::Model),
     /// Export static meshes and their hierarchy in meters using a disposable session
     Export { path: std::path::PathBuf },
+    /// Derive and verify a separate copy of a self-contained GLB
+    AssetCopy(copy_command::CopyArgs),
     /// List, switch, open, save, reset, close and inspect named sessions
     Session {
         #[command(subcommand)]
@@ -232,6 +236,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Compare { .. } => "compare",
         Command::Model(command) => command.name(),
         Command::Export { .. } => "export",
+        Command::AssetCopy(_) => "asset-copy",
         Command::Session { action } => match action {
             SessionAction::List => "session.list",
             SessionAction::Use { .. } => "session.use",
@@ -538,6 +543,7 @@ fn dispatch(
         Command::Compare { inputs, options } => scene::review(config, Some(&inputs), &options),
         Command::Model(command) => modeling::run(config, command, expected),
         Command::Export { path } => scene::export(config, &path),
+        Command::AssetCopy(args) => copy_command::run(config, args),
         Command::Session { action } => match action {
             SessionAction::List => commands::session_list(config),
             SessionAction::Use { name } => commands::session_use(config, name),
