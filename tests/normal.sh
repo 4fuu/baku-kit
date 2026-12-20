@@ -1194,4 +1194,7 @@ sha256sum -c "$WORK/delivery.sha256" >/dev/null
 [[ -z "$(ls -A "$DELIVERY/out_world_cm")" ]] || fail "delivery out_world_cm directory not empty after moving PNGs"
 [[ -z "$(find "$DELIVERY/out_fail" -type f)" ]] || fail "failure outputs wrote files"
 [[ -z "$(find "$DELIVERY/out_world_cm_fail" -type f)" ]] || fail "centimetre failure outputs wrote files"
+if [[ -n ${BK:-} ]]; then
+  python3 "$ROOT/tests/bake.py" "$DELIVERY/normal_delivery.blend" "$WORK/normal.json.result" "$MOVED/normal.png"
+fi
 log "PASS: all normal/projection checks passed"

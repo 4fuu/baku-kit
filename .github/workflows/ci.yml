@@ -65,6 +65,7 @@ jobs:
       - run: cargo test --locked
       - run: python3 tests/workflow.py
       - run: python3 tests/modeling.py
+      - run: python3 tests/surfaces.py
       - name: Run Baku script suites
         run: |
           for suite in tests/*.sh; do

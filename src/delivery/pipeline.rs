@@ -34,6 +34,8 @@ use super::render::{
 };
 use super::sha256;
 
+pub mod bake;
+
 pub const DELIVERY_SCHEMA: &str = "bk.delivery/1";
 const GLB_TOLERANCE_M: f64 = 1e-5;
 const STL_TOLERANCE_MM: f64 = 1e-3;

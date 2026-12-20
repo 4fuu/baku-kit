@@ -1313,4 +1313,7 @@ assert out == ["black.png", "clamp.png", "gray.png", "magenta.png", "seven.png",
 assert not any(name.startswith(".") or name.endswith(".tmp") for name in out)
 print("ok: reopen shows only original external Pattern image and output directory has only external PNGs")
 PY
+if [[ -n ${BK:-} ]]; then
+  python3 "$ROOT/tests/bake.py" "$DELIVERY/panel_delivery.blend" "$WORK/panel.json.result" "$MOVED/panel_moved.png"
+fi
 log "all base-color checks passed"

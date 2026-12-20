@@ -684,4 +684,7 @@ rm -f "$DELIVERY/out_fail/sentinel.png"
 sha256sum -c "$WORK/source.sha256" >/dev/null
 sha256sum -c "$WORK/delivery.sha256" >/dev/null
 [[ -z "$(find "$DELIVERY/out_fail" -type f)" ]] || fail "AO failure outputs wrote files"
+if [[ -n ${BK:-} ]]; then
+  python3 "$ROOT/tests/bake.py" "$DELIVERY/ao_delivery.blend" "$WORK/ceiling_d1.json.result" "$MOVED/ceiling_d1.png"
+fi
 log "PASS: all static self-baked AO checks passed"

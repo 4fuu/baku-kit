@@ -84,6 +84,14 @@ function bkIsFiniteNumber(value) {
   return typeof value === "number" && value === value && value !== Infinity && value !== -Infinity;
 }
 
+function bkPixelChecksum(encoded) {
+  let sum = 2166136261;
+  for (let i = 0; i < encoded.length; i++) {
+    sum = Math.imul(sum ^ Math.round(encoded[i] * 255), 16777619);
+  }
+  return sum >>> 0;
+}
+
 function bkClean(value) {
   return value === 0 ? 0 : value;
 }
@@ -3653,6 +3661,7 @@ async function bkRunAo(rawParams) {
         }
       }
     };
+    result.report.output.rgba8_bottom_up_fnv1a = bkPixelChecksum(encoded);
     const save = await ba.image.save({
       image: outImg.name,
       path: p.output,
@@ -4481,6 +4490,7 @@ async function bkRunNormal(rawParams) {
         }
       }
     };
+    result.report.output.rgba8_bottom_up_fnv1a = bkPixelChecksum(encoded);
     const save = await ba.image.save({
       image: outImg.name,
       path: p.output,
@@ -4642,7 +4652,6 @@ try {
   if (err && (err.bkNormal || err.bkAo)) return bkFailure(err);
   throw err;
 }
-
 
 
 

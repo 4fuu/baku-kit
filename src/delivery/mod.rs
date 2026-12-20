@@ -2,13 +2,6 @@
 //! export/readback verification, bound internal check gating and new-directory
 //! package publishing.
 //!
-//! CLI wiring contract (owned by the shared CLI module):
-//!   - add `mod delivery;` (or `pub mod delivery;`)
-//!   - add a `Deliver(delivery::DeliverArgs)` subcommand arm and dispatch it to
-//!     `delivery::run(config, args, expected)`; allow the global
-//!     `--expect-sequence` flag for `Command::Deliver(_)` instead of rejecting
-//!     it as model-only.
-//!
 //! Public reusable APIs:
 //!   - `freeze_scene(&Config, session, &FreezeRequest, dest)` writes a
 //!     self-contained freeze directory (source.blend, dependencies/, manifest)
@@ -31,7 +24,8 @@ mod game;
 mod pipeline;
 mod profiles;
 mod render;
-mod sha256;
+pub(crate) mod sha256;
+pub use pipeline::bake;
 
 #[allow(unused_imports)]
 pub use checks::{

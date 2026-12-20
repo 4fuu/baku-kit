@@ -1,9 +1,11 @@
 #![allow(clippy::result_large_err)]
 
 pub mod asset_copy;
+mod bake_readback;
 mod codegen;
 mod compare;
 mod copy_command;
+mod delivery;
 pub mod history;
 pub mod images;
 mod live;
@@ -53,7 +55,7 @@ struct Cli {
     #[arg(long = "no-start", global = true, action = ArgAction::SetTrue)]
     no_start: bool,
 
-    /// Require this publication sequence for a modeling command (see bk history)
+    /// Require this publication sequence for modeling, bake or deliver (see bk history)
     #[arg(long, global = true)]
     expect_sequence: Option<u64>,
 
@@ -67,6 +69,10 @@ enum Command {
     Doctor,
     /// Report part IDs, evaluated geometry, bounds and dimensions in meters
     Inspect,
+    /// Freeze and verify a delivery package in a new directory
+    Deliver(delivery::DeliverArgs),
+    /// Bake a base color, tangent normal or self-occlusion map in a new package
+    Bake(delivery::bake::BakeArgs),
     /// Serve a read-only 3D viewer on loopback, refreshing after published edits
     Viewer {
         #[arg(long, default_value_t = 7400)]
@@ -230,6 +236,8 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Doctor => "doctor",
         Command::Inspect => "inspect",
+        Command::Deliver(_) => "deliver",
+        Command::Bake(_) => "bake",
         Command::Viewer { .. } => "viewer",
         Command::Preview(_) => "preview",
         Command::Studio(_) => "studio",
@@ -525,18 +533,25 @@ fn dispatch(
     expected: Option<u64>,
     json_mode: bool,
 ) -> CommandResult {
-    if expected.is_some() && !matches!(command, Command::Model(_)) {
+    if expected.is_some()
+        && !matches!(
+            command,
+            Command::Model(_) | Command::Deliver(_) | Command::Bake(_)
+        )
+    {
         return CommandResult::failure(
             Meta::new(command_name(&command), config.session_override.clone()),
             BkError::usage(
                 "INVALID_ARGUMENT",
-                "--expect-sequence applies only to versioned modeling commands",
+                "--expect-sequence applies only to versioned modeling commands, bake and delivery",
             ),
         );
     }
     match command {
         Command::Doctor => commands::doctor(config),
         Command::Inspect => commands::inspect(config),
+        Command::Deliver(args) => delivery::run(config, args, expected),
+        Command::Bake(args) => delivery::bake::run(config, args, expected),
         Command::Viewer { port, refresh } => live::run(config, port, refresh, json_mode),
         Command::Preview(options) => scene::review(config, None, &options),
         Command::Studio(args) => studio::run_studio(config, args),
