@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512">
+  <title>Baku Kit</title>
+  <rect width="128" height="128" rx="25" fill="#1b151a"/>
+  <path fill="#ef399f" d="M11 62a53 53 0 0 1 106 0q0 4-4 6t-4 9v11c0 5 4 6 4 11a9 9 0 0 1-18 0c0-5 4-6 4-11V76q0-11-11-11H40q-11 0-11 11v12c0 5 4 6 4 11a9 9 0 0 1-18 0c0-5 4-6 4-11V77q0-7-4-9t-4-6Z"/>
+  <g fill="#fff2da">
+    <circle cx="24" cy="49" r="5"/>
+    <circle cx="104" cy="49" r="5"/>
+    <circle cx="43" cy="23" r="4"/>
+    <circle cx="85" cy="23" r="4"/>
+    <path stroke="#1b151a" stroke-width="5" d="M35 41Q64 9 93 41Q64 73 35 41Z"/>
+  </g>
+  <circle cx="64" cy="41" r="13.5" fill="#ffda21"/>
+  <circle cx="64" cy="41" r="7.5" fill="#1b151a"/>
+  <circle cx="68" cy="37" r="3" fill="#fff2da"/>
+  <path fill="#a0f6df" d="M40 78l14-7h20l14 7-24 12Z"/>
+  <path fill="#1da1a1" d="M38 83l23.5 12v24L38 107Z"/>
+  <path fill="#39dfcb" d="M90 83 66.5 95v24L90 107Z"/>
+</svg>
