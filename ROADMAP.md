@@ -107,7 +107,7 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 `bk deliver` freezes the editable scene and dependencies and reopens the exported GLB and STL. Choose a [profile](docs/delivery.md) for game, mobile, web, film, print or product checks. Only the explicit print profile screens sampled wall thickness. The default dual export does not certify printability.
 
-**Acceptance:** Produce web and print copies of one asset without altering the source. Reopen each output and report measured budgets, missing dependencies, format losses and failed checks. Compare two materials under identical lighting.
+**Verified on Linux x64 with Baku 0.7.5:** [The surfaces workflow](tests/surfaces.py) exported and reopened web and print copies of the same bracket without changing the source or its history. Two materials differed at 6,820 of 25,600 pixels under identical lighting. Missing textures and over-budget images blocked publication. Web delivery reported lost subsurface shading, and product delivery rejected that loss.
 
 ## Phase 4: Rigging, animation and physics
 

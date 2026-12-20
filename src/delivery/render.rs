@@ -890,6 +890,13 @@ fn validate_png(
     Ok(())
 }
 
+fn valid_mask_changes(mask: u64, changed: u64, significant: u64) -> bool {
+    changed <= mask
+        && changed >= mask.div_ceil(2)
+        && significant <= changed
+        && significant >= (mask / 4).max(64)
+}
+
 fn compute_binding(
     staging: &Path,
     returned_evidence: &Value,
@@ -2009,18 +2016,12 @@ fn compute_binding(
     ] {
         boolean(a_vs_b, key, true, MATERIAL, "material_a_vs_b")?;
     }
-    let inside_changed = uint(
+    let reported_significant = uint(
         a_vs_b,
         "inside_target_mask_significant",
         MATERIAL,
         "material_a_vs_b",
     )?;
-    if inside_changed < expected_minimum || inside_changed.saturating_mul(2) < mask_pixels {
-        return Err(err(
-            MATERIAL,
-            "Material A/B target changes do not meet the half-mask and significant pixel thresholds",
-        ));
-    }
     let thresholds = child(a_vs_b, "thresholds", MATERIAL, "material_a_vs_b")?;
     if !close(
         number(
@@ -2093,9 +2094,18 @@ fn compute_binding(
         MATERIAL,
         "material_a_vs_b.comparison",
     )?;
-    if inside_mask_changed != inside_changed
-        || inside_mask_changed.saturating_mul(2) < mask_pixels
-        || inside_mask_significant < expected_minimum
+    if inside_mask_significant != reported_significant
+        || !valid_mask_changes(mask_pixels, inside_mask_changed, inside_mask_significant)
+        || !close(
+            number(
+                a_vs_b,
+                "inside_target_mask_fraction",
+                MATERIAL,
+                "material_a_vs_b",
+            )?,
+            inside_mask_changed as f64 / mask_pixels as f64,
+            1e-12,
+        )
         || mean_delta < 2.0
         || uint(
             avb_cmp,
@@ -3907,8 +3917,7 @@ pub(super) fn validate_render_output(
         MATERIAL,
         "material_comparison",
     )?;
-    if inside_changed.saturating_mul(2) < mask_pixels
-        || inside_significant < minimum_changed
+    if !valid_mask_changes(mask_pixels, inside_changed, inside_significant)
         || mean_delta < 2.0
         || color_distance < 20.0
         || !close(color_distance, expected_distance, 1e-5)
@@ -4006,6 +4015,16 @@ pub(super) fn validate_render_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_and_significant_mask_pixels_have_independent_thresholds() {
+        assert!(valid_mask_changes(187_096, 187_096, 187_078));
+        assert!(valid_mask_changes(401, 201, 100));
+        assert!(!valid_mask_changes(401, 200, 100));
+        assert!(!valid_mask_changes(401, 201, 99));
+        assert!(!valid_mask_changes(401, 201, 202));
+        assert!(!valid_mask_changes(401, 402, 101));
+    }
 
     fn real_camera() -> ([f64; 16], [f64; 3], [f64; 3]) {
         let location = [
