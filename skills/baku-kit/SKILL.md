@@ -1,11 +1,11 @@
 ---
 name: baku-kit
-description: "Builds, edits, patterns, compares, previews, exports, and generates scripts for editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for chairs, parametric geometry, radial/path/scatter arrays, part operations and library components, mesh selection and editing, picking, GLB import/export, recipe code generation, trusted script runs, or live viewer review from a shell."
+description: "Builds, edits, materials, unwraps, validates, renders, delivers, bakes, and optimizes editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for chairs, parametric geometry, radial/path/scatter arrays, part operations and library components, mesh selection/editing, picking, GLB import/export, PBR materials and procedural effects, UV seams/unwrap/pack/report, validation, recipe code generation, trusted script runs, studio renders, delivery packages, base-color/normal/AO bakes, LOD/collision optimization, asset copies, or live viewer review from a shell."
 ---
 
 # Baku Kit
 
-Use `bk` from a shell to build and refine editable 3D assets. You plan the work, judge previews and decide what to change. Run `bk --help` and `bk <command> --help` first; the installed CLI is the source of truth. Focused contracts live in `docs/modeling.md`, `docs/codegen.md`, `docs/mesh.md`, `docs/parts.md`, `docs/pattern.md`, and `docs/picking.md`.
+Use `bk` from a shell to build and refine editable 3D assets. You plan the work, judge previews and decide what to change. Run `bk --help` and `bk <command> --help` first; the installed CLI is the source of truth. Task contracts live in `docs/modeling.md`, `docs/geometry.md`, `docs/pattern.md`, `docs/parts.md`, `docs/mesh.md`, `docs/picking.md`, `docs/material.md`, `docs/uv.md`, `docs/validation.md`, `docs/codegen.md`, `docs/render.md`, `docs/studio.md`, `docs/delivery.md`, `docs/basecolor.md`, `docs/normal.md`, `docs/ao.md`, and `docs/optimize.md`.
 
 ## Start from the brief
 
@@ -31,12 +31,22 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 - On GPU-less Linux, `bk edit remesh` needs `libvulkan1` and `mesa-vulkan-drivers` for Mesa software Vulkan.
 - `bk picking preview|pick|box|selection` is read-only and binds picks to the latest successful preview state per session. Re-run `preview` after camera, geometry, branch, undo or recovery changes; stale states fail with `STALE_PICK`, and section previews are not pickable.
 
-## History, codegen, and trusted runs
+## Materials, UVs, and validation
 
-- `bk history` reports the branch, head, sequence, pending requests and ancestry. `bk undo`, `bk branch`, `bk switch` move between revisions and branches; pass `--expect-sequence N` to reject stale writes.
-- `bk codegen VARIANT --out PATH [--force]` resolves committed history read-only. It emits only supported recorded operations; native gaps take precedence over the whitelist, imports and unsupported kinds are omitted with taint, and unproven labels are skipped. A pure-import or empty history writes no file. `--out` must be a new or regular `.js` file, final symlinks fail even with `--force`, and existing files need `--force`. Hand edits are never reverse-synchronized.
-- `bk run FILE [--set name=value]...` executes an existing regular script outside those internal paths, with the file directory as root and one-run params overrides. Success records a non-replayable `script` revision; a thrown script rolls back and publishes none; uncertain writes leave a pending request. Generated scripts enforce parameter kinds and units; handwritten scripts are arbitrary trusted code with no parameter contract.
-- `bk script` and direct `ba` calls bypass history. After out-of-band changes run `bk inspect` and `bk sync`; change detection is not exhaustive, so do not rely on `UNTRACKED_CHANGES` alone.
+- `bk material create|update|assign|inspect PART [OPTIONS]` manages PBR slots, face scopes, textures, presets and procedural effects; `inspect` is read-only. `create` and `update` need an explicit existing slot and exact face scope (`faces`), and collisions with names/IDs fail before writing. Structural updates on hand-edited or unverified graphs reject with `BINDING_CONFLICT`; resetting with a preset replaces the graph, and procedural patterns/effects may not survive GLB export. This command does not bake textures.
+- `bk uv seams|unwrap|pack|report PART [OPTIONS]` marks seams, unwraps, packs or reports UVs. `report` is read-only; authoring operations publish revisions through the normal history transaction. Omit the options object for defaults, pack with a pixel margin after unwrapping, and check the report for overlaps/density. `bk uv` never bakes images.
+- `bk validate [CHECK] [OPTIONS]` is read-only scene validation or `preview_repair`. `ok: true` only means the command ran; read `data.passed` and individual checks. Wall thickness is deterministic sampled screening, not a continuous proof. `preview_repair` never changes the live scene.
+
+## Studio renders
+
+- `bk studio FILE.glb --out DIR --mode review|final` reopens the GLB in an isolated CPU Cycles session, writes `<out>/<mode>/renders/*.png` and `<out>/<mode>/render.json`, and refuses an existing mode path. Review defaults to `512` px / 8 samples (bounds up to 1024 px / 16 samples); final defaults to `1024` px / 32 samples and enforces a minimum `1024` px / 16 samples. Use `--views`, `--turntable N`, `--lens`, `--dof-fstop`/`--focus`, `--lighting three_point|studio`, `--hdri PATH` and `--transparent-background`. General renders allow transparent materials; the fixed product delivery capture uses its separate single-target opaque-only rig (`docs/studio.md`).
+
+## Delivery, baking, and optimization
+
+- `bk deliver OUT [--profile mobile|web|game|print|film|product] [--branch NAME | --revision REV] [--expect-sequence N]` freezes the live session or a committed snapshot and publishes a new package directory only after all internal checks pass. Omitting `--profile` builds the default dual GLB + STL package (includes print single-shell rules); explicit profiles narrow artifacts and checks. Existing output paths and protected overlaps fail; `--check-report` is rejected and external pass reports are never accepted. Print wall checks are sampled, game derives LOD1 and an independent collision GLB and blocks on `NO_REDUCTION`, product requires one visible opaque mesh, and film publishes only the editable freeze. Report the returned profile, checks, losses and unmeasured/skipped items.
+- `bk bake OUT --params JSON|@FILE|- [--branch NAME | --revision REV] [--expect-sequence N]` runs `op: "basecolor"`, `"normal"` or `"ao"` and publishes `freeze/`, `<op>.png` and `bake.json` to a new directory. Params match the direct script contract except `output` is forbidden. Bake targets must be static meshes without modifiers or shape keys; AO and normal require flat-shaded meshes, and normal also requires a flat-shaded source. Base color bakes a Principled Base Color constant or direct explicit-UV image texture; normal is high-to-low projection requiring `source_part`, `cage_extrusion` and `max_ray_distance` in metres (`green_channel` `pos_y`/`neg_y`, `projection_engine` `bvh`/`naive`); AO is self-occlusion only requiring `distance` in metres, `samples` and `seed` with no `source_part`. Output PNGs are CPU Cycles; inspect `bake.json` and the returned checks rather than assuming success from exit 0 alone.
+- `bk asset-copy PARENT --out NEW --params JSON|@FILE|-` makes an independent verified copy from an embedded, self-contained, extension-free GLB and never modifies the parent. `kind` is `repack_png` or `merge_materials` for `.glb` outputs, or `convert_basis` for a geometry-only `.json` artifact. Do not send `action`, `parent`, `artifact` or `out` in params. `merge_materials` requires `closed_asset: true` and explicit `merge_groups` of original material indices and only merges anonymous, equal records; `repack_png` accepts optional `targets` and replaces only supported 8-bit non-interlaced PNGs when they strictly shrink; `convert_basis` uses signed `left`/`up`/`front` axes (not `right`) plus `unit` or `meters_per_unit` and rejects reflections. A skipped operation publishes nothing.
+- Game optimization is built into `bk deliver --profile game`; standalone `scripts/optimize.js` `derive`/`verify` actions are diagnostics on disposable `.blend` copies. Collision output is a simplified static triangle-mesh candidate, not a solid, watertight, convex or rigid-body proxy. First-sample optimizer and asset-copy limits are in `docs/optimize.md`.
 
 ## Preview, review, and export
 
@@ -44,6 +54,13 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 - `bk viewer --port 7400` serves the loopback viewer; forward the port in a sandbox. Refresh follows published edits. If an edit committed but preview failed, use `bk viewer --refresh` instead of repeating the edit.
 - `bk render --path PATH` needs a scene camera and uses CPU Cycles by default. For background jobs, check `bk job status|wait`; an accepted job is not complete and jobs do not survive session shutdown.
 - `bk export PATH` exports only the active scene's static `MESH` and non-instanced `EMPTY` hierarchy in metres; unsupported object types fail before output. Reopen or reimport to verify dimensions, identity and lost materials.
+
+## History, codegen, and trusted runs
+
+- `bk history` reports the branch, head, sequence, pending requests and ancestry. `bk undo`, `bk branch`, `bk switch` move between revisions and branches; pass `--expect-sequence N` to reject stale writes.
+- `bk codegen VARIANT --out PATH [--force]` resolves committed history read-only. It emits only supported recorded operations; native gaps take precedence over the whitelist, imports and unsupported kinds are omitted with taint, and unproven labels are skipped. A pure-import or empty history writes no file. `--out` must be a new or regular `.js` file, final symlinks fail even with `--force`, and existing files need `--force`. Hand edits are never reverse-synchronized.
+- `bk run FILE [--set name=value]...` executes an existing regular script outside those internal paths, with the file directory as root and one-run params overrides. Success records a non-replayable `script` revision; a thrown script rolls back and publishes none; uncertain writes leave a pending request. Generated scripts enforce parameter kinds and units; handwritten scripts are arbitrary trusted code with no parameter contract.
+- `bk script` and direct `ba` calls bypass history. After out-of-band changes run `bk inspect` and `bk sync`; change detection is not exhaustive, so do not rely on `UNTRACKED_CHANGES` alone.
 
 ## Example
 
@@ -58,4 +75,7 @@ bk --session chair edit transform baku-kit/chair/v1/object/seat.cushion '{"trans
 bk --session chair inspect
 bk --session chair history
 bk --session chair export chair.glb
+bk studio chair.glb --out shots --views front,isometric
+bk --session chair deliver delivery-web --profile web
+bk --session chair session close
 ```
