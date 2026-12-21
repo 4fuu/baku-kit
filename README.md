@@ -93,3 +93,7 @@ bk asset-copy source.glb --out "$BK_PKG/smaller.glb" \
 - [docs/optimize.md](docs/optimize.md): game LOD/collision optimization and independent asset copies.
 - [skills/baku-kit/SKILL.md](skills/baku-kit/SKILL.md): shell-agent workflow.
 - [ROADMAP.md](ROADMAP.md): phase acceptance criteria.
+
+## License
+
+Baku Kit is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Bundled third-party code and fonts retain their [original licenses](viewer/licenses/).
