@@ -154,8 +154,10 @@ When a reference video is available, use it as a visual guide for hand-keyed ani
 
 ### 4G: Physics and simulation caches
 
-- [ ] Test rigid and soft bodies against a collider under gravity. Pin and seam cloth, add wind and bake the result. Change the collider and verify that the old cache is rejected. Rebake, reopen and replay the cloth frame by frame.
-- [ ] Detect unbaked simulations before GPU rendering and offer a supported bake or CPU path. Verify that a stale cache cannot silently produce a final render.
+- [x] Test rigid and soft bodies against a collider under gravity. Pin and seam cloth, add wind and bake the result. Change the collider and verify that the old cache is rejected. Rebake, reopen and replay the cloth frame by frame.
+- [x] Detect unbaked simulations before GPU rendering and offer a supported bake or CPU path. Verify that a stale cache cannot silently produce a final render.
+
+**Verified on Linux x64 with Baku 0.7.5:** [Rigid, soft-body and cloth caches](tests/physics.py) replayed all 24 frames after reopening with no measured drift. The pins held as the seam closed from 24 cm to under 0.05 mm. Changing the collider, wind cutoff or cloth time scale invalidated the bake. The [output checks](tests/render_deliver_gates.py) blocked stale renders and packages and preserved existing files. CPU Cycles rendered after rebaking; GPU requests exercised the gate without GPU hardware.
 
 ### 4H: Animation delivery and replay
 
