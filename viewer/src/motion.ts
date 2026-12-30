@@ -26,22 +26,31 @@ function motionTimeline({ scene, animations, parser }: GLTF): Timeline {
     throw new Error('Expected one Motion animation with all channels intact.');
   }
   const duration = (frames - 1) / fps;
-  const seen = new Set<string>();
+  const controllers = new Map<number, string>();
+  for (const root of scene.children) {
+    const index = parser.associations.get(root)?.nodes;
+    if (index === undefined) continue;
+    const node = parser.json.nodes[index];
+    const id = node.extras?.bk_id;
+    if (node.mesh === undefined && node.children?.length && typeof id === 'string' && id.startsWith('baku-kit/motion/v1/')) {
+      controllers.set(index, node.name ?? id);
+    }
+  }
   for (const [i, track] of clip.tracks.entries()) {
     const { times, values, name } = track;
     const { node, path } = channels[i].target;
     const target = PropertyBinding.findNode(scene, PropertyBinding.parseTrackName(name).nodeName);
     const width = path === 'rotation' ? 4 : path === 'translation' ? 3 : 0;
-    if (!(target instanceof Object3D) || !Number.isInteger(node) || parser.associations.get(target)?.nodes !== node || seen.has(name) ||
+    if (!(target instanceof Object3D) || parser.associations.get(target)?.nodes !== node || !controllers.delete(node) ||
         !width || values.length !== width * times.length || !values.every(Number.isFinite)) {
       throw new Error(`Invalid or unbound Motion track: ${name}`);
     }
-    seen.add(name);
     if (times.length < 2 || times[0] !== 0 || Math.abs(times[times.length - 1]! - duration) > duration * 1e-6 ||
         !times.every((t, j) => Number.isFinite(t) && (!j || t > times[j - 1]!))) {
       throw new Error(`Motion track ${name} must span 0 to ${duration.toFixed(3)} seconds.`);
     }
   }
+  if (controllers.size) throw new Error(`Missing Motion track: ${[...controllers.values()].join(', ')}`);
   return Timeline.create(scene, clip)!;
 }
 
