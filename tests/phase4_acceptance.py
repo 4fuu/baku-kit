@@ -1,412 +1,301 @@
-"""Phase 4 whole-phase acceptance workflow on pinned Baku 0.7.5 and Chromium.
+"""Phase 4: compare two speeds of one Walk, replay cloth, reimport and gate delivery.
 
-Implements ROADMAP.md's Phase 4 acceptance as one connected end-to-end workflow:
-  "Compare two walks at different speeds, replay baked cloth after reopening the scene
-   and reimport the exported character clip. Check duration, frame rate, skeleton and
-   sampled poses against the source. A missing track or stale simulation must block delivery."
-
-Steps in one connected pipeline (sharing real GLB and .blend artifacts between stages):
-  1. Build a single character scene with Walk and Wave clips, facial/gaze keyframes
-     (4E), a constrained hand bone, and a pinned+sewn wind-driven cloth simulation (4G).
-  2. Derive two walks at different speeds (fast: 1.0 s, slow: 2.0 s at 24 fps) via 4F
-     retiming and export them as character GLBs. Compare with 4B:
-       - offline clip reports in both elapsed and normalized modes (verify progress clocks
-         and non-trivial rendered images/videos);
-       - real Viewer dual-clip mode in headless Chromium (verify 1s elapsed 100%/50%,
-         normalized 50% showing 0.5s vs 1.0s, playback and step).
-     Also measure foot sliding with 4F `foot_slide` on both walks.
-  3. Bake the cloth on the fast scene, record every frame's replay, save `.blend`, close
-     the session and reopen in a fresh session; verify `verify` is valid and every frame's
-     replayed vertices match.
-  4. Export the character clip GLB from the reopened scene and reimport into a fresh scene,
-     save/close/reopen it, and check duration, frame rate, skeleton and per-frame sampled
-     poses (bones, skinned vertices, shape keys and gaze) against the source.
-  5. Negative gates inside the same workflow (must block delivery and never overwrite or
-     publish bad deliverables):
-       - Stale simulation (move collider after baking) blocks `bk render` (CPU and GPU
-         device) and `bk deliver` with STALE_SIMULATION_CACHE and preserves an existing
-         good PNG hash and non-existent package path. Rebaking recovers delivery/render.
-       - Missing track (removing a referenced clip action in the scene; and a separate
-         tampered GLB missing a declared track) blocks `bk export`, `bk deliver` and
-         `bk import` and never publishes a bad package or overwrites a good GLB.
+Requires Baku 0.7.5, npm ci --prefix viewer, Chromium (CHROME), FFmpeg and ImageMagick.
 """
 
+from copy import deepcopy
 import json
 import math
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
-import sys
-import tempfile
 from tempfile import TemporaryDirectory
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "tests"))
-
-from character_glb import (  # noqa: E402
-    FIXTURE,
-    SOURCE_SAMPLE_JS,
-    max_pose_errors,
-    script_query,
-    srun,
-    write_glb_with_doc,
-)
-from glb_oracle import load_glb  # noqa: E402
-from physics import FLOOR, SHEET, STALE, sim  # noqa: E402
-
-ENV = dict(os.environ)
+from character_glb import (FIXTURE, REPO, SOURCE_SAMPLE_JS, max_pose_errors, script_query,
+                           srun, write_glb_with_doc)
+from clips_edit import check_contact, clip, excursion, rejects
+from glb_oracle import ClipSampler, load_glb
+from physics import STALE, sim
+from render_deliver_gates import (add_camera, add_cloth, deliver, package_hashes, png_hash,
+                                  remove_camera, render, scene)
 
 
-def run_cmd(args, error=None):
-    proc = subprocess.run(args, capture_output=True, text=True, env=os.environ)
-    if error is None:
-        assert proc.returncode == 0, f"{args} failed ({proc.returncode}): {proc.stdout[-1500:]} {proc.stderr[-1500:]}"
-        return json.loads(proc.stdout) if proc.stdout.strip() else {}
-    assert proc.returncode != 0, f"{args} unexpectedly succeeded: {proc.stdout[-500:]}"
-    data = json.loads(proc.stdout)
-    assert data["error"]["code"] == error, (args, data["error"])
-    return data
+def check_slide(report, samples):
+    assert report['clip'] == 'Walk' and report['frames'] == len(samples) and report['fps'] == 24
+    assert report['point'] == 'tail' and report['ground_z'] is None
+    assert report['height_threshold'] == .03 and report['vel_threshold'] == .15
+    assert report['min_contact_frames'] == 2 and report['threshold_m'] == .05
+    assert set(report['feet']) == {'foot.L', 'foot.R'}
+    distances = []
+    for name, foot in report['feet'].items():
+        points = [s['bones'][name]['tail'] for s in samples]
+        assert abs(foot['ground_z'] - min(p[2] for p in points)) < 1e-5
+        assert len(foot['frames_data']) == len(samples)
+        for i, row in enumerate(foot['frames_data']):
+            assert row['frame'] == i + 1 and math.isclose(row['time'], i / 24)
+        check_contact(foot, points)
+        assert foot['intervals'], name
+        offsets = []
+        for interval in foot['intervals']:
+            span = points[interval['start_frame'] - 1:interval['end_frame']]
+            assert interval['frames_count'] == len(span) >= 2
+            offsets.append(excursion(span))
+        assert abs(foot['slide_distance_m'] - max(offsets)) < 1e-5, (name, offsets)
+        distances.append(max(offsets))
+    assert report['no_contact_intervals'] is False
+    assert abs(report['max_slide_m'] - max(distances)) < 1e-5, distances
+    assert report['passed'] is (max(distances) <= .05)
+    assert max(distances) > .05, 'The synthetic walk should expose sliding, not pass foot lock'
 
 
-def bk_cli(session, *args, error=None):
-    return run_cmd([os.environ.get("BK", "bk"), "--json", "--session", session, *args], error=error)
+def check_tracks(doc, frames):
+    extras = doc['scenes'][doc['scene']]['extras']
+    assert extras['bk_clip_kind'] == 'character' and extras['bk_active_clip'] == 'Walk'
+    assert extras['bk_fps'] == 24 and extras['bk_frames'] == frames
+    meta, = extras['bk_clips']
+    animation, = doc['animations']
+    assert animation['name'] == meta['name'] == 'Walk'
+    assert meta['frames'] == frames and meta['fps'] == 24
+    declared = {(t['node'], t['path']) for t in meta['expected_tracks']}
+    assert {('shin.L', 'rotation'), ('SynthBody', 'weights'), ('GazeTarget', 'translation'),
+            ('SynthRig', 'translation')} <= declared, declared
+    actual = {(doc['nodes'][c['target']['node']]['name'], c['target']['path']) for c in animation['channels']}
+    assert declared <= actual, declared - actual
 
 
-def build_rich_scene(session):
-    srun(session, "session", "reset")
-    srun(session, "run", str(FIXTURE))
-    # Add expressive facial and gaze keyframes via 4E keyframe commands on Walk.
-    srun(session, "keyframe", "gaze_mouth", json.dumps({
-        "clip": "Walk",
-        "gaze": {"keys": [[1, [-0.14, -0.8, 1.55]], [13, [0.14, -0.8, 1.55]], [25, [-0.14, -0.8, 1.55]]]},
-        "mouth": {"shape_key": "MouthOpen", "keys": [[1, 0.05], [13, 0.6], [25, 0.05]]},
-    }))
-    # Add pinned + sewn + wind cloth simulation objects (plus floor collider).
-    # Remove the camera/light included in SHEET so GLB export stays pure model/armature data.
-    script_query(session, FLOOR + SHEET.replace("return true;", "for (const o of Array.from(C.scene.objects)) if (o.type === 'CAMERA' || o.type === 'LIGHT') D.objects.remove(o, { do_unlink: true }); return true;"))
-    sim(session, "setup", colliders=[dict(object="Floor")],
-        cloth=dict(object="Sheet", pin_vertices=[0, 29], quality=5, gravity_factor=1,
-                   sewing=dict(enabled=True, force_max=50), collision=dict(use_collision=True)),
-        wind=dict(strength=40, direction=[1, 0, 0], location=[-1, 0, 1]))
+def sample_walk(session, path, frames):
+    samples = script_query(session, SOURCE_SAMPLE_JS)
+    assert (samples['fps'], samples['frameStart'], samples['frameEnd']) == (24, 1, frames)
+    assert list(samples['clips']) == ['Walk']
+    walk = samples['clips']['Walk']
+    assert [f['frame'] for f in walk] == list(range(1, frames + 1))
+    for f, mouth, x in [(walk[0], .05, -.14), (walk[frames // 2], .6, .14), (walk[-1], .05, -.14)]:
+        assert abs(f['sk']['MouthOpen'] - mouth) < 1e-5
+        assert math.dist(f['gazeWorld'], [x, -.8, 1.55]) < 1e-5
+    report = clip('foot_slide', session)
+    check_slide(report, walk)
+    rejects(check_slide, dict(report, passed=True), walk)
+    rejects(check_slide, dict(report, max_slide_m=0), walk)
+    bad = deepcopy(report)
+    bad['feet']['foot.L']['intervals'][0]['start_frame'] += 1
+    rejects(check_slide, bad, walk)
+    print(path.name, 'max slide (m)', report['max_slide_m'], 'passed', report['passed'])
+    srun(session, 'export', path)
+    doc, binary = load_glb(path)
+    check_tracks(doc, frames)
+    return samples, ClipSampler(doc, binary, clip_name='Walk')
 
 
-def keep_only_walk(session, target_frames, target_name="WalkFast"):
-    """Retime Walk to target_frames via 4F curves retime and make it the single exported clip."""
-    factor = (target_frames - 1) / 24.0
-    # Use 4F retime on Walk (affects Walk's actions), then trim registry to the active walk so
-    # the exported single clip is unambiguous for 4B comparison.
-    srun(session, "clip", "curves", json.dumps({
-        "clip": "Walk",
-        "ops": [{"op": "retime", "target_frames": target_frames}],
-    }))
-    script_query(session, f'''
-const clips = JSON.parse(C.scene["bk_clips"]);
-const walk = clips.find(c => c.name === "Walk") || clips[0];
-walk.name = {json.dumps(target_name)};
-walk.frames = {target_frames};
-C.scene["bk_clips"] = JSON.stringify([walk]);
-C.scene["bk_active_clip"] = walk.name;
-C.scene["bk_frames"] = {target_frames};
-C.scene["bk_fps"] = 24;
-C.scene.frame_start = 1;
-C.scene.frame_end = {target_frames};
-C.scene.render.fps = 24;
-C.scene.render.fps_base = 1;
-C.scene.frame_set(1);
-C.view_layer.update();
-return true;
-''')
+def check_report(data, mode, fast, slow):
+    assert (data['mode'], data['part'], data['pivot']) == (mode, 'foot.L', 'hips')
+    assert len(data['samples']) == 61
+    for side, duration, sampler in [('left', 1, fast), ('right', 2, slow)]:
+        assert data[side] == dict(fps=24, frames=24 * duration + 1, duration=duration)
+        for i, sample in enumerate(data['samples']):
+            assert math.isclose(sample['time'], i / 30)
+            pose = sample[side]
+            t = min(i / 30, duration) if mode == 'elapsed' else duration * i / 60
+            assert math.isclose(pose['time'], t) and math.isclose(pose['progress'], t / duration), (i, side, pose)
+            nodes = sampler.node_positions(t)
+            assert math.dist(pose['center'], nodes['foot.L']) < 1e-5, (i, side, pose)
+            assert math.dist(pose['pivot'], nodes['hips']) < 1e-5, (i, side, pose)
+        assert abs(math.dist(data['samples'][0][side]['center'], data['samples'][-1][side]['center']) - .8) < 1e-5
 
 
-def assert_clean_baked_and_render_bypass_check():
-    # Pure-Python checker used below; self-test it on deliberately bad inputs first.
-    def assert_tracks_present(doc, clip_name, expected):
-        anim = next((a for a in doc.get("animations", []) if a.get("name") == clip_name), None)
-        assert anim is not None, f"Missing animation {clip_name}"
-        keys = {(doc["nodes"][c["target"]["node"]]["name"], c["target"]["path"]) for c in anim["channels"]}
-        for e in expected:
-            assert (e["node"], e["path"]) in keys, f"Missing track {e['node']}.{e['path']}"
+def compare(root, fast, slow):
+    for i in range(25):
+        a, b = fast.node_positions(i / 24), slow.node_positions(2 * i / 24)
+        for name in ('hips', 'foot.L', 'foot.R', 'GazeTarget'):
+            assert math.dist(a[name], b[name]) < 1e-5, (i, name)
+    for mode in ('elapsed', 'normalized'):
+        out = root / mode
+        subprocess.run(['node', REPO / 'viewer/scripts/clip-report.mjs', root / 'fast.glb', root / 'slow.glb',
+                        out, '--part', 'foot.L', '--pivot', 'hips', '--mode', mode], check=True, timeout=180)
+        data = json.loads((out / 'report.json').read_text())
+        check_report(data, mode, fast, slow)
+        data['samples'][30]['left']['progress'] = .75
+        rejects(check_report, data, mode, fast, slow)
+        for name in ('poses.png', 'trajectories.png'):
+            colors = subprocess.check_output(['identify', '-format', '%k', out / name])
+            assert int(colors) > 1, name
+        video = out / 'comparison.mp4'
+        stream = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-show_streams', '-of', 'json', video]))['streams'][0]
+        assert stream['avg_frame_rate'] == '30/1' and stream['nb_frames'] == '61'
+        pixels = subprocess.check_output(['ffmpeg', '-v', 'error', '-xerror', '-i', video,
+                                          '-vf', 'scale=300:125', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+        assert len(pixels) == 61 * 300 * 125
+        # Compare both moving panels above the progress bars and captions.
+        for x in (0, 151):
+            changed = sum(abs(pixels[i] - pixels[i + 15 * 300 * 125]) > 25
+                          for y in range(104) for i in range(300 * y + x, 300 * y + x + 149))
+            assert changed > 200, (mode, x, changed)
+        print(mode, '61 report samples matched GLB foot and hip positions')
+    subprocess.run(['node', REPO / 'tests/viewer_pair_check.mjs', REPO / 'viewer/dist/index.html',
+                    root / 'fast.glb', root / 'slow.glb', root / 'viewer'], check=True, timeout=90)
 
-    return assert_tracks_present
+
+def cloth_frames(session):
+    verify = sim(session, 'verify')
+    assert verify['valid'] and not verify['issues'], verify
+    sheet, = verify['simulations']
+    assert sheet['object'] == 'Sheet' and sheet['baked'] and sheet['is_baked'], sheet
+    assert sheet['fingerprint'] == sheet['cached_fingerprint'], sheet
+    replay = sim(session, 'replay', objects=['Sheet'])
+    assert replay['point_cache']['Sheet']['is_baked']
+    assert [f['frame'] for f in replay['frames']] == list(range(1, 26))
+    frames = [f['objects']['Sheet']['vertices'] for f in replay['frames']]
+    assert all(len(vs) == 50 for vs in frames)
+    assert all(len(v) == 3 and all(map(math.isfinite, v)) for vs in frames for v in vs)
+    assert max(math.dist(a, b) for a, b in zip(frames[0], frames[-1])) > .01
+    return frames
+
+
+def check_reimport(source, imported):
+    assert (imported['fps'], imported['frameStart'], imported['frameEnd']) == (24, 1, 25)
+    assert imported['clips'].keys() == source['clips'].keys()
+    bones = source['bonesMeta']
+    assert len(bones) == 20 and imported['bonesMeta'].keys() == bones.keys()
+    for name, bone in bones.items():
+        got = imported['bonesMeta'][name]
+        assert got['parent'] == bone['parent'] and abs(got['length'] - bone['length']) < 1e-4, name
+        for endpoint in ('head', 'tail'):
+            assert math.dist(got[endpoint], bone[endpoint]) < 1e-4, name
+    original, actual = source['clips']['Walk'], imported['clips']['Walk']
+    for frame in actual:
+        assert frame['gazeWorld'] is not None and frame['bones'].keys() == bones.keys()
+        assert frame['sk'].keys() == original[0]['sk'].keys() and frame['verts']
+    errors = max_pose_errors(original, actual)
+    # GLB splits vertices at seams. Check both directions to catch stray vertices too.
+    errors['vertex'] = max(errors['vertex'], max_pose_errors(actual, original)['vertex'])
+    assert max(errors.values()) < 1e-4, errors
+    print('Reimport: 1 s, 24 fps, 25 frames, 20 bones; max errors', errors)
+
+
+def check_missing_channel(root, path):
+    doc, binary = load_glb(path)
+    check_tracks(doc, 25)
+    channels = doc['animations'][0]['channels']
+    missing, = [c for c in channels if c['target']['path'] == 'rotation'
+                and doc['nodes'][c['target']['node']]['name'] == 'shin.L']
+    channels.remove(missing)
+    rejects(check_tracks, doc, 25)
+    tampered = root / 'missing.glb'
+    write_glb_with_doc(tampered, doc, binary)
+    with scene('acc_bad') as session:
+        before = srun(session, 'history')['data']['sequence']
+        error = srun(session, 'import', tampered, error='INVALID_CHARACTER_CLIP')['error']
+        assert 'Missing track: shin.L.rotation' in error['message'], error
+        assert srun(session, 'history')['data']['sequence'] == before
+        assert script_query(session, 'return C.scene.objects.length;') == 0
+    bad = subprocess.run(['node', REPO / 'tests/viewer_pair_check.mjs', REPO / 'viewer/dist/index.html',
+                          tampered, root / 'slow.glb', root / 'bad-viewer'], capture_output=True, text=True, timeout=90)
+    assert bad.returncode != 0 and 'Missing character track: shin.L.rotation' in bad.stderr, bad.stderr
+
+
+def check_delivery(session, root):
+    add_camera(session)
+    png = root / 'baked.png'
+    digest = render(session, png)
+    script_query(session, 'D.objects.get("Floor").location[2] += .4; C.view_layer.update(); return true;')
+    issue, = sim(session, 'verify')['issues']
+    assert issue['object'] == 'Sheet' and issue['code'] == STALE, issue
+    assert issue['expected_fingerprint'] != issue['cached_fingerprint'], issue
+    render(session, png, error=STALE)
+    render(session, root / 'gpu.png', 'GPU', STALE)
+    assert png_hash(png) == digest
+    remove_camera(session)
+    for profile in ('film', 'web'):
+        deliver(session, root / f'stale-{profile}', profile, STALE)
+
+    sim(session, 'bake')
+    cloth_frames(session)
+    add_camera(session)
+    render(session, root / 'rebaked.png')
+    remove_camera(session)
+    deliver(session, root / 'rebaked-film', 'film')
+    package = root / 'animation'
+    options = ['--sequence-frames', '2', '--width', '64', '--height', '64', '--samples', '1']
+    published = srun(session, 'anim-deliver', package, *options)['data']
+    assert published['published'] is True
+    check_tracks(load_glb(package / 'web/clips.glb')[0], 25)
+    saved = package_hashes(package)
+    dest = root / 'rebaked.glb'
+    srun(session, 'export', dest)
+    check_tracks(load_glb(dest)[0], 25)
+    original = dest.read_bytes()
+
+    # Keep the registry unchanged so each missing action is the only broken reference.
+    for action, kind in [('Walk.Body', 'bone'), ('Walk.Face', 'face')]:
+        script_query(session, f'D.actions.get("{action}").name = "Renamed"; return true;')
+        target = root / f'missing-{kind}'
+        error = srun(session, 'anim-deliver', target, *options, error='MISSING_ANIMATION_TRACK')['error']
+        assert f'Missing {kind} action for clip Walk' in error['message'], error
+        assert not os.path.lexists(target)
+        if kind == 'bone':
+            export = srun(session, 'export', dest, error='SCRIPT_ERROR')['error']
+            web = deliver(session, root / 'missing-web', 'web', 'SCRIPT_ERROR')
+            for failure in (export, web):
+                assert f'character action missing: {action}' in failure['message'], failure
+            assert dest.read_bytes() == original
+        srun(session, 'anim-deliver', package, *options, error='OUTPUT_EXISTS')
+        assert package_hashes(package) == saved
+        script_query(session, f'D.actions.get("Renamed").name = "{action}"; return true;')
+    print('Stale cache and missing actions blocked publication; rebake restored CPU, film and animation delivery')
 
 
 def run():
-    assert_tracks_present = assert_clean_baked_and_render_bypass_check()
-    # Self-test oracle checkers on known-bad data before trusting them.
-    try:
-        assert_tracks_present({"animations": [], "nodes": []}, "Missing", [{"node": "x", "path": "rotation"}])
-        raise SystemExit("Oracle self-test failed: empty animation accepted")
-    except AssertionError:
-        pass
+    if not os.getenv('CHROME'):
+        browser = next(Path.home().glob('.agent-browser/browsers/*/chrome'), None)
+        os.environ['CHROME'] = str(browser or shutil.which('google-chrome') or 'chromium')
+    with TemporaryDirectory(prefix='bk-p4-') as temp:
+        root = Path(temp)
+        os.environ.update(BK_HOME=str(root / 'home'), BAKU_GPU='0')
+        sources = root / 'sources'
+        sources.mkdir()
+        with scene('acc_fast') as session:
+            srun(session, 'run', FIXTURE)
+            srun(session, 'keyframe', 'gaze_mouth', json.dumps({
+                'clip': 'Walk',
+                'gaze': {'keys': [[1, [-.14, -.8, 1.55]], [13, [.14, -.8, 1.55]], [25, [-.14, -.8, 1.55]]]},
+                'mouth': {'shape_key': 'MouthOpen', 'keys': [[1, .05], [13, .6], [25, .05]]},
+            }))
+            script_query(session, '''
+                const clips = JSON.parse(C.scene['bk_clips']);
+                C.scene['bk_clips'] = JSON.stringify(clips.filter(c => c.name === 'Walk'));
+                return true;
+            ''')
+            source, fast = sample_walk(session, root / 'fast.glb', 25)
+            srun(session, 'session', 'save', sources / 'walk.blend')
+            add_cloth(session, 25)
+            sim(session, 'bake')
+            before = cloth_frames(session)
+            srun(session, 'session', 'save', sources / 'baked.blend')
 
-    with TemporaryDirectory(prefix="bk-p4-acc-home-") as bk_home:
-        out_root = Path(tempfile.mkdtemp(prefix="bk-p4-acc-out-"))
-        deliver_root = Path(tempfile.mkdtemp(prefix="bk-p4-acc-pkg-"))
-        os.environ.update(BK_HOME=bk_home, BAKU_GPU="0", PYTHONDONTWRITEBYTECODE="1")
-        chrome = os.environ.get("CHROME")
-        if not chrome:
-            matches = sorted(Path.home().glob(".agent-browser/browsers/*/chrome"))
-            if matches:
-                chrome = str(matches[0])
-            else:
-                chrome = shutil.which("google-chrome") or shutil.which("chromium") or "chromium"
-        os.environ["CHROME"] = chrome
+        with scene('acc_slow', sources / 'walk.blend') as session:
+            retimed = clip('curves', session, ops=[dict(op='retime', target_frames=49)])
+            assert retimed['duration'] == 2
+            _, slow = sample_walk(session, root / 'slow.glb', 49)
+        compare(root, fast, slow)
 
-        sessions = ["acc_fast", "acc_slow", "acc_reopen", "acc_imp", "acc_neg"]
-        try:
-            # ---- Stage 1: Build both speed variants in isolated named sessions. ----
-            build_rich_scene("acc_fast")
-            build_rich_scene("acc_slow")
-            keep_only_walk("acc_fast", 25, "WalkFast")
-            keep_only_walk("acc_slow", 49, "WalkSlow")
+        path = root / 'character.glb'
+        with scene('acc_reopen', sources / 'baked.blend') as session:
+            after = cloth_frames(session)
+            error = max(math.dist(a, b) for old, new in zip(before, after) for a, b in zip(old, new))
+            assert error < 1e-5, error
+            print('Cloth reopen: 25 frames x 50 vertices, max error (m)', error)
+            srun(session, 'export', path)
+            check_delivery(session, root)
 
-            fast_glb = out_root / "walk_fast_1s.glb"
-            slow_glb = out_root / "walk_slow_2s.glb"
-            srun("acc_fast", "export", fast_glb)
-            srun("acc_slow", "export", slow_glb)
-
-            # Foot sliding metric on both walks using 4F foot_slide.
-            fs_fast = srun("acc_fast", "clip", "foot_slide", json.dumps({
-                "clip": "WalkFast", "ground_z": 0.0, "height_threshold": 0.06, "vel_threshold": 0.25,
-            }))["data"]
-            fs_slow = srun("acc_slow", "clip", "foot_slide", json.dumps({
-                "clip": "WalkSlow", "ground_z": 0.0, "height_threshold": 0.06, "vel_threshold": 0.25,
-            }))["data"]
-            for label, fs in (("fast", fs_fast), ("slow", fs_slow)):
-                payload = fs.get("feet") and fs or fs.get("result", fs)
-                assert "max_slide_m" in payload, payload
-                assert payload["max_slide_m"] < 1.0, (label, "Implausible slide distance", payload["max_slide_m"])
-            print("Foot slide (m): fast=", fs_fast.get("max_slide_m"), "slow=", fs_slow.get("max_slide_m"))
-
-            # ---- Stage 2: Compare both walks with 4B offline reports (elapsed and normalized). ----
-            report_elapsed = out_root / "report_elapsed"
-            report_norm = out_root / "report_normalized"
-            for mode, out_dir in (("elapsed", report_elapsed), ("normalized", report_norm)):
-                run_cmd([
-                    "node", str(REPO / "viewer/scripts/clip-report.mjs"),
-                    str(fast_glb), str(slow_glb), str(out_dir),
-                    "--part", "foot.L", "--pivot", "hips", "--mode", mode,
-                ])
-                assert (out_dir / "comparison.mp4").stat().st_size > 10_000
-                doc_r = json.loads((out_dir / "report.json").read_text())
-                assert doc_r["left"]["frames"] == 25 and doc_r["right"]["frames"] == 49
-                assert abs(doc_r["left"]["duration"] - 1.0) < 1e-5
-                assert abs(doc_r["right"]["duration"] - 2.0) < 1e-5
-                s_at_1 = min(doc_r["samples"], key=lambda s: abs(s["time"] - 1.0))
-                if mode == "elapsed":
-                    assert abs(s_at_1["left"]["progress"] - 1.0) < 1e-6
-                    assert abs(s_at_1["right"]["progress"] - 0.5) < 1e-3
-                else:
-                    assert abs(s_at_1["left"]["progress"] - 0.5) < 1e-3
-                    assert abs(s_at_1["right"]["progress"] - 0.5) < 1e-3
-
-            # ---- Stage 2b: Compare both walks in the real dual-clip Viewer. ----
-            viewer_out = out_root / "viewer_shots"
-            vdata = run_cmd([
-                "node", str(REPO / "tests/viewer_pair_check.mjs"),
-                str(REPO / "viewer/dist/index.html"), str(fast_glb), str(slow_glb),
-                str(viewer_out), "1.0", "2.0",
-            ])
-            assert vdata["elapsedState"]["left"] == "1.000 s · 25 / 25 · 100%", vdata["elapsedState"]
-            assert vdata["elapsedState"]["right"] == "1.000 s · 25 / 49 · 50%", vdata["elapsedState"]
-            assert vdata["normalizedAtSameSlider"]["left"].endswith("· 50%") and "0.500 s" in vdata["normalizedAtSameSlider"]["left"]
-            assert vdata["normalizedAtSameSlider"]["right"] == "1.000 s · 25 / 49 · 50%", vdata["normalizedAtSameSlider"]
-            assert (viewer_out / "elapsed_1s.png").is_file() and (viewer_out / "normalized_mid.png").is_file()
-
-            # ---- Stage 3: Bake cloth on acc_fast, reopen scene, replay frame by frame. ----
-            sim("acc_fast", "bake")
-            verify_fast = sim("acc_fast", "verify")
-            assert verify_fast["valid"] is True, verify_fast
-            replay_before = sim("acc_fast", "replay", objects=["Sheet"])
-            assert len(replay_before["frames"]) >= 24
-
-            fast_blend = out_root / "fast_scene.blend"
-            srun("acc_fast", "session", "save", fast_blend)
-            srun("acc_fast", "session", "close")
-
-            # Reopen in a fresh session for cloth replay and subsequent export.
-            srun("acc_reopen", "session", "open", fast_blend)
-            verify_reopen = sim("acc_reopen", "verify")
-            assert verify_reopen["valid"] is True, verify_reopen
-            replay_after = sim("acc_reopen", "replay", objects=["Sheet"])
-            assert [f["frame"] for f in replay_after["frames"]] == [f["frame"] for f in replay_before["frames"]]
-            max_cloth_err = 0.0
-            for a, b in zip(replay_before["frames"], replay_after["frames"]):
-                va = a["objects"]["Sheet"]["vertices"]
-                vb = b["objects"]["Sheet"]["vertices"]
-                assert len(va) == len(vb)
-                for pa, pb in zip(va, vb):
-                    max_cloth_err = max(max_cloth_err, math.dist(pa, pb))
-            assert max_cloth_err < 1e-5, f"Baked cloth replay after reopen differs by {max_cloth_err} m"
-            print(f"Baked cloth replay after reopen: {len(replay_after['frames'])} frames, max vertex error = {max_cloth_err:.2e} m")
-
-            # ---- Stage 4: Export the character clip from the reopened scene, reimport and verify all properties. ----
-            clip_glb = out_root / "character_clip.glb"
-            srun("acc_reopen", "export", clip_glb)
-            doc_export, _ = load_glb(clip_glb)
-            ex = doc_export["scenes"][0]["extras"]
-            assert ex["bk_clip_kind"] == "character"
-            assert ex["bk_fps"] == 24 and ex["bk_frames"] == 25
-            expected_tracks = ex["bk_clips"][0]["expected_tracks"]
-            assert_tracks_present(doc_export, ex["bk_clips"][0]["name"], expected_tracks)
-
-            # Sample source on acc_reopen BEFORE importing (keep frame=1 afterwards).
-            src_samples = script_query("acc_reopen", SOURCE_SAMPLE_JS)
-            src_fps = src_samples["fps"]
-            src_clip_key = list(src_samples["clips"].keys())[0]
-            src_frames_list = src_samples["clips"][src_clip_key]
-            src_duration = (len(src_frames_list) - 1) / src_fps
-            assert abs(src_duration - 1.0) < 1e-6
-
-            srun("acc_imp", "session", "reset")
-            srun("acc_imp", "import", clip_glb)
-            imp_blend = out_root / "reimported_clip.blend"
-            srun("acc_imp", "session", "save", imp_blend)
-            srun("acc_imp", "session", "close")
-            srun("acc_imp", "session", "open", imp_blend)
-
-            imp_samples = script_query("acc_imp", SOURCE_SAMPLE_JS)
-            assert imp_samples["fps"] == src_fps, (imp_samples["fps"], src_fps)
-            imp_clip_key = list(imp_samples["clips"].keys())[0]
-            imp_frames_list = imp_samples["clips"][imp_clip_key]
-            imp_duration = (len(imp_frames_list) - 1) / imp_samples["fps"]
-            assert abs(imp_duration - src_duration) < 1e-6, (imp_duration, src_duration)
-
-            # Skeleton check: bone count, names, parents, lengths, rest heads.
-            src_meta_bones = src_samples["bonesMeta"]
-            imp_meta_bones = imp_samples["bonesMeta"]
-            assert set(src_meta_bones.keys()) == set(imp_meta_bones.keys()), "Skeleton bone set differs"
-            max_head_err, max_len_err = 0.0, 0.0
-            for bn, sb in src_meta_bones.items():
-                ib = imp_meta_bones[bn]
-                assert sb["parent"] == ib["parent"], (bn, sb["parent"], ib["parent"])
-                max_head_err = max(max_head_err, math.dist(sb["head"], ib["head"]))
-                max_len_err = max(max_len_err, abs(sb["length"] - ib["length"]))
-            assert max_head_err < 1e-4 and max_len_err < 1e-4, (max_head_err, max_len_err)
-
-            pose_errs = max_pose_errors(src_frames_list, imp_frames_list)
-            assert pose_errs["bone"] < 1e-4, pose_errs
-            assert pose_errs["vertex"] < 1e-4, pose_errs
-            assert pose_errs["shape_key"] < 1e-4, pose_errs
-            assert pose_errs["gaze"] < 1e-4, pose_errs
-            print(f"Reimported character clip: duration={imp_duration:.6f}s (src {src_duration:.6f}s), fps={imp_samples['fps']}, "
-                  f"bones={len(imp_meta_bones)}, head err={max_head_err:.2e}, pose errors={pose_errs}")
-
-            # ---- Stage 5a: Stale simulation MUST block delivery and render (and never overwrite good artifacts). ----
-            sentinel_png = out_root / "good_existing_render.png"
-            sentinel_png.write_bytes(b"GOOD-PREVIOUS-RENDER-SENTINEL")
-            sentinel_sha_before = __import__("hashlib").sha256(sentinel_png.read_bytes()).hexdigest()
-
-            # Move the collider after baking so cached simulation is stale.
-            script_query("acc_reopen", 'D.objects.get("Floor").location[2] += 0.4; C.view_layer.update(); return true;')
-            stale_verify = sim("acc_reopen", "verify")
-            assert stale_verify["valid"] is False
-            assert any(i["code"] == STALE for i in stale_verify["issues"]), stale_verify
+        with scene('acc_import') as session:
+            srun(session, 'import', path)
+            srun(session, 'session', 'save', sources / 'imported.blend')
+        with scene('acc_readback', sources / 'imported.blend') as session:
+            check_reimport(source, script_query(session, SOURCE_SAMPLE_JS))
+        check_missing_channel(root, path)
+        print('Phase 4 acceptance passed')
 
 
-            pkg_stale = deliver_root / "stale_delivery_pkg"
-            err_deliver = bk_cli("acc_reopen", "deliver", str(pkg_stale), "--profile", "web", error=STALE)
-            assert err_deliver["data"]["published"] is False
-            assert not pkg_stale.exists(), "Stale simulation produced a published delivery package!"
-
-            # CPU render blocked and does not overwrite sentinel file.
-            bk_cli("acc_reopen", "render", "--path", str(sentinel_png), "--device", "CPU", "--engine", "CYCLES",
-                   "--width", "64", "--height", "64", "--samples", "1", "--frame", "5", error=STALE)
-            assert __import__("hashlib").sha256(sentinel_png.read_bytes()).hexdigest() == sentinel_sha_before, "Stale render overwrote existing good PNG!"
-
-            # GPU render gate blocked too (policy gate on CPU machine, not claiming GPU hardware render).
-            bk_cli("acc_reopen", "render", "--path", str(out_root / "stale_gpu.png"), "--device", "GPU", "--engine", "CYCLES",
-                   "--width", "64", "--height", "64", "--samples", "1", error=STALE)
-            assert not (out_root / "stale_gpu.png").exists()
-
-            # Rebake restores validity and render capability (add a render camera on this copy).
-            script_query("acc_reopen", 'bpy.ops.object.camera_add({location:[2.5,-3.0,2.0],rotation:[1.1,0,0.6]}); C.scene.camera = C.object; return true;')
-            sim("acc_reopen", "bake")
-            assert sim("acc_reopen", "verify")["valid"] is True
-            good_png = out_root / "fresh_after_rebake.png"
-            bk_cli("acc_reopen", "render", "--path", str(good_png), "--device", "CPU", "--engine", "CYCLES",
-                   "--width", "64", "--height", "64", "--samples", "1", "--frame", "5")
-            assert good_png.is_file() and good_png.read_bytes().startswith(b"\x89PNG")
-            print("Stale simulation blocked bk render (CPU & GPU gate) and bk deliver without publishing/overwriting; rebake recovered render.")
-
-            # ---- Stage 5b: Missing track MUST block export, import and delivery. ----
-            # First make a good GLB exist at a destination, then break a clip action and verify bytes unchanged.
-            good_dest = out_root / "preserved_good.glb"
-            shutil.copyfile(clip_glb, good_dest)
-            good_bytes_before = good_dest.read_bytes()
-
-            # Remove the face action referenced by bk_clips from the scene (missing weights track source).
-            script_query("acc_reopen", r'''
-const clips = JSON.parse(C.scene["bk_clips"]);
-const faceAct = D.actions.get(clips[0].face_action);
-if (faceAct) {
-  // Remove action binding so native exporter would drop the weights channel silently without our gate.
-  for (const ob of C.scene.objects) {
-    if (ob.data && ob.data.shape_keys && ob.data.shape_keys.animation_data) {
-      ob.data.shape_keys.animation_data.action = null;
-      for (const tr of ob.data.shape_keys.animation_data.nla_tracks) {
-        for (const st of Array.from(tr.strips)) {
-          try { tr.strips.remove(st); } catch (e) {}
-        }
-      }
-      for (const tr of Array.from(ob.data.shape_keys.animation_data.nla_tracks)) {
-        try { ob.data.shape_keys.animation_data.nla_tracks.remove(tr); } catch (e) {}
-      }
-    }
-  }
-  for (const a of Array.from(D.actions)) {
-    if (a.name === clips[0].face_action) D.actions.remove(a);
-  }
-}
-return true;
-''')
-            bk_cli("acc_reopen", "export", good_dest, error=None) if False else None
-            export_failed = False
-            p = subprocess.run([os.environ.get("BK", "bk"), "--json", "--session", "acc_reopen", "export", str(good_dest)],
-                               capture_output=True, text=True, env=os.environ)
-            export_failed = p.returncode != 0
-            assert export_failed, f"Export with missing face action unexpectedly succeeded: {p.stdout[:500]}"
-            assert good_dest.read_bytes() == good_bytes_before, "Failed export overwrote an existing good GLB!"
-
-            script_query("acc_reopen", 'for (const o of Array.from(C.scene.objects)) if (o.type === "CAMERA" || o.type === "LIGHT") D.objects.remove(o, { do_unlink: true }); return true;')
-            # Deliver must also block when the scene's clip tracks are incomplete and not publish the directory.
-            pkg_missing = deliver_root / "missing_track_delivery_pkg"
-            p_del = subprocess.run([os.environ.get("BK", "bk"), "--json", "--session", "acc_reopen", "deliver", str(pkg_missing), "--profile", "web"],
-                                   capture_output=True, text=True, env=os.environ)
-            assert p_del.returncode != 0, f"Deliver with missing track unexpectedly succeeded: {p_del.stdout[:500]}"
-            assert not pkg_missing.exists(), "Deliver with missing track published a bad package!"
-
-            # Tampered GLB (missing one expected track in GLB itself) must be rejected by `bk import`.
-            tampered_doc, bin_bytes = load_glb(clip_glb)
-            tampered = json.loads(json.dumps(tampered_doc))
-            anim = tampered["animations"][0]
-            # Drop a rotation channel of a bone listed in expected_tracks.
-            rot_idx = next(i for i, ch in enumerate(anim["channels"])
-                           if ch["target"]["path"] == "rotation"
-                           and tampered["nodes"][ch["target"]["node"]].get("name") == "shin.L")
-            anim["channels"].pop(rot_idx)
-            tampered_path = out_root / "tampered_missing_track.glb"
-            write_glb_with_doc(tampered_path, tampered, bin_bytes)
-
-            srun("acc_neg", "session", "reset")
-            seq_before = srun("acc_neg", "history")["data"]["sequence"]
-            bk_cli("acc_neg", "import", tampered_path, error="INVALID_CHARACTER_CLIP")
-            assert srun("acc_neg", "history")["data"]["sequence"] == seq_before
-            assert script_query("acc_neg", "return C.scene.objects.length;") == 0
-
-            print("Missing track blocked export (preserving existing GLB), deliver (no package published) and import (INVALID_CHARACTER_CLIP).")
-            print("PHASE 4 WHOLE-PHASE ACCEPTANCE WORKFLOW PASSED")
-        finally:
-            for sess in sessions:
-                try:
-                    srun(sess, "session", "close")
-                except Exception:
-                    pass
-            shutil.rmtree(out_root, ignore_errors=True)
-            shutil.rmtree(deliver_root, ignore_errors=True)
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     run()
