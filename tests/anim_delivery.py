@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from character_glb import FIXTURE, script_query, srun
-from glb_oracle import load_glb
+from character_glb import FIXTURE, preflight, remove_curves, script_query, srun
+from glb_oracle import ClipSampler, load_glb
 from phase4_acceptance import check_tracks, cloth_frames
 from physics import FLOOR, SHEET, STALE, UNBAKED, sim
 from render_deliver_gates import package_hashes, png_hash, scene
@@ -76,9 +76,10 @@ def check_source(session, root, package):
     assert not os.path.lexists(failed) and sim(session, 'verify') == stale
     srun(session, 'anim-deliver', package, *OPTIONS, error='OUTPUT_EXISTS')
     assert package_hashes(package) == saved and sha256(source.read_bytes()).digest() == digest
+    return wrist['tail']
 
 
-def check_package(package):
+def check_package(package, wrist):
     manifest = json.loads((package / 'manifest.json').read_text())
     assert manifest['schema'] == 'bk.anim-delivery/1'
     controls = manifest['editable_controls']
@@ -100,7 +101,8 @@ def check_package(package):
 
     with scene('anim_baked', package / 'baked/source.blend') as baked:
         measured = cloth_frames(baked)
-        assert script_query(baked, WRIST)['muted']
+        baked_wrist = script_query(baked, WRIST)
+        assert baked_wrist['muted'] and math.dist(baked_wrist['tail'], wrist) < 1e-4, baked_wrist
     replay, = json.loads((package / 'simulation-replay.json').read_text())
     assert replay['object'] == 'Sheet'
     assert [f['frame'] for f in replay['frames']] == list(range(1, 26))
@@ -110,20 +112,57 @@ def check_package(package):
     print('Reopened cloth: 25 frames x 50 vertices, max replay error (m):', max(distances))
 
 
+def check_import(session, root, package):
+    glb = package / 'web/clips.glb'
+    srun(session, 'import', glb)
+    bindings = '''
+        const owners = [D.objects.get("SynthRig"), D.objects.get("SynthBody").data.shape_keys, D.objects.get("GazeTarget")];
+        return {clips: JSON.parse(C.scene["bk_clips"]), bindings: owners.map(o => {
+            const ad = o.animation_data;
+            return [ad.action.name, ad.action_slot.identifier];
+        })};
+    '''
+    before = script_query(session, bindings)
+    walk, = before['clips']
+    assert walk['source_tracks'] and {'node': 'shin.L', 'path': 'rotation'} in walk['expected_tracks']
+    assert [name for name, slot in before['bindings']] == ['Walk.Body', 'Walk.Face', 'Walk.Gaze']
+    delivered = root / 'roundtrip'
+    srun(session, 'anim-deliver', delivered, '--clips', 'Walk', *OPTIONS)
+    assert script_query(session, bindings) == before
+    with scene('anim_roundtrip', delivered / 'baked/source.blend') as baked:
+        assert script_query(baked, bindings) == before
+        assert preflight(baked, 'Walk')['ok']
+    original = ClipSampler(*load_glb(glb), clip_name='Walk')
+    copy = ClipSampler(*load_glb(delivered / 'web/clips.glb'), clip_name='Walk')
+    for bone in ('foot.L', 'hand.L'):
+        errors = [math.dist(original.node_positions(i/24)[bone], copy.node_positions(i/24)[bone]) for i in range(25)]
+        assert all(d < 1e-4 for d in errors), (bone, errors)
+        print('Reimport and delivery:', bone, 'max error (m):', max(errors))
+
+    saved = package_hashes(delivered)
+    failed = root / 'invalid'
+    error = srun(session, 'anim-deliver', failed, '--clips', 'Walk,Absent', *OPTIONS, error='INVALID_CLIPS')['error']
+    assert 'Absent' in error['message'] and not os.path.lexists(failed)
+    assert remove_curves(session, 'Walk.Body', '''fc.data_path === 'pose.bones["shin.L"].rotation_quaternion' ''') == 4
+    check = preflight(session, 'Walk')
+    assert 'Walk.Body' in check['error']['message'] and 'shin.L' in check['error']['message']
+    error = srun(session, 'anim-deliver', failed, '--clips', 'Walk', *OPTIONS, error='MISSING_ANIMATION_TRACK')['error']
+    assert error['message'] == check['error']['message'] and not os.path.lexists(failed)
+    assert script_query(session, bindings) == before and preflight(session, 'Walk') == check
+    srun(session, 'anim-deliver', delivered, *OPTIONS, error='OUTPUT_EXISTS')
+    assert package_hashes(delivered) == saved
+
+
 def run():
     with TemporaryDirectory() as home, TemporaryDirectory() as output:
         os.environ.update(BK_HOME=home, BAKU_GPU='0')
         root = Path(output)
         package = root / 'delivered'
         with scene('anim_src') as session:
-            check_source(session, root, package)
-        check_package(package)
+            wrist = check_source(session, root, package)
+        check_package(package, wrist)
         with scene('anim_imp') as session:
-            srun(session, 'import', package / 'web/clips.glb')
-            script_query(session, 'D.actions.remove(D.actions.get("Walk.Body")); return true;')
-            missing = root / 'missing'
-            srun(session, 'anim-deliver', missing, *OPTIONS, error='MISSING_ANIMATION_TRACK')
-            assert not os.path.lexists(missing)
+            check_import(session, root, package)
 
 
 if __name__ == '__main__':

@@ -131,7 +131,13 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
 
         let (bake, objects) = with_copy(adapter, &source_copy, |copy, session| {
             let objects = verify(copy, session, true)?;
-            let bake = script(copy, session, BAKE_JS, json!({"clips":args.clips}))?;
+            let clips = args
+                .clips
+                .as_deref()
+                .map(|names| names.split(',').map(str::trim).collect::<Vec<_>>());
+            let selection = json!({"action":"validate_tracks", "clips":clips});
+            script(copy, session, GLB_SCRIPT, selection.clone())?;
+            let bake = script(copy, session, BAKE_JS, selection)?;
             if !objects.is_empty() {
                 script(copy, session, SIM_SCRIPT, json!({"action":"bake_all"}))?;
             }
@@ -316,22 +322,6 @@ function parseProp(name, fallback) {
   try { return JSON.parse(raw); } catch (e) { return fallback; }
 }
 
-function boneCurvesOf(action) {
-  const out = [], seen = new Set();
-  if (!action) return out;
-  for (const l of action.layers) for (const st of l.strips) {
-    const slots = (action.slots && action.slots.length) ? action.slots : [null];
-    for (const sl of slots) {
-      const bag = st.channelbag(sl);
-      if (!bag) continue;
-      for (const fc of bag.fcurves) {
-        if (!seen.has(fc)) { seen.add(fc); out.push(fc); }
-      }
-    }
-  }
-  return out;
-}
-
 function collectControls() {
   const controls = [];
   const seen = new Set();
@@ -386,11 +376,7 @@ if (!isCharacter && !isMechanical) {
   return fail("ANIM_DELIVERY_NO_CLIPS", "Scene has neither character bk_clips nor mechanical bk_tracks to deliver");
 }
 
-let selectedNames = null;
-if (typeof reqParams.clips === "string" && reqParams.clips.trim()) {
-  selectedNames = reqParams.clips.split(",").map(s => s.trim()).filter(Boolean);
-}
-
+const selectedNames = reqParams.clips;
 const bakedClips = [];
 let constraintBakeApplied = false;
 
@@ -402,20 +388,8 @@ if (isCharacter) {
   const targetClips = selectedNames
     ? allClips.filter(c => selectedNames.includes(c.name))
     : allClips;
-  if (!targetClips.length) return fail("INVALID_CLIPS", "Requested clips are not present in bk_clips");
-  for (const tc of targetClips) {
-    if (tc.bone_action && !D.actions.get(tc.bone_action)) {
-      return fail("MISSING_ANIMATION_TRACK", "Missing bone action for clip " + tc.name);
-    }
-    if (tc.face_action && !D.actions.get(tc.face_action)) {
-      return fail("MISSING_ANIMATION_TRACK", "Missing face action for clip " + tc.name);
-    }
-    for (const aux of (tc.aux_actions || [])) {
-      if (aux.action && !D.actions.get(aux.action)) {
-        return fail("MISSING_ANIMATION_TRACK", "Missing aux action for clip " + tc.name);
-      }
-    }
-  }
+  const missing = selectedNames?.filter(name => !targetClips.some(c => c.name === name));
+  if (missing?.length) return fail("INVALID_CLIPS", "Unknown clip names: " + missing.join(", "));
 
   // Bake constrained pose bones into each selected clip's bone action on this copy.
   const mul4 = (a, b) => {
@@ -448,46 +422,40 @@ if (isCharacter) {
 
   // Activate each selected clip and sample all pose bones into local basis matrices.
   const samplesByClip = new Map();
-  const nlaOwners = [rigObj];
-  for (const fm of faceMeshes) nlaOwners.push(fm.data.shape_keys);
+  const bindings = new Map();
+  const owners = new Set();
   for (const tc of targetClips) {
-    for (const aux of (tc.aux_actions || [])) {
-      const ob = scene.objects.find(o => o.name === aux.object);
-      if (ob && !nlaOwners.includes(ob)) nlaOwners.push(ob);
+    const tracks = [];
+    const bind = (owner, name) => {
+      const ad = owner.animation_data;
+      if (!ad || !name) return;
+      const add = source => {
+        if (source.action?.name !== name || !source.action_slot) return false;
+        tracks.push({owner, action:source.action, slot:source.action_slot});
+        owners.add(owner);
+        return true;
+      };
+      if (add(ad)) return;
+      for (const tr of ad.nla_tracks) for (const st of tr.strips) if (add(st)) return;
+    };
+    bind(rigObj, tc.bone_action);
+    for (const fm of faceMeshes) bind(fm.data.shape_keys, tc.face_action);
+    for (const aux of tc.aux_actions || []) bind(scene.objects.get(aux.object), aux.action);
+    bindings.set(tc.name, tracks);
+  }
+  const activate = tc => {
+    for (const owner of owners) {
+      owner.animation_data.action = null;
+      for (const tr of owner.animation_data.nla_tracks) tr.mute = true;
     }
-  }
-  const origActions = new Map();
-  for (const owner of nlaOwners) {
-    if (!owner.animation_data) continue;
-    origActions.set(owner, { action: owner.animation_data.action, slot: owner.animation_data.action_slot });
-    owner.animation_data.action = null;
-    for (const tr of owner.animation_data.nla_tracks) tr.mute = true;
-  }
+    for (const {owner, action, slot} of bindings.get(tc.name)) {
+      owner.animation_data.action = action;
+      owner.animation_data.action_slot = slot;
+    }
+  };
 
   for (const tc of targetClips) {
-    if (tc.bone_action) {
-      const ba = D.actions.get(tc.bone_action);
-      rigObj.animation_data.action = ba;
-      if (ba.slots.length) rigObj.animation_data.action_slot = ba.slots[0];
-    }
-    if (tc.face_action) {
-      for (const fm of faceMeshes) {
-        const fa = D.actions.get(tc.face_action);
-        const kd = fm.data.shape_keys;
-        kd.animation_data_create();
-        kd.animation_data.action = fa;
-        if (fa.slots.length) kd.animation_data.action_slot = fa.slots[0];
-      }
-    }
-    for (const aux of (tc.aux_actions || [])) {
-      const ob = scene.objects.find(o => o.name === aux.object);
-      if (ob) {
-        ob.animation_data_create();
-        const aa = D.actions.get(aux.action);
-        ob.animation_data.action = aa;
-        if (aa.slots.length) ob.animation_data.action_slot = aa.slots[0];
-      }
-    }
+    activate(tc);
     const frameSamples = [];
     for (let f = 1; f <= tc.frames; f++) {
       scene.frame_set(f);
@@ -519,25 +487,14 @@ if (isCharacter) {
   constraintBakeApplied = true;
 
   for (const tc of targetClips) {
-    let ba = tc.bone_action ? D.actions.get(tc.bone_action) : null;
-    if (!ba) {
+    activate(tc);
+    let ba = rigObj.animation_data?.action;
+    if (!tc.bone_action) {
       ba = D.actions.new(tc.name + ".BakedBody");
       ba.use_fake_user = true;
-      tc.bone_action = ba.name;
+      rigObj.animation_data_create();
+      rigObj.animation_data.action = ba;
     }
-    // Keep existing object-level curves (root motion on rig.location) by sampling them on original action first.
-    rigObj.animation_data.action = ba;
-    if (ba.slots.length) rigObj.animation_data.action_slot = ba.slots[0];
-    const objectKeys = new Map();
-    for (const fc of boneCurvesOf(ba)) {
-      if (!fc.data_path.startsWith("pose.bones[")) {
-        const arr = [];
-        for (let f = 1; f <= tc.frames; f++) arr.push([f, fc.evaluate(f)]);
-        objectKeys.set(fc.data_path + "\n" + fc.array_index, { path: fc.data_path, index: fc.array_index, keys: arr });
-      }
-    }
-    // Also evaluate pose curves on original Euler channels: our basis quats already include bone action rotations
-    // plus constraint effects, so writing all bone rotations as quaternion basis is complete and exact.
     const samples = samplesByClip.get(tc.name);
     for (const pb of allPoseBones) {
       pb.rotation_mode = "QUATERNION";
@@ -554,51 +511,16 @@ if (isCharacter) {
         fc.update();
       }
     }
-    for (const item of objectKeys.values()) {
-      const fc = ba.fcurve_ensure_for_datablock(rigObj, item.path, { index: item.index });
-      fc.keyframe_points.clear();
-      fc.keyframe_points.add(item.keys.length);
-      for (let k = 0; k < item.keys.length; k++) {
-        fc.keyframe_points[k].co = item.keys[k];
-        fc.keyframe_points[k].interpolation = "LINEAR";
-      }
-      fc.update();
+    if (!tc.bone_action) {
+      tc.bone_action = ba.name;
+      owners.add(rigObj);
+      bindings.get(tc.name).push({owner:rigObj, action:ba, slot:rigObj.animation_data.action_slot});
     }
-    if (ba.slots.length) rigObj.animation_data.action_slot = ba.slots[0];
-
-    // Update NLA track on rig if present so imported clips also reference updated action.
-    const nt = rigObj.animation_data.nla_tracks.get(tc.name);
-    if (nt) for (const st of nt.strips) st.action = ba;
-
     bakedClips.push({ name: tc.name, bone_action: ba.name, face_action: tc.face_action || null, aux_actions: tc.aux_actions || [], fps: tc.fps, frames: tc.frames });
   }
-  scene["bk_clips"] = JSON.stringify(bakedClips.map(c => ({
-    name: c.name, bone_action: c.bone_action, face_action: c.face_action, aux_actions: c.aux_actions, fps: c.fps, frames: c.frames,
-  })));
-  // Activate first selected clip on all owners.
-  const firstC = bakedClips[0];
-  for (const owner of nlaOwners) {
-    if (!owner.animation_data) continue;
-    owner.animation_data.action = null;
-    for (const tr of owner.animation_data.nla_tracks) tr.mute = true;
-  }
-  rigObj.animation_data.action = D.actions.get(firstC.bone_action);
-  if (rigObj.animation_data.action.slots.length) rigObj.animation_data.action_slot = rigObj.animation_data.action.slots[0];
-  if (firstC.face_action) {
-    for (const fm of faceMeshes) {
-      const kd = fm.data.shape_keys;
-      const fa = D.actions.get(firstC.face_action);
-      kd.animation_data_create(); kd.animation_data.action = fa;
-      if (fa.slots.length) kd.animation_data.action_slot = fa.slots[0];
-    }
-  }
-  for (const aux of (firstC.aux_actions || [])) {
-    const ob = scene.objects.find(o => o.name === aux.object);
-    if (ob) {
-      const aa = D.actions.get(aux.action);
-      if (aa) { ob.animation_data_create(); ob.animation_data.action = aa; if (aa.slots.length) ob.animation_data.action_slot = aa.slots[0]; }
-    }
-  }
+  scene["bk_clips"] = JSON.stringify(targetClips);
+  const firstC = targetClips[0];
+  activate(firstC);
   scene["bk_active_clip"] = firstC.name;
   scene["bk_frames"] = firstC.frames;
   scene["bk_fps"] = firstC.fps;
@@ -608,6 +530,7 @@ if (isCharacter) {
   scene.render.fps_base = 1;
 } else {
   // Mechanical scene: existing motion finish handles clip baking into GLB channels.
+  if (selectedNames?.some(name => name !== "Motion")) return fail("INVALID_CLIPS", "Mechanical scenes only support Motion");
   for (const t of parseProp("bk_tracks", [])) {
     bakedClips.push({ name: t.name, path: t.path, frames: scene["bk_frames"], fps: scene["bk_fps"] });
   }
