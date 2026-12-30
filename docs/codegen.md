@@ -42,7 +42,7 @@ Both [keyframe actions](poses-facial.md) require nonempty, strictly increasing i
 
 The following recorded revisions are omitted and handled conservatively:
 
-- `pattern`, `parts`, `script` (from `bk run`), and unknown or unsupported versions/actions/geometry ops are unsupported kinds or actions. Like revisions with native gaps above, they are treated as unknown writes: all existing known parts are tainted, later operations that read them are omitted with `dependency_blocked` and their `blocked_by` revisions, and only later creators of brand-new independent parts can resume. Unknown taint propagates so dependent edits stay blocked.
+- Unrecognized writes, including `pattern`, `parts`, `uv`, `skin`, `pose`, `clip`, `sim` and `script` (from `bk run`), taint existing known parts. Later reads of affected targets are omitted with `dependency_blocked` and `blocked_by` revisions. Independent new geometry can still emit. Some known unsupported edits have a narrower effect: for example, omitting `grip_driver` blocks the affected rig without blocking an independent rig.
 - `sync` revisions are omitted with `unsupported_native_sync` and likewise taint existing parts because their scope is unknown.
 - `bk picking` previews are read-only and do not create history revisions. They are not codegen input and never appear as emitted or omitted revisions.
 - Chronological call order is always preserved. Functions are grouped by part for hand editing, but `bkMain` calls them in recorded history order; for example, `boolean(A, B)` followed by moving `B` emits the boolean before the move.
@@ -108,6 +108,28 @@ bk --session target history
 Observed result: `result` `{ok: true, generated: true, changed: true, steps: 3}`, dimensions `[0.3, 0.3, 0.3]` m, `baku-kit/geometry/v1/object/box` labelled `Named Box`, and history ancestry `[baseline, script]` where the `script` revision has `recorded: false`, a native gap, and `params.overrides.box_size = [0.3, 0.3, 0.3]`. The script file remained unchanged. `bk codegen main --out after-run.js` on that target returned `written: false`, `out: null`, `status: "nothing"`, omitted the `script` revision, and created no file.
 
 A separate pure-import session (`bk import box.glb`) returned `written: false`, `status: "nothing"`, omitted the `import` revision as `external_import`, and created no file. Adding a later independent `bk geometry rounded_box fresh` then produced a partial script containing only that geometry, with the import still omitted. Picking previews leave history unchanged and therefore never appear in codegen reports.
+
+## Replay bone keys
+
+Use fresh sessions and a new script path. This example generates the rig and its keys from recorded edits. It does not require a character clip registry.
+
+```sh
+bk --session arm session reset
+bk --session arm rig template
+bk --session arm keyframe bones '{"rig":"ArmRig","tracks":[{"bone":"upper_arm.L","index":2,"keys":[[1,0],[10,0.43],[20,-0.2]]}]}'
+bk --json --session arm codegen main --out arm.js | jq '.data | {written, status:.report.status, omitted:.report.omitted}'
+```
+
+Expect `written:true`, `status:"complete"` and no omissions. Review `arm.js`, then compare the world matrices at the same frames, including a frame between keys:
+
+```sh
+bk --session replay session reset
+bk --session replay run arm.js
+for s in arm replay; do
+  bk --json --session "$s" rig measure '{"bones":["hand.L"],"frames":[1,5,10,20]}' | jq '.data.frames'
+  bk --session "$s" session close
+done
+```
 
 ## Rust caller contract
 

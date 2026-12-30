@@ -2,12 +2,14 @@
 
 Baku Kit is a Rust CLI (`bk`) for building and refining editable 3D assets with [Baku](https://github.com/anomalyco/baku), a headless Blender runtime. It generates and edits procedural 3D assets, authors PBR materials, UV layouts and surface maps, validates scenes, renders review and final images, publishes delivery packages, and keeps branchable history. Modeling scripts and a prebuilt viewer are embedded so you don't need Node.js to install or use it.
 
-**Verified on Linux x64 with Baku 0.7.5:** chair editing, general modeling and script reconstruction through Phase 2. Phase 3 adds material and UV authoring, validation, studio rendering, delivery packages, surface baking and optimization; see the linked documents for supported scope and real limits. Phase acceptance criteria live in [ROADMAP.md](ROADMAP.md).
+**Tested on Linux x64 with Baku 0.7.5 and CPU Cycles.** Animation workflows include mechanical assemblies and single-armature characters with named clips. GPU tests cover simulation gate decisions only, not hardware rendering.
 
 ## Highlights
 
 - Build chairs, parametric geometry, pattern arrays, part copies and local library components.
 - [Animate hinges and sliding rails](docs/modeling.md#mechanical-motion), scrub the viewer timeline and export the assembly as one GLB clip.
+- Build [mirrored rigs and controls](docs/rigging.md), [audit skin weights](docs/skinning.md), save [body poses and facial keys](docs/poses-facial.md), and [edit and retarget walks](docs/clips.md). Use reference video to mark poses and times for hand-keying; there is no automatic motion extraction.
+- [Bake rigid bodies, soft bodies and cloth](docs/simulation.md), reopen the scene and replay the caches. `bk render` and `bk deliver` block unbaked or stale simulations.
 - Inspect, select, edit, pick, preview and compare base-mesh and GLB assets.
 - Author PBR materials, procedural patterns and wear effects, UV seam/unwrap/pack layouts, and read-only scene validation or isolated repair previews.
 - Capture deterministic CPU Cycles studio renders, multi-view batches, turntables, lens/DOF and controlled lighting.
@@ -55,6 +57,22 @@ bk --session demo session close
 
 The inspected scene reports `complete: true`, 12 parts, and dimensions measuring about `0.44` m wide, `0.607` m deep, and `0.769` m tall. `session save` writes a durable `.blend` file; `export` writes a GLB, `studio` writes review PNGs and `render.json` under `shots/review/`, and `deliver` publishes a checked web GLB package to a new directory named `web-package`. `bk deliver` and `bk bake` need a live session or a committed branch/revision; outputs must be fresh and must not overlap the source, dependencies or `BK_HOME`.
 
+## Try a character clip
+
+From the repository root, use a fresh session and a new package path. The [example scene](examples/synthetic-character.js) includes a skinned character, facial shape keys, a gaze target and two clips, `Walk` and `Wave`.
+
+```sh
+bk --session walk session reset
+bk --session walk run examples/synthetic-character.js
+bk --session walk clip inspect
+bk --session walk session save walk.blend
+bk --session walk export character.glb
+bk --session walk anim-deliver walk-package --clips Walk --sequence-frames 4
+bk --session walk session close
+```
+
+`Walk` spans one second (25 frames at 24 fps). `character.glb` contains both clips. The [animation package](docs/delivery.md#animation-packages) contains just `Walk` in `web/clips.glb`, four CPU preview frames, a baked scene and `manifest.json`. Keep `walk.blend` for editable controls. Use the [paired viewer](docs/review.md#compare-two-motion-clips) or [offline report](docs/clip-report.md) to compare two exports.
+
 ## Surface baking and asset copies
 
 ```sh
@@ -71,9 +89,9 @@ bk asset-copy source.glb --out "$BK_PKG/smaller.glb" \
 ## Safety and limitations
 
 - **Trusted execution:** `bk run` executes trusted code and records a non-replayable `script` revision. `bk script` and direct `ba` edits bypass history, and change detection is not exhaustive, so inspect the scene and run `bk sync` after out-of-band changes.
-- **Code generation:** `bk codegen` emits only supported recorded history, writes only to a new or regular `.js` file, rejects final symlinks even with `--force`, and never reverse-synchronizes hand edits. Native gaps, imports, untrusted labels and unsupported operations are omitted; see [docs/codegen.md](docs/codegen.md).
+- **Code generation:** `bk codegen` replays a [subset of recorded operations](docs/codegen.md#supported-operations), including simple materials, mechanical tracks, rig templates, rest edits, bone keys and explicit gaze keys on generated targets. It skips unsupported steps and their dependents. It cannot reconstruct imported or scripted characters, including the example above. Check `report.status` and `report.omitted` before replaying a generated `.js` file. Hand edits never flow back into history.
 - **Internal paths:** Output and `bk run` script paths cannot target Baku Kit internal state; rejected paths fail with `RESERVED_PATH`. See [docs/codegen.md](docs/codegen.md) and [docs/modeling.md](docs/modeling.md).
-- **Modeling scope:** Modeling uses base-mesh data and guards per action; a scene holds at most one generated chair. `bk export` covers `MESH` and non-instanced `EMPTY` objects, including a mechanical clip authored with `bk motion`. History is stored per named session, not in `.blend` files, and GPU rendering was not tested.
+- **Modeling and exchange:** Modeling uses base-mesh data and guards per action; a scene holds at most one generated chair. History belongs to the named session. `bk export` handles static models, mechanical motion or [character clips](docs/phase4-contracts.md) with skeleton, skin and morph animation. Reimport a Baku Kit clip into an empty metre scene. Use `bk anim-deliver` for animation packages. The `web` and `mobile` profiles of `bk deliver` check raw vertex bounds and can reject deformed characters.
 - **Delivery:** `bk deliver` publishes only to a new directory and refuses existing paths, symlinks and protected overlaps. Default delivery includes print single-shell rules; explicit profiles narrow outputs and checks. Print wall thickness and game collision are sampled checks, collision output is a simplified static triangle-mesh candidate, and product capture requires one visible opaque mesh. Delivery accepts no external check reports and does not run material/UV/bake authoring. History snapshots with relative external paths fail `DEPENDENCY_BASE_UNAVAILABLE`; linked libraries and external caches are rejected. See [docs/delivery.md](docs/delivery.md).
 - **Baking and rendering:** CPU Cycles is the tested path. Base-color baking requires a static target without modifiers or shape keys; AO requires a flat-shaded static target; normal baking adds a flat-shaded high source and rejects smooth/sharp/custom normals. Modifiers, shape keys, transparent/glass/complex shaders and high-to-low AO are outside the current bake contracts. General `bk studio` renders output square PNG; product delivery uses a fixed opaque-only capture. See [docs/render.md](docs/render.md), [docs/studio.md](docs/studio.md), [docs/uv.md](docs/uv.md) and [docs/material.md](docs/material.md).
 - **Optimization and copies:** `bk deliver --profile game` derives LOD1 and collision or blocks on `NO_REDUCTION`. `bk asset-copy` requires embedded, extension-free GLBs; PNG repacking supports only 8-bit non-interlaced PNGs and replaces only when strictly smaller; material merging skips named or unequal materials; coordinate conversion emits geometry-only JSON and rejects reflections. See [docs/optimize.md](docs/optimize.md).
@@ -98,16 +116,3 @@ bk asset-copy source.glb --out "$BK_PKG/smaller.glb" \
 ## License
 
 Baku Kit is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Bundled third-party code and fonts retain their [original licenses](viewer/licenses/).
-
-### Phase 4 rigging, animation and simulation commands
-
-Phase 4 works in the same named sessions and metre scenes on the pinned Baku 0.7.5 runtime. A minimal synthetic character rig fixture for tests and hand-keyed examples lives in `examples/synthetic-character.js` (it is a test fixture, not a Phase 5 character generator).
-
-- `bk rig <action> [OPTIONS]` builds and edits armatures from mirrored templates, edits bones, joint positions, names and rest poses, switches IK/FK without wrist jumps and installs grip drivers and limits on two fingers ([docs/rigging.md](docs/rigging.md)).
-- `bk skin <action> [OPTIONS]` generates, mirrors and transfers weights, locates unbound vertices and bad influences during elbow bends and squats, and corrects, normalizes and limits influences per vertex ([docs/skinning.md](docs/skinning.md)).
-- `bk pose <action> [OPTIONS]` and `bk keyframe <action> [OPTIONS]` manage a durable pose library, blend facial shape keys and keyframe gaze and mouth movement, keeping expression and body resets isolated ([docs/poses-facial.md](docs/poses-facial.md)).
-- `bk clip <action> [OPTIONS]` edits keyframes and curves, trims and loops walks, blends clips, maps and retargets bones across proportions and measures foot sliding during ground contact; exported character clips also open in the 4B dual-clip viewer and offline clip reports ([docs/clips.md](docs/clips.md)).
-- `bk sim <action> [OPTIONS]` sets up and bakes rigid bodies, soft bodies and cloth (pin, sewing, wind and colliders), verifies simulation caches against deterministic input fingerprints and gates rendering ([docs/simulation.md](docs/simulation.md)).
-- `bk export PATH` and `bk deliver OUT` export character skeletons, skins, shape keys and named clips with binary track, skeleton and timing verification before publishing; invalid or incomplete track lists fail without overwriting good outputs.
-- `bk render` and `bk deliver` refuse unbaked or stale simulation caches (`UNBAKED_SIMULATION`, `STALE_SIMULATION_CACHE`) before producing renders or delivery packages. Stale caches never fall back silently to live simulation or old cache data.
-- `bk anim-deliver OUT [--clips NAME,...] [--sequence-frames N]` bakes constraints and simulations on a disposable copy, renders a CPU Cycles sequence, exports verified clips and writes a manifest separating editable controls, baked motion and render-only effects while leaving source controls editable on reopen.
