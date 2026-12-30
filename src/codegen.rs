@@ -20,6 +20,8 @@ pub const SCRIPT_SCHEMA: &str = "bk.codegen.script/1";
 
 const CHAIR_JS: &str = include_str!("../scripts/chair.js");
 const EDIT_JS: &str = include_str!("../scripts/edit.js");
+const MATERIAL_JS: &str = include_str!("../scripts/material.js");
+const MOTION_JS: &str = include_str!("../scripts/motion.js");
 const BACKREST_JS: &str = include_str!("../scripts/backrest.js");
 const GEOMETRY_JS: &str = include_str!("../scripts/geometry.js");
 
@@ -1439,6 +1441,170 @@ fn validate_selection(value: &Value) -> Result<Value, OpError> {
     Ok(Value::Object(out))
 }
 
+fn validate_material(params: &Value) -> Result<(), OpError> {
+    let invalid = |msg: &str| OpError::InvalidParams(msg.into());
+    let object = params
+        .as_object()
+        .ok_or_else(|| invalid("expected material object"))?;
+    let allowed: &[&str] = match params["op"].as_str() {
+        Some("assign") => &["op", "part", "slot", "faces"],
+        Some("create" | "update") => &[
+            "op",
+            "part",
+            "slot",
+            "faces",
+            "name",
+            "base_color",
+            "roughness",
+            "metallic",
+            "ior",
+            "alpha",
+        ],
+        _ => return Err(invalid("expected material create, update or assign")),
+    };
+    check_keys(object, allowed, "material")?;
+    if !integer_number(&params["slot"]).is_some_and(|n| n >= 0) {
+        return Err(invalid("expected a nonnegative integer slot"));
+    }
+    let faces = &params["faces"];
+    if faces != "all" {
+        let indices = if let Some(scope) = faces.as_object() {
+            check_keys(scope, &["by", "indices"], "faces")?;
+            if faces["by"] != "indices" {
+                return Err(invalid("expected faces by indices"));
+            }
+            &faces["indices"]
+        } else {
+            faces
+        };
+        let mut seen = BTreeSet::new();
+        if !indices.as_array().is_some_and(|a| {
+            !a.is_empty()
+                && a.iter()
+                    .all(|v| integer_number(v).is_some_and(|n| n >= 0 && seen.insert(n)))
+        }) {
+            return Err(invalid(
+                "expected nonempty, distinct nonnegative face indices",
+            ));
+        }
+    }
+    if let Some(name) = params.get("name") {
+        if !name
+            .as_str()
+            .is_some_and(|s| (1..=63).contains(&js_string_length(s)) && !s.contains('\0'))
+        {
+            return Err(invalid("invalid material name"));
+        }
+    }
+    if let Some(color) = params.get("base_color") {
+        let hex = color.as_str().and_then(|s| s.trim().strip_prefix('#'));
+        if !hex
+            .is_some_and(|s| matches!(s.len(), 3 | 6) && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            && !vec3_f64(color).is_some_and(|rgb| rgb.iter().all(|v| (0.0..=1.0).contains(v)))
+        {
+            return Err(invalid("expected sRGB hex or three channels in 0..1"));
+        }
+    }
+    for key in ["roughness", "metallic", "alpha", "ior"] {
+        let range = if key == "ior" { 1.0..=3.0 } else { 0.0..=1.0 };
+        if params
+            .get(key)
+            .is_some_and(|v| !finite_number(v).is_some_and(|n| range.contains(&n)))
+        {
+            return Err(invalid(&format!("invalid material {key}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_motion(params: &Value) -> Result<(), OpError> {
+    let invalid = |msg: &str| OpError::InvalidParams(msg.into());
+    check_keys(
+        params
+            .as_object()
+            .ok_or_else(|| invalid("expected clip object"))?,
+        &["fps", "frames", "tracks"],
+        "clip",
+    )?;
+    let frames = integer_number(&params["frames"]).unwrap_or_default();
+    if !(2..=1048574).contains(&frames)
+        || !matches!(integer_number(&params["fps"]), Some(1..=32767))
+    {
+        return Err(invalid("expected frames in 2..1048574 and fps in 1..32767"));
+    }
+    let tracks = params["tracks"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| invalid("expected nonempty tracks"))?;
+    let vector = |v: &Value, size| {
+        v.as_array().is_some_and(|a| {
+            a.len() == size
+                && a.iter()
+                    .all(|n| finite_number(n).is_some_and(|x| (x as f32).is_finite()))
+        })
+    };
+    for track in tracks {
+        check_keys(
+            track
+                .as_object()
+                .ok_or_else(|| invalid("expected track object"))?,
+            &[
+                "part",
+                "kind",
+                "axis",
+                "pivot",
+                "limits",
+                "keys",
+                "followers",
+                "interpolation",
+            ],
+            "track",
+        )?;
+        let hinge = track["kind"] == "hinge";
+        if !(hinge || track["kind"] == "rail")
+            || !matches!(track["axis"].as_str(), Some("X" | "Y" | "Z"))
+            || track.get("followers").is_some_and(|v| !v.is_array())
+            || track
+                .get("interpolation")
+                .is_some_and(|v| v != "LINEAR" && v != "BEZIER")
+        {
+            return Err(invalid(
+                "invalid motion kind, axis, followers or interpolation",
+            ));
+        }
+        if (hinge && !vector(&track["pivot"], 3)) || (!hinge && track.get("pivot").is_some()) {
+            return Err(invalid("only hinges require a three-component world pivot"));
+        }
+        let limits = &track["limits"];
+        if !vector(limits, 2) {
+            return Err(invalid("expected two motion limits"));
+        }
+        let (lo, hi) = (limits[0].as_f64().unwrap(), limits[1].as_f64().unwrap());
+        if lo >= hi || (hinge && (lo < -180.0 || hi > 180.0)) {
+            return Err(invalid("invalid motion limits"));
+        }
+        let keys = track["keys"]
+            .as_array()
+            .filter(|a| a.len() >= 2)
+            .ok_or_else(|| invalid("expected at least two keys"))?;
+        let mut last = 0;
+        for key in keys {
+            let frame = integer_number(&key[0]).unwrap_or_default();
+            if !vector(key, 2)
+                || frame <= last
+                || frame > frames
+                || !(lo..=hi).contains(&key[1].as_f64().unwrap())
+            {
+                return Err(invalid(
+                    "expected increasing key frames and values within limits",
+                ));
+            }
+            last = frame;
+        }
+    }
+    Ok(())
+}
+
 fn parse_edit(params: &Value) -> Result<ParsedEdit, OpError> {
     let object = is_object(params)
         .ok_or_else(|| OpError::InvalidParams("edit params must be an object".into()))?;
@@ -1772,6 +1938,7 @@ struct PlanIdentities {
 #[derive(Debug, Clone)]
 struct KnownPart {
     kind: &'static str,
+    root: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1809,6 +1976,9 @@ enum StepOp {
         param_name: String,
     },
     Edit {
+        params: Value,
+    },
+    ScriptStep {
         params: Value,
     },
     Label {
@@ -1880,7 +2050,7 @@ impl Planner {
             if index == 0 && !self.empty_start && kind == "baseline" {
                 self.untrusted_name_sources.insert(revision.clone());
             }
-            if index > 0 && is_whitelisted_kind(&kind) {
+            if (index > 0 || kind != "baseline") && is_whitelisted_kind(&kind) {
                 let gaps = record_gap_entries(record);
                 if !gaps.is_empty() {
                     let has_native = gaps.iter().any(|(gap_kind, _)| gap_kind == "native");
@@ -2037,6 +2207,21 @@ impl Planner {
                         }
                         Ok(edit) => self.emit_edit(&revision, sequence, &kind, edit),
                     }
+                }
+                "material" | "motion" => {
+                    if let Err(error) = check_version(operation) {
+                        self.omit_unknown(
+                            &revision,
+                            sequence,
+                            &kind,
+                            action,
+                            error.reason_code(),
+                            error.describe(),
+                            inferred_parts(&kind, &params),
+                        );
+                        continue;
+                    }
+                    self.emit_script(&revision, sequence, &kind, action, params);
                 }
                 "label" => {
                     if let Err(error) = check_version(operation) {
@@ -2370,6 +2555,150 @@ impl Planner {
             StepOp::Backrest { param_name },
             "bkBackrestSpec",
             "bkSetChairBackrest".to_string(),
+        );
+    }
+
+    fn emit_script(
+        &mut self,
+        revision: &str,
+        sequence: u64,
+        kind: &str,
+        action: Option<String>,
+        mut params: Value,
+    ) {
+        let motion = kind == "motion";
+        let mut ids = Vec::new();
+        let mut untrusted = BTreeSet::new();
+        let mut resolve = |value: &mut Value| -> Result<(), OpError> {
+            let key = value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| OpError::InvalidParams("expected a part ID or name".into()))?;
+            let mut id = key.to_owned();
+            if !self.known_parts.contains_key(key) {
+                if let Some(candidate) = self.known_names.get(key) {
+                    untrusted.extend(self.untrusted_name_sources.iter().cloned());
+                    id = candidate.clone();
+                }
+            }
+            if ids.contains(&id) {
+                return Err(OpError::InvalidParams(format!("repeated part {id}")));
+            }
+            *value = Value::String(id.clone());
+            ids.push(id);
+            Ok(())
+        };
+        let validation = if motion {
+            validate_motion(&params).and_then(|()| {
+                for track in params["tracks"].as_array_mut().unwrap() {
+                    resolve(&mut track["part"])?;
+                    if let Some(followers) =
+                        track.get_mut("followers").and_then(Value::as_array_mut)
+                    {
+                        for follower in followers {
+                            resolve(follower)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        } else if params.is_object() {
+            resolve(&mut params["part"]).and_then(|()| validate_material(&params))
+        } else {
+            Err(OpError::InvalidParams("expected material object".into()))
+        };
+        if let Err(error) = validation {
+            if !motion
+                && !ids.is_empty()
+                && matches!(action.as_deref(), Some("create" | "update" | "assign"))
+            {
+                self.taint_ids(&ids, revision);
+                self.add_omitted(
+                    revision,
+                    sequence,
+                    kind,
+                    action,
+                    "unsupported_material_params",
+                    error.describe(),
+                    Vec::new(),
+                    ids,
+                );
+            } else {
+                self.omit_unknown(
+                    revision,
+                    sequence,
+                    kind,
+                    action,
+                    error.reason_code(),
+                    error.describe(),
+                    inferred_parts(kind, &params),
+                );
+            }
+            return;
+        }
+        let mut affected = ids.clone();
+        if motion {
+            for (id, part) in &self.known_parts {
+                if id != &part.root && ids.contains(&part.root) {
+                    affected.push(id.clone());
+                }
+            }
+        }
+        if let Err((blockers, _)) = self.check_reads(&affected) {
+            untrusted.extend(blockers);
+        }
+        if !untrusted.is_empty() {
+            self.taint_ids(&affected, revision);
+            self.add_omitted(
+                revision,
+                sequence,
+                kind,
+                action,
+                "dependency_blocked",
+                format!("{kind} requires known, untainted part state and trusted references."),
+                untrusted.into_iter().collect(),
+                affected,
+            );
+            return;
+        }
+        if ids.iter().any(|id| {
+            let part = &self.known_parts[id];
+            if motion {
+                &part.root != id
+            } else {
+                part.kind != "MESH"
+            }
+        }) {
+            self.taint_ids(&affected, revision);
+            self.add_omitted(
+                revision,
+                sequence,
+                kind,
+                action,
+                "invalid_target",
+                "Motion requires top-level parts; material requires a mesh.".into(),
+                Vec::new(),
+                affected,
+            );
+            return;
+        }
+        if motion {
+            self.taint_ids(&affected, revision);
+        }
+        let (group, title) = self.group_for_target(&ids[0]);
+        let name = camel_case(kind);
+        self.push_step(
+            revision,
+            sequence,
+            kind,
+            action,
+            affected.clone(),
+            affected,
+            group,
+            title,
+            StepOp::ScriptStep { params },
+            &format!("bk{name}Spec"),
+            format!("bkRun{name}"),
         );
     }
 
@@ -2707,8 +3036,13 @@ impl Planner {
         self.planned_materials
             .extend(identities.material_names.iter().cloned());
         for object in &identities.objects {
-            self.known_parts
-                .insert(object.id.clone(), KnownPart { kind: object.kind });
+            self.known_parts.insert(
+                object.id.clone(),
+                KnownPart {
+                    kind: object.kind,
+                    root: identities.objects[0].id.clone(),
+                },
+            );
             self.known_names
                 .insert(object.name.clone(), object.id.clone());
         }
@@ -2835,7 +3169,15 @@ impl Planner {
 fn is_whitelisted_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "baseline" | "import" | "chair" | "backrest" | "edit" | "label" | "geometry"
+        "baseline"
+            | "import"
+            | "chair"
+            | "backrest"
+            | "edit"
+            | "label"
+            | "geometry"
+            | "motion"
+            | "material"
     )
 }
 
@@ -2867,7 +3209,7 @@ fn record_gap_entries(record: &RevisionRecord) -> Vec<(String, Option<String>)> 
 
 fn operation_action(kind: &str, params: &Value) -> Option<String> {
     match kind {
-        "geometry" => params.get("op").and_then(Value::as_str).map(str::to_string),
+        "geometry" | "material" => params.get("op").and_then(Value::as_str).map(str::to_string),
         "edit" | "label" | "import" => params
             .get("action")
             .and_then(Value::as_str)
@@ -2893,8 +3235,22 @@ fn inferred_parts(kind: &str, params: &Value) -> Vec<String> {
     if kind == "geometry" {
         return geometry_part_id(params).into_iter().collect();
     }
+    if kind == "motion" {
+        return params["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|t| {
+                std::iter::once(&t["part"]).chain(t["followers"].as_array().into_iter().flatten())
+            })
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     params
-        .get("target")
+        .get(if kind == "material" { "part" } else { "target" })
         .and_then(Value::as_str)
         .map(|target| vec![target.to_string()])
         .unwrap_or_default()
@@ -3370,10 +3726,40 @@ function bkParam(name) {
     if has_label {
         out.push_str(RUNTIME_LABEL_JS);
     }
+    if planner
+        .steps
+        .iter()
+        .any(|step| matches!(step.op, StepOp::ScriptStep { .. }))
+    {
+        out.push_str(r#"
+async function bkRunScriptStep(run, revision, spec) {
+  const report = await run(spec);
+  if (!report || report.ok !== true) {
+    const error = report?.error || {};
+    throw new Error("bk codegen: revision " + revision + " failed: " + (error.code || "ERROR") + ": " + (error.message || "missing result"));
+  }
+  return report;
+}
+"#);
+    }
 
     out.push_str(
         "\n// --- Shared implementations (each embedded once; top-level return isolated) ---\n",
     );
+    for (kind, source) in [("material", MATERIAL_JS), ("motion", MOTION_JS)] {
+        if planner.steps.iter().any(|step| step.kind == kind) {
+            writeln!(
+                out,
+                "\n// {kind}.js\nfunction bkImpl{}(params) {{",
+                camel_case(kind)
+            )
+            .unwrap();
+            for line in source.lines() {
+                writeln!(out, "  {line}").unwrap();
+            }
+            writeln!(out, "}}").unwrap();
+        }
+    }
     if has_chair {
         writeln!(
             out,
@@ -3429,7 +3815,7 @@ function bkParam(name) {
 
     writeln!(
         out,
-        "\n// --- Preflight (validates all names, IDs and inputs before the first write) ---"
+        "\n// --- Preflight (scene-dependent checks run at each step) ---"
     )
     .unwrap();
     render_preflight(&mut out, planner);
@@ -3509,17 +3895,22 @@ fn render_step_functions(out: &mut String, step: &PlannedStep) {
             .unwrap();
             writeln!(out, "}}").unwrap();
         }
-        StepOp::Edit { params } => {
+        StepOp::Edit { params } | StepOp::ScriptStep { params } => {
             writeln!(out, "function {}() {{", step.spec_function).unwrap();
             out.push_str(&js_return_literal(params, 2));
             writeln!(out, "}}").unwrap();
             writeln!(out, "async function {}(spec) {{", step.function).unwrap();
-            writeln!(
-                out,
-                "  return await bkRunEditStep({}, spec);",
-                js_string(&step.revision)
-            )
-            .unwrap();
+            let revision = js_string(&step.revision);
+            if matches!(step.op, StepOp::Edit { .. }) {
+                writeln!(out, "  return await bkRunEditStep({revision}, spec);").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  return await bkRunScriptStep(bkImpl{}, {revision}, spec);",
+                    camel_case(&step.kind)
+                )
+                .unwrap();
+            }
             writeln!(out, "}}").unwrap();
         }
         StepOp::Label { labels } => {
@@ -3652,6 +4043,16 @@ fn render_preflight(out: &mut String, planner: &Planner) {
                 )
                 .unwrap();
                 writeln!(out, "  state.{} = spec_{};", step.state_key, step.ordinal).unwrap();
+            }
+            StepOp::ScriptStep { .. } => {
+                let spec = format!("spec_{}", step.ordinal);
+                let revision = js_string(&step.revision);
+                if step.kind == "motion" {
+                    writeln!(out, "  for (const track of {spec}.tracks) bkRequireAvailable(registry, [track.part, ...(track.followers || [])], \"motion part\", {revision});").unwrap();
+                } else {
+                    writeln!(out, "  bkResolveAvailable(registry, {spec}.part, \"material part\", {revision});").unwrap();
+                }
+                writeln!(out, "  state.{} = {spec};", step.state_key).unwrap();
             }
             StepOp::Edit { .. } => {
                 writeln!(
