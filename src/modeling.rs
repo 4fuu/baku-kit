@@ -1584,21 +1584,129 @@ impl Scene<'_> {
         Ok(report)
     }
 
-    fn read_report_rollback(
+    fn read_report_isolated(
         &self,
         code: &str,
         params: Value,
         sequence: u64,
     ) -> Result<Value, BkError> {
-        let mut report = script_result(sync_read(
-            self.adapter,
-            self.session,
-            "script.run",
-            json!({"code": code, "params": params, "rollback": true}),
-        )?)?;
+        if self.config.force_no_start {
+            return Err(BkError::state(
+                "NO_START",
+                "Isolated read-only queries require starting a disposable session",
+            ));
+        }
+        let temp = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
+        let blend = temp.path().join("query.blend");
+        crate::scene::save_copy(self.adapter, self.session, &blend)?;
+        let mut report = crate::scene::with_copy(self.adapter, &blend, |isolated, session| {
+            script_result(sync_mutation(
+                isolated,
+                session,
+                "script.run",
+                json!({"code": code, "params": params}),
+                true,
+            )?)
+        })?;
         check_script_report(&report, "INVALID_PARAMS", "Scene query failed")?;
-        report["sequence"] = json!(sequence);
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("sequence".to_string(), json!(sequence));
+        }
         Ok(report)
+    }
+
+    fn phase4_read_only(&self, command: &Model, sequence: u64) -> Result<Option<Value>, BkError> {
+        let params = match command {
+            Model::Rig { action, options } => {
+                if !matches!(action.as_str(), "inspect" | "measure") {
+                    return Ok(None);
+                }
+                Some((RIG_JS, phase4_params(command.name(), action, options)?))
+            }
+            Model::Skin { action, options } => {
+                if !matches!(action.as_str(), "inspect" | "audit") {
+                    return Ok(None);
+                }
+                Some((SKIN_JS, phase4_params(command.name(), action, options)?))
+            }
+            Model::Pose { action, options } => {
+                if !command.is_read_only() {
+                    return Ok(None);
+                }
+                match action.as_str() {
+                    "library_list" => {
+                        let params = phase4_params(command.name(), action, options)?;
+                        let dir = pose_library_dir(self.config, &params)?;
+                        let mut names = Vec::new();
+                        if dir.is_dir() {
+                            for entry in fs::read_dir(&dir).map_err(|e| {
+                                io_error(format!("Could not list pose library: {e}"))
+                            })? {
+                                let entry = entry
+                                    .map_err(|e| io_error(format!("Pose library read: {e}")))?;
+                                let fname = entry.file_name().to_string_lossy().into_owned();
+                                if let Some(base) = fname.strip_suffix(".pose.json") {
+                                    if valid_pose_name(base) && entry.path().is_file() {
+                                        names.push(base.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        names.sort();
+                        return Ok(Some(json!({
+                            "ok": true, "action": "library_list",
+                            "library": dir.display().to_string(),
+                            "poses": names, "sequence": sequence,
+                        })));
+                    }
+                    "library_save" => {
+                        let params = phase4_params(command.name(), action, options)?;
+                        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                        pose_library_file(self.config, &params, name)?;
+                        let mut capture = params.clone();
+                        capture["action"] = json!("capture_pose");
+                        let report = self.read_report_isolated(POSE_JS, capture, sequence)?;
+                        let pose = report.get("pose").cloned().ok_or_else(|| {
+                            BkError::state(
+                                "INVALID_POSE",
+                                "Pose capture script did not return a pose object",
+                            )
+                        })?;
+                        let path = write_pose_library_entry(self.config, &params, name, pose)?;
+                        return Ok(Some(json!({
+                            "ok": true, "action": "library_save", "name": name,
+                            "library": pose_library_dir(self.config, &params)?.display().to_string(),
+                            "path": path.display().to_string(), "saved": true,
+                            "sequence": sequence,
+                        })));
+                    }
+                    _ => Some((POSE_JS, phase4_params(command.name(), action, options)?)),
+                }
+            }
+            Model::Keyframe { action, options } => {
+                if action != "inspect" {
+                    return Ok(None);
+                }
+                Some((KEYFRAME_JS, phase4_params(command.name(), action, options)?))
+            }
+            Model::Clip { action, options } => {
+                if !matches!(action.as_str(), "inspect" | "measure" | "foot_slide") {
+                    return Ok(None);
+                }
+                Some((CLIP_JS, phase4_params(command.name(), action, options)?))
+            }
+            Model::Sim { action, options } => {
+                if !matches!(action.as_str(), "inspect" | "verify" | "replay" | "gate") {
+                    return Ok(None);
+                }
+                Some((SIM_JS, phase4_params(command.name(), action, options)?))
+            }
+            _ => None,
+        };
+        match params {
+            Some((code, params)) => self.read_report_isolated(code, params, sequence).map(Some),
+            None => Ok(None),
+        }
     }
 
     fn apply(&self, command: Model, expected: Option<u64>) -> Result<Value, BkError> {
@@ -1636,6 +1744,9 @@ impl Scene<'_> {
         }
         if let Model::Picking { action, options } = &command {
             return self.picking(action, options, head.sequence);
+        }
+        if let Some(value) = self.phase4_read_only(&command, head.sequence)? {
+            return Ok(value);
         }
         if let Model::Codegen {
             variant,
@@ -1803,7 +1914,6 @@ impl Scene<'_> {
             )
         };
         let kind = command.name();
-        let phase4_read_only = command.is_read_only();
         let labels = |spec: &str| parse_json_object(spec, "labels", &mut false);
         let glb = include_str!("../scripts/glb.js");
         match command {
@@ -1890,128 +2000,27 @@ impl Scene<'_> {
             }
             Model::Rig { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                if phase4_read_only {
-                    self.read_report_rollback(RIG_JS, params, head.sequence)
-                } else {
-                    self.edit(&baseline(&head)?, kind, RIG_JS, params)
-                }
+                self.edit(&baseline(&head)?, kind, RIG_JS, params)
             }
             Model::Skin { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                if phase4_read_only {
-                    self.read_report_rollback(SKIN_JS, params, head.sequence)
-                } else {
-                    self.edit(&baseline(&head)?, kind, SKIN_JS, params)
-                }
+                self.edit(&baseline(&head)?, kind, SKIN_JS, params)
             }
             Model::Pose { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                match action.as_str() {
-                    "library_list" => {
-                        let dir = pose_library_dir(self.config, &params)?;
-                        let mut names = Vec::new();
-                        if dir.is_dir() {
-                            for entry in fs::read_dir(&dir).map_err(|e| {
-                                io_error(format!("Could not list pose library: {e}"))
-                            })? {
-                                let entry = entry
-                                    .map_err(|e| io_error(format!("Pose library read: {e}")))?;
-                                let fname = entry.file_name().to_string_lossy().into_owned();
-                                if let Some(base) = fname.strip_suffix(".pose.json") {
-                                    if valid_pose_name(base) && entry.path().is_file() {
-                                        names.push(base.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                        names.sort();
-                        Ok(
-                            json!({"ok": true, "action": "library_list", "library": dir.display().to_string(), "poses": names, "sequence": head.sequence}),
-                        )
-                    }
-                    "library_save" => {
-                        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                        pose_library_file(self.config, &params, name)?;
-                        let mut capture = params.clone();
-                        capture["action"] = json!("capture_pose");
-                        let report = self.read_report_rollback(POSE_JS, capture, head.sequence)?;
-                        let pose = report.get("pose").cloned().ok_or_else(|| {
-                            BkError::state(
-                                "INVALID_POSE",
-                                "Pose capture script did not return a pose object",
-                            )
-                        })?;
-                        let path = write_pose_library_entry(self.config, &params, name, pose)?;
-                        Ok(json!({
-                            "ok": true, "action": "library_save", "name": name,
-                            "library": pose_library_dir(self.config, &params)?.display().to_string(),
-                            "path": path.display().to_string(), "saved": true,
-                            "sequence": head.sequence,
-                        }))
-                    }
-                    "library_load" => {
-                        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                        let path = pose_library_file(self.config, &params, name)?;
-                        let bytes = fs::read(&path).map_err(|e| {
-                            if e.kind() == std::io::ErrorKind::NotFound {
-                                BkError::new(
-                                    "POSE_NOT_FOUND",
-                                    format!("Pose library entry {name:?} does not exist"),
-                                    EXIT_NOT_FOUND,
-                                )
-                            } else {
-                                io_error(format!("Could not read pose library entry: {e}"))
-                            }
-                        })?;
-                        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                            BkError::state(
-                                "INVALID_POSE",
-                                format!("Corrupt pose library file {}: {e}", path.display()),
-                            )
-                        })?;
-                        let pose = doc.get("pose").cloned().unwrap_or(doc);
-                        if !pose.is_object() {
-                            return Err(BkError::state(
-                                "INVALID_POSE",
-                                format!("Pose library entry {name:?} has no pose object"),
-                            ));
-                        }
-                        let mut apply_params = params.clone();
-                        apply_params["pose"] = pose;
-                        self.edit(&baseline(&head)?, kind, POSE_JS, apply_params)
-                    }
-                    _ => {
-                        if phase4_read_only {
-                            self.read_report_rollback(POSE_JS, params, head.sequence)
-                        } else {
-                            self.edit(&baseline(&head)?, kind, POSE_JS, params)
-                        }
-                    }
-                }
+                self.edit(&baseline(&head)?, kind, POSE_JS, params)
             }
             Model::Keyframe { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                if phase4_read_only {
-                    self.read_report_rollback(KEYFRAME_JS, params, head.sequence)
-                } else {
-                    self.edit(&baseline(&head)?, kind, KEYFRAME_JS, params)
-                }
+                self.edit(&baseline(&head)?, kind, KEYFRAME_JS, params)
             }
             Model::Clip { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                if phase4_read_only {
-                    self.read_report_rollback(CLIP_JS, params, head.sequence)
-                } else {
-                    self.edit(&baseline(&head)?, kind, CLIP_JS, params)
-                }
+                self.edit(&baseline(&head)?, kind, CLIP_JS, params)
             }
             Model::Sim { action, options } => {
                 let params = phase4_params(kind, &action, &options)?;
-                if phase4_read_only {
-                    self.read_report_rollback(SIM_JS, params, head.sequence)
-                } else {
-                    self.edit(&baseline(&head)?, kind, SIM_JS, params)
-                }
+                self.edit(&baseline(&head)?, kind, SIM_JS, params)
             }
             Model::Geometry { op, part, options } => {
                 let params = part_params(kind, &op, &part, Some(&options))?;

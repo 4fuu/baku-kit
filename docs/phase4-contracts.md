@@ -219,10 +219,45 @@ Scene properties managed by `bk` (exported in `scenes[0].extras` and checked on 
     `use_limit_<axis>=true`, `min_<axis>`, `max_<axis>` in radians): note `pb.rotation_euler` is the
     pre-constraint channel while constrained pose lives in evaluated `pb.matrix`. Verify limits on
     the evaluated pose bone orientation (matrix) after `C.view_layer.update()`.
-11. **`script.run` read-only rollback:** `sync_read` on `bk` modeling commands now passes
-    `rollback: true` for Phase 4 read-only actions (`src/modeling.rs` `read_report_rollback`).
-    Baku restores `scene.frame_current`, pose channels and shape keys automatically after
-    `rollback: true` returns — verified in real session. Do not write `fs` or call `ba.*` inside them.
+11. **Phase 4 read-only commands run on an isolated disposable copy (updated, supersedes old rollback note):**
+    `src/modeling.rs` `phase4_read_only` runs all Phase 4 read-only actions (`rig` `inspect`/`measure`,
+    `skin` `inspect`/`audit`, `pose` `inspect`/`capture_pose`/`library_save`, `keyframe` `inspect`,
+    `clip` `inspect`/`measure`/`foot_slide`, `sim` `inspect`/`verify`/`replay`/`gate`) on an **isolated
+    disposable session opened on a `session.save {copy:true}` snapshot of the live scene**, and returns
+    early BEFORE `check_live` (same pattern as `bk export` and `bk validate`).
+    Why: Baku's `rollback: true` leaves internal depsgraph/armature state slightly different from the
+    saved snapshot diff in some cases (observed: `ArmRig` marked changed in `snapshot.diff` after two
+    `rollback: true` calls -> next write fails with `UNTRACKED_CHANGES`). Running read-only scripts on
+    an isolated copy never touches or dirties the live scene and never triggers `check_live`.
+    Consequences for script authors:
+    - Read-only actions run in a **normal `script.run` (`atomic: true`)**, NOT under `rollback: true`.
+      You may freely call `scene.frame_set(f)`, `C.view_layer.update()`, `ob.evaluated_get(dg).to_mesh()`
+      etc. Avoid heavy persistent side effects (`bpy.ops` writes, `ba.*` bakes, `session.save`, `fs` writes),
+      since the query is meant to be read-only (and `with_copy` isolates the runtime anyway). Never mutate
+      and rely on rollback; just measure and return. Returning `{ ok: false, error: { code, message, hint } }`
+      produces a `bk` exit-2 error with that `error.code` (report non-object returns are accepted too).
+    - Never write custom properties (`ob["..."] = ...`) in read-only actions.
+    - Each isolated read-only call starts a fresh disposable Baku session (~0.5 s overhead per call),
+      so batch frames inside a single `measure`/`replay` call instead of calling `measure` per frame.
+    - Keep point caches in memory (`use_disk_cache: false`, the default): memory point caches embed
+      into `.blend` (verified for cloth, soft-body and rigid-body world caches), so they survive both
+      `session.save` and `save_copy` into the isolated query session. External disk caches or
+      `to_keyframes` simulations that depend on files outside the `.blend` may not resolve in a
+      copy-only session.
+    - **Rigid-body native `is_outdated` false positive (measured)**: in Baku 0.7.5,
+      `bake.physics({kind:"RIGIDBODY", solver:"BULLET", to_keyframes:false})` produces a `point_cache`
+      with `is_baked=true, is_outdated=false` immediately after bake, but the very next
+      `view_layer.update()` or `frame_set()` flips `is_outdated` to `true` with NO input changes, even
+      after save/reopen — while the cached frame positions (`matrix_world`) replay bit-identically.
+      Therefore `point_cache.is_outdated` is NOT a usable staleness oracle for rigid bodies. For
+      rigid bodies either (recommended) bake with `to_keyframes: true` (writes LINEAR location/rotation
+      keyframes per sampled frame and removes active rigid-body simulation from those bodies; replays
+      identically after reopen with zero point-cache dependency), or keep `to_keyframes: false` and
+      gate rigid bodies on `is_baked === true` PLUS your deterministic `bk_sim_manifest` input
+      fingerprint (never on native `is_outdated`). `STALE_SIMULATION_CACHE` is determined by the
+      fingerprint mismatch (plus `!is_baked` for missing cache), not by native `is_outdated` for rigid
+      bodies. If you use `to_keyframes: true`, record `storage: "keyframes"` in the manifest entry and
+      still reject stale fingerprints (changed collider -> new fingerprint != cached fingerprint).
 12. **Character GLB export/import pipeline (coordinator-owned `scripts/glb.js` + `src/scene/animation.rs`):**
     - Triggered when `scene["bk_clip_kind"] == "character"` or `scene["bk_clips"] != null`.
     - Exports with `ACTIONS` mode (`export_anim_slide_to_zero=true`, `export_force_sampling=true`,
