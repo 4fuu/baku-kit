@@ -139,7 +139,9 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ### 4E: Body poses and facial animation
 
-- [ ] Save and reuse body poses from a pose library. Blend facial shape keys and keyframe gaze and mouth movement. Reset the expression without changing the body pose, then reset the body without losing the facial animation.
+- [x] Save and reuse body poses from a pose library. Blend facial shape keys and keyframe gaze and mouth movement. Reset the expression without changing the body pose, then reset the body without losing the facial animation.
+
+**Verified on Linux x64 with Baku 0.7.5:** A saved [body pose](docs/poses-facial.md) matched in a fresh session. The [facial animation checks](tests/poses_face.py) measured less than 0.000001 m of error in the three-shape blend. Resetting the expression preserved the body across 25 frames. Resetting the body kept the eyes moving, and both Walk and Wave retained their eye curves after reopening.
 
 ### 4F: Clip editing and retargeting
 
