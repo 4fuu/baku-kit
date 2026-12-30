@@ -2007,7 +2007,36 @@ impl Scene<'_> {
                 self.edit(&baseline(&head)?, kind, SKIN_JS, params)
             }
             Model::Pose { action, options } => {
-                let params = phase4_params(kind, &action, &options)?;
+                let mut params = phase4_params(kind, &action, &options)?;
+                if action == "library_load" {
+                    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let path = pose_library_file(self.config, &params, name)?;
+                    let bytes = fs::read(&path).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            BkError::new(
+                                "POSE_NOT_FOUND",
+                                format!("Pose library entry {name:?} does not exist"),
+                                EXIT_NOT_FOUND,
+                            )
+                        } else {
+                            io_error(format!("Could not read pose library entry: {e}"))
+                        }
+                    })?;
+                    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                        BkError::state(
+                            "INVALID_POSE",
+                            format!("Corrupt pose library file {}: {e}", path.display()),
+                        )
+                    })?;
+                    let pose = doc.get("pose").cloned().unwrap_or(doc);
+                    if !pose.is_object() {
+                        return Err(BkError::state(
+                            "INVALID_POSE",
+                            format!("Pose library entry {name:?} has no pose object"),
+                        ));
+                    }
+                    params["pose"] = pose;
+                }
                 self.edit(&baseline(&head)?, kind, POSE_JS, params)
             }
             Model::Keyframe { action, options } => {
