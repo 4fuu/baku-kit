@@ -75,6 +75,14 @@ jobs:
           npm ci --prefix viewer
           python3 tests/clips.py --output "$RUNNER_TEMP/clips"
           CHROME=$(command -v google-chrome) python3 tests/report.py "$RUNNER_TEMP/clips/fast.glb" "$RUNNER_TEMP/clips/slow.glb"
+      - name: Check character animation, simulation caches and delivery
+        run: |
+          export CHROME="$(command -v google-chrome)"
+          for suite in rigging skinning poses_face clips_edit physics render_deliver_gates character_glb anim_delivery phase4_acceptance; do
+            echo "::group::$suite"
+            python3 "tests/$suite.py"
+            echo '::endgroup::'
+          done
       - run: python3 tests/modeling.py
       - run: python3 tests/surfaces.py
       - name: Run Baku script suites
