@@ -67,24 +67,35 @@ Parameters:
 | `falloff_power` | number > 0 | `4.0` | Inverse power exponent |
 | `radius` | number > 0 | none | Optional Gaussian distance window (meters) |
 | `eps` | number > 0 | `0.005` | Distance epsilon (meters) |
+| `side_margin` | number >= 0 | `0.02` | Rest world X half-width of the central band (meters) |
 
 `segment` algorithm (armature space; equivalent to world space under rigid transforms):
 
 1. Candidate bones are `bone_filter` if supplied, otherwise every bone with
    `use_deform !== false` except `root`.
-2. Transform the mesh base vertex into armature space. For each candidate bone segment
-   `[head_local, tail_local]`, compute the closest-point distance `d_b`.
-3. Raw weight `r_b = (d_b + eps)^(-falloff_power)`. When `radius` is given, multiply by
+2. For each vertex, determine its side from rest world X: `x > side_margin` is side `L`,
+   `x < -side_margin` is side `R`, otherwise the central band. For side `L`, candidate
+   bones ending in `.R` are removed before weighting; for side `R`, candidate bones ending
+   in `.L` are removed. This is a hard same-side constraint: every vertex outside the
+   central band receives exactly zero weight from opposite-suffix bones, so generated
+   weights are mirror-symmetric with no cross-side leakage. Center bones without a
+   `.L`/`.R` suffix remain available everywhere, so no vertex becomes unbound on the
+   fixture or symmetric test meshes. This generator guarantee is independent of the
+   `audit` threshold `cross_side_threshold = 0.15`, which is only an anomaly detector.
+3. Transform the mesh base vertex into armature space. For each remaining candidate bone
+   segment `[head_local, tail_local]`, compute the closest-point distance `d_b`.
+4. Raw weight `r_b = (d_b + eps)^(-falloff_power)`. When `radius` is given, multiply by
    `exp(-(d_b / radius)^2)`.
-4. Keep the largest `max_influences` raw weights (ties broken by bone name), normalize
+5. Keep the largest `max_influences` raw weights (ties broken by bone name), normalize
    them so their sum is 1, and write one vertex group per used bone.
-5. Remove existing vertex groups first, then create only the used groups. Reuse the first
+6. Remove existing vertex groups first, then create only the used groups. Reuse the first
    `ARMATURE` modifier (setting its object to `rig`) or create one named `Armature`; parent
    the mesh to `rig` with `matrix_parent_inverse` preserving its world transform.
 
 `auto` runs `ARMATURE_AUTO`, filters non-listed groups when `bone_filter` is supplied,
-keeps the top `max_influences` weights, normalizes them, and rewrites clean groups. It also
-ensures the `ARMATURE` modifier and parent link.
+applies the same opposite-side suffix filter outside `side_margin`, keeps the top
+`max_influences` weights, normalizes them, and rewrites clean groups. It also ensures the
+`ARMATURE` modifier and parent link.
 
 Returns:
 
@@ -93,6 +104,7 @@ Returns:
   "ok": true, "changed": true, "action": "generate",
   "part": "SynthBody", "rig": "SynthRig", "method": "segment",
   "vertices": 500, "groups_created": ["hips", "..."], "max_influences": 4,
+  "side_margin": 0.02,
   "min_weight_sum": 0.9999999, "max_weight_sum": 1.0000001,
   "zero_weight_vertices": [],
   "modifier": {"modifier": "Armature", "created": false},
@@ -101,8 +113,10 @@ Returns:
 ```
 
 Measured on `SynthBody`: 500 vertices, 19 groups (all bones except `root`), weight sums
-within `2e-7` of 1, zero unbound vertices, and a vertex at the middle of `upper_arm.L`
-gets dominant `upper_arm.L` weight above `0.99` with `upper_arm.R` below `0.05`.
+within `2e-7` of 1, zero unbound vertices, maximum opposite-side `.L`/`.R` weight for all
+vertices with `|X| > 0.02` is exactly `0`, generated left/right mirror error is below
+`1e-5`, and a vertex at the middle of `upper_arm.L` gets dominant `upper_arm.L` weight
+above `0.99` with `upper_arm.R` below `0.05`.
 
 ### `mirror`
 
@@ -116,16 +130,28 @@ Parameters:
 | `plane_origin` | number | `0.0` | Plane coordinate along `axis` |
 | `direction` | `"left_to_right"` or `"right_to_left"` | `"left_to_right"` | Positive side to negative side, or reverse |
 | `tolerance` | number >= 0 | `1e-3` | Maximum mirror match distance in object local units |
-| `strict` | bool | `false` | Fail before writing when any source vertex is unmatched |
-| `normalize` | bool | `true` | Normalize each copied target vertex to sum 1 |
+| `strict` | bool | `false` | Fail before writing on unmatched vertices or many-to-one target collisions |
+| `normalize` | bool | `true` | Accepted for compatibility; target weights are always normalized to sum 1 |
 
 Mirroring operates in the mesh object's local coordinates. For each source-side vertex
 `v` (coordinate along `axis` strictly on the source side of `plane_origin`), the mirrored
 point reflects that coordinate across `plane_origin`, then the nearest target-side vertex
 is searched. If its distance exceeds `tolerance`, the source vertex is recorded in
 `unmatched_vertices` and not written. Bone groups map by exact suffix swap:
-`.L -> .R`, `.R -> .L`, all other names map to themselves. Matched target vertices have
-all existing groups cleared and replaced by the mapped source weights.
+`.L -> .R`, `.R -> .L`, all other names map to themselves.
+
+Weights are aggregated per target vertex before writing, never written independently per
+source. All source vertices that map to the same target have their mapped weights summed
+by group name, then the target's non-zero weights are normalized to sum exactly 1. A
+multi-source target therefore gets a normalized blend (for example `hand.R=0.5` and
+`forearm.R=0.5`), never a weight sum of 2. Every successful mirror guarantees that each
+non-empty target vertex has weight sum 1 within `1e-5`.
+
+With `strict: true`, any many-to-one mapping (multiple source vertices matched to the
+same target vertex) is rejected before writing with error code `MIRROR_AMBIGUOUS`; the
+scene, weights and history sequence stay unchanged. With `strict: false` (default),
+collisions are allowed and resolved by the per-target aggregation above. `collision_count`
+and `collisions` report every affected target and its source indices.
 
 Returns:
 
@@ -137,13 +163,17 @@ Returns:
   "mirrored_vertices": 239, "matched_vertices": 239,
   "unmatched_vertices": [{"index": 0, "position": [0.1, 0.2, 0.3],
                           "nearest_distance": 0.02, "mirror": [-0.1, 0.2, 0.3]}],
-  "unmatched_count": 0, "max_mirror_distance": 9.18e-18, "normalized": true
+  "unmatched_count": 0, "collision_count": 0, "collisions": [],
+  "max_mirror_distance": 9.18e-18, "normalized": true, "normalize_requested": true
 }
 ```
 
 On the 500-vertex symmetric fixture, 239 positive-X vertices matched 239 negative-X
 vertices with `max_mirror_distance < 1e-17`; copied weights match mapped source weights
-within `1e-5`.
+within `1e-5`, all non-empty sums are 1, and there are zero collisions. On a 3-vertex
+multi-to-one mesh (`[[1,0,0],[1.0005,0,0],[-1,0,0]]`), `strict: true` returns
+`MIRROR_AMBIGUOUS` with unchanged history and weights, while `strict: false` writes one
+target with two normalized groups (0.5/0.5) and sum 1.
 
 ### `transfer`
 
@@ -376,6 +406,7 @@ Returns `vertex_count`, `vertex_groups` (`[{name, bone, nonzero_vertices}]`, ali
 | `INVALID_SKIN` | Invalid parameter value, missing required parameter, unknown bone in explicit pose or `bone_filter`, negative/non-finite weight, out-of-range vertex index, missing group, zero-weight vertex with `skip_zero: false`, or unknown transfer method |
 | `AMBIGUOUS_TARGET` | Multiple armatures or meshes match an omitted or given target parameter |
 | `TARGET_NOT_FOUND` | No armature or mesh matches the requested name or `bk_id` |
+| `MIRROR_AMBIGUOUS` | `mirror` with `strict: true` found multiple source vertices mapping to one target vertex |
 | `NOT_IMPLEMENTED` | Unknown `bk skin` action name |
 | `INVALID_ARGUMENT` | Rust-level CLI option parsing failure, such as passing `action` inside `OPTIONS` |
 
@@ -408,9 +439,11 @@ Returns `vertex_count`, `vertex_groups` (`[{name, bone, nonzero_vertices}]`, ali
 - Read-only `inspect` and `audit` run in an isolated session copy (coordinator update
   `71fdc45`), so they do not modify or dirty the live scene or its history. They still do
   not write files, call `bpy.ops`, or call `ba.*`.
-- The coordinator-owned test `tests/character_glb.py` still expects the old stub behavior
-  `bk skin generate {}` -> `NOT_IMPLEMENTED`; it needs its stub assertion updated to the
-  implemented `generate` contract.
+- `generate`'s same-side constraint applies to bone names ending in `.L` or `.R`;
+  vertices inside the central band `|X| <= side_margin` may still receive both sides, and
+  bones without a side suffix are always eligible. The coordinator-owned
+  `tests/character_glb.py` should exercise the implemented `generate` action; this test
+  suite covers the full 4D contract including the strict cross-side zero assertion.
 
 ## Verification
 
@@ -424,5 +457,5 @@ python3 tests/skinning.py
 
 `tests/skinning.py` runs the full generate, mirror, transfer, audit, injection, repair,
 normalize, limit, GLB binary influence check, negative CLI input checks and checker
-self-tests against real Baku 0.7.5 sessions. It completes in roughly 23 seconds on a
+self-tests against real Baku 0.7.5 sessions. It completes in roughly 31 seconds on a
 2-core orb and closes every named session in a `finally` block.

@@ -447,8 +447,12 @@ function generateSegmentWeights(rigObj, ob, opts) {
   const zeroVerts = [];
   for (let vi = 0; vi < n; vi++) {
     const pArm = matApply(rigWInv, base[vi]);
+    const wx = base[vi][0];
+    const side = wx > opts.sideMargin ? "L" : (wx < -opts.sideMargin ? "R" : null);
     const cand = [];
     for (const s of segs) {
+      if (side === "L" && s.name.length >= 2 && s.name.slice(-2) === ".R") continue;
+      if (side === "R" && s.name.length >= 2 && s.name.slice(-2) === ".L") continue;
       const d = pointSegmentDistance(pArm, s.head, s.tail).distance;
       let w = Math.pow(d + eps, -power);
       if (radius !== null && radius !== undefined) w *= Math.exp(-(d / radius) * (d / radius));
@@ -517,6 +521,11 @@ function skinGenerate() {
     if (!isFiniteNumber(req.eps) || req.eps <= 0) return fail("INVALID_SKIN", "eps must be a positive number", "");
     eps = Number(req.eps);
   }
+  let sideMargin = 0.02;
+  if (req.side_margin !== undefined && req.side_margin !== null) {
+    if (!isFiniteNumber(req.side_margin) || req.side_margin < 0) return fail("INVALID_SKIN", "side_margin must be a non-negative number in meters", "");
+    sideMargin = Number(req.side_margin);
+  }
   let boneFilter = null;
   if (req.bone_filter !== undefined && req.bone_filter !== null) {
     if (!Array.isArray(req.bone_filter) || req.bone_filter.length === 0) return fail("INVALID_SKIN", "bone_filter must be a non-empty array of bone names", "");
@@ -536,6 +545,7 @@ function skinGenerate() {
       radius: radius,
       eps: eps,
       boneFilter: boneFilter,
+      sideMargin: sideMargin,
     });
     if (result.error) return result.error;
     writeAllWeights(ob, result.weightsByVertex, result.groupOrder);
@@ -559,10 +569,15 @@ function skinGenerate() {
     let minSum = Infinity, maxSum = -Infinity;
     const allowedFilter = boneFilter ? {} : null;
     if (allowedFilter) for (const nm of boneFilter) allowedFilter[nm] = true;
+    const autoBaseWorld = baseWorldCoords(ob);
     for (let vi = 0; vi < n; vi++) {
+      const wx = autoBaseWorld[vi][0];
+      const side = wx > sideMargin ? "L" : (wx < -sideMargin ? "R" : null);
       const entries = [];
       for (const nm of Object.keys(raw[vi].groups)) {
         if (allowedFilter && allowedFilter[nm] !== true) continue;
+        if (side === "L" && nm.length >= 2 && nm.slice(-2) === ".R") continue;
+        if (side === "R" && nm.length >= 2 && nm.slice(-2) === ".L") continue;
         entries.push({ name: nm, weight: raw[vi].groups[nm] });
       }
       entries.sort((a, b) => {
@@ -630,6 +645,7 @@ function skinGenerate() {
     vertices: result.vertices,
     groups_created: result.groupOrder,
     max_influences: maxInfluences,
+    side_margin: sideMargin,
     min_weight_sum: minAfter,
     max_weight_sum: maxAfter,
     zero_weight_vertices: result.zeroVerts,
@@ -713,32 +729,53 @@ function skinMirror() {
       pairs.push({ src: svi, dst: best, distance: dist });
     }
   }
+  const targetSources = {};
+  for (const pair of pairs) {
+    if (!targetSources[pair.dst]) targetSources[pair.dst] = [];
+    targetSources[pair.dst].push(pair.src);
+  }
+  const collisions = [];
+  for (const dstText of Object.keys(targetSources)) {
+    const srcs = targetSources[dstText];
+    if (srcs.length > 1) {
+      collisions.push({ target: Number(dstText), sources: srcs.slice() });
+    }
+  }
   if (strict && unmatched.length > 0) {
     return fail("INVALID_SKIN", "strict mirror found " + unmatched.length + " unmatched source vertices", "Increase tolerance or disable strict.");
   }
+  if (strict && collisions.length > 0) {
+    return fail("MIRROR_AMBIGUOUS", "strict mirror found " + collisions.length + " target vertices mapped from multiple source vertices", "Increase tolerance to reduce collisions or use strict:false to average colliding source weights.");
+  }
   const nameToGroup = {};
   for (let i = 0; i < ob.vertex_groups.length; i++) nameToGroup[ob.vertex_groups[i].name] = ob.vertex_groups[i];
-  const writes = [];
+  const mergedByTarget = {};
   for (const pair of pairs) {
-    const mapped = {};
+    const dst = pair.dst;
+    if (!mergedByTarget[dst]) mergedByTarget[dst] = {};
     const srcGroups = sourceWeights[pair.src].groups;
     for (const nm of Object.keys(srcGroups)) {
       const targetName = mapMirrorBone(nm);
-      mapped[targetName] = (mapped[targetName] || 0) + srcGroups[nm];
+      mergedByTarget[dst][targetName] = (mergedByTarget[dst][targetName] || 0) + srcGroups[nm];
     }
+  }
+  const writes = [];
+  const dstKeys = Object.keys(mergedByTarget).map(Number).sort((a, b) => a - b);
+  for (const dst of dstKeys) {
+    const mapped = mergedByTarget[dst];
     let sum = 0;
     for (const k of Object.keys(mapped)) sum += mapped[k];
-    if (normalize && sum > 0) {
-      for (const k of Object.keys(mapped)) mapped[k] = mapped[k] / sum;
+    const finalMap = {};
+    if (sum > 0) {
+      for (const k of Object.keys(mapped)) {
+        const nw = mapped[k] / sum;
+        if (nw > 0) finalMap[k] = nw;
+      }
     }
-    writes.push({ dst: pair.dst, mapped: mapped });
+    writes.push({ dst: dst, mapped: finalMap });
   }
-  const touched = {};
   for (const w of writes) {
-    if (!touched[w.dst]) {
-      removeVertexFromAllGroups(ob, w.dst);
-      touched[w.dst] = true;
-    }
+    removeVertexFromAllGroups(ob, w.dst);
     for (const nm of Object.keys(w.mapped)) {
       const weight = w.mapped[nm];
       if (!(weight > 0)) continue;
@@ -757,11 +794,14 @@ function skinMirror() {
     plane_origin: planeOrigin,
     direction: direction,
     mirrored_vertices: mappedCount,
-    matched_vertices: mappedCount,
+    matched_vertices: pairs.length,
     unmatched_vertices: unmatched,
     unmatched_count: unmatched.length,
+    collision_count: collisions.length,
+    collisions: collisions,
     max_mirror_distance: maxDist,
-    normalized: normalize,
+    normalized: true,
+    normalize_requested: normalize,
   };
 }
 
