@@ -179,7 +179,34 @@ def cloth(session, root):
         stale()
     new = sim(session, 'bake')['manifest']['Sheet']['fingerprint']
     assert new != old
-    reopen(session, 'Sheet', root / 'rebaked.blend')
+    windy = reopen(session, 'Sheet', root / 'rebaked.blend')
+    wind = 'const w = D.objects.get("Wind").field; '
+    script_query(session, wind + 'w.use_max_distance = true; w.distance_max = .01; return true;')
+    print('limited wind:', stale())
+    assert sim(session, 'gate', purpose='render', device='CPU')['code'] == STALE
+    sim(session, 'bake')
+    assert sim(session, 'verify')['valid']
+    limited = replay(session, 'Sheet')
+    offsets = [max(map(math.dist, a['vertices'], b['vertices'])) for a, b in zip(windy, limited)]
+    print('wind cutoff max displacement, frame 8:', max(offsets), offsets[7])
+    assert max(offsets) > .02 and offsets[7] > .01
+    for prop in ['distance_min', 'falloff_power']:
+        assert script_query(session, wind + f'''
+            if (!("{prop}" in w)) return false;
+            w.{prop} += .005;
+            return true;
+        ''')
+        stale()
+        sim(session, 'bake')
+        assert sim(session, 'verify')['valid']
+    script_query(session, '''
+        const cloth = D.objects.get("Sheet").modifiers.get("Cloth");
+        cloth.settings.effector_weights.turbulence = .25;
+        return true;
+    ''')
+    stale()
+    sim(session, 'bake')
+    assert sim(session, 'verify')['valid']
 
 
 if __name__ == '__main__':
