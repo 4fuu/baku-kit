@@ -1,5 +1,5 @@
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import type { Object3D } from 'three';
+import type { AnimationClip, Object3D } from 'three';
 import {
   clampOpacity,
   displaySceneName,
@@ -51,6 +51,7 @@ type ToolName = 'dimensions' | 'wireframe' | 'reference' | 'projection';
 type BlockingState = 'connecting' | 'reconnect' | 'loading' | 'empty' | 'manifest-error' | 'load-error';
 
 export interface ViewerSnapshot {
+  playback: SceneView['playback'];
   version: string;
   manifestUrl: string;
   connection: ConnectionState;
@@ -136,6 +137,7 @@ interface TargetModel {
 
 interface ParsedModel {
   root: Object3D;
+  clip: AnimationClip | undefined;
   associations: GltfAssociations | null;
 }
 
@@ -291,6 +293,10 @@ export class ViewerApp {
 
     this.view = new SceneView($id('canvas-host'), $id('dim-labels'), {
       onPick: (event) => this.onScenePick(event),
+      onPose: () => {
+        this.renderTimeline();
+        this.renderDimensions();
+      },
     });
 
     this.bindEvents();
@@ -310,6 +316,13 @@ export class ViewerApp {
   }
 
   private bindEvents(): void {
+    const slider = $id<HTMLInputElement>('frame-slider');
+    slider.addEventListener('input', () => this.view.seek(slider.valueAsNumber));
+    $id('playback').addEventListener('click', () => this.view.togglePlayback());
+    $id('first-frame').addEventListener('click', () => this.view.seek(1));
+    $id('previous-frame').addEventListener('click', () => this.view.seek(slider.valueAsNumber - 1));
+    $id('next-frame').addEventListener('click', () => this.view.seek(slider.valueAsNumber + 1));
+    $id('last-frame').addEventListener('click', () => this.view.seek(Number(slider.max)));
     $id('mode-model').addEventListener('click', () => this.setMode('model'));
     $id('mode-compare').addEventListener('click', () => this.setMode('compare'));
 
@@ -615,7 +628,8 @@ export class ViewerApp {
           const selectionIdentity = previousSelection
             ? { id: previousSelection.id, name: previousSelection.name, bkId: previousSelection.bkId }
             : null;
-          const info = this.view.setModel(outcome.value.root, target.revision, outcome.value.associations);
+          const { root, associations, clip } = outcome.value;
+          const info = this.view.setModel(root, target.revision, associations, clip);
           this.modelInfo = info;
           this.modelReady = { url, revision: target.revision };
           this.expandedIds = new Set(info.parts.filter((part) => part.childIds.length > 0).map((part) => part.id));
@@ -679,7 +693,7 @@ export class ViewerApp {
       const basePath = new URL('.', url).href;
       const gltf = await loader.parseAsync(buffer, basePath);
       const associations = (gltf.parser?.associations ?? null) as unknown as GltfAssociations | null;
-      return { root: gltf.scene, associations };
+      return { root: gltf.scene, associations, clip: gltf.animations[0] };
     } catch (reason) {
       throw new Error(cleanGlbError(reason));
     }
@@ -1115,6 +1129,8 @@ export class ViewerApp {
   }
 
   private renderAll(): void {
+    if (this.compareMode && this.view.playback?.playing) this.view.togglePlayback();
+    this.renderTimeline();
     this.renderChrome();
     this.renderMetrics();
     this.renderSelection();
@@ -1257,12 +1273,48 @@ export class ViewerApp {
     }
   }
 
-  private renderMetrics(): void {
+  private renderTimeline(): void {
+    const state = this.view.playback;
+    $id('timeline').hidden = !state || this.compareMode;
+    if (!state || this.compareMode) return;
+    const { frame, frames, time, playing, fps } = state;
+    const slider = $id<HTMLInputElement>('frame-slider');
+    slider.max = String(frames);
+    slider.valueAsNumber = frame;
+    slider.setAttribute('aria-valuetext', `Frame ${frame} of ${frames}, ${time.toFixed(3)} seconds`);
+    const play = $id('playback');
+    const label = playing ? 'Pause' : 'Play';
+    if (play.title !== label) {
+      play.title = label;
+      play.setAttribute('aria-label', label);
+      play.innerHTML = iconMarkup(playing ? 'pause' : 'play');
+    }
+    $id<HTMLButtonElement>('first-frame').disabled = $id<HTMLButtonElement>('previous-frame').disabled = frame === 1;
+    $id<HTMLButtonElement>('last-frame').disabled = $id<HTMLButtonElement>('next-frame').disabled = frame === frames;
+    const readout = $id('frame-readout');
+    readout.textContent = `${time.toFixed(3)} s · ${frame} / ${frames}`;
+    readout.title = `${fps} fps`;
+    readout.style.minWidth = `${((frames - 1) / fps).toFixed(3).length + 2 * String(frames).length + 8}ch`;
+  }
+
+  private renderDimensions(): void {
     const info = this.modelInfo;
-    const partCount = info?.partCount ?? 0;
     $id('metric-width').textContent = info ? formatMeters(info.dimensions.width) : '—';
     $id('metric-depth').textContent = info ? formatMeters(info.dimensions.depth) : '—';
     $id('metric-height').textContent = info ? formatMeters(info.dimensions.height) : '—';
+    const dims = this.view.getSelectedPart()?.dimensions;
+    if (dims) {
+      const values = [dims.width, dims.depth, dims.height];
+      document.querySelectorAll('.selection-dim b').forEach((node, i) => {
+        node.textContent = formatMeters(values[i]!);
+      });
+    }
+  }
+
+  private renderMetrics(): void {
+    const info = this.modelInfo;
+    const partCount = info?.partCount ?? 0;
+    this.renderDimensions();
     $id('metric-tris').textContent = info ? formatTriangleCount(info.triangleCount) : '0';
     $id('metric-parts').textContent = String(partCount);
     $id('metric-parts-label').textContent = partCount === 1 ? 'part' : 'parts';
@@ -1898,6 +1950,7 @@ export class ViewerApp {
     const selected = this.selectedPartId ? this.findPart(this.selectedPartId) : undefined;
     const activeStatus = this.getPrimaryStatus();
     return {
+      playback: this.view.playback,
       version: this.version,
       manifestUrl: this.manifestUrl,
       connection: this.connection,

@@ -147,6 +147,17 @@
             </div>
           </div>
         </div>
+        <div id="timeline" role="group" aria-label="Animation playback" hidden>
+          <div class="transport">
+            <button type="button" id="first-frame" class="icon-btn" data-icon="first" title="First frame" aria-label="First frame"></button>
+            <button type="button" id="previous-frame" class="icon-btn" data-icon="previous" title="Previous frame" aria-label="Previous frame"></button>
+            <button type="button" id="playback" class="icon-btn btn--primary" data-icon="play" title="Play" aria-label="Play"></button>
+            <button type="button" id="next-frame" class="icon-btn" data-icon="next" title="Next frame" aria-label="Next frame"></button>
+            <button type="button" id="last-frame" class="icon-btn" data-icon="last" title="Last frame" aria-label="Last frame"></button>
+          </div>
+          <input type="range" id="frame-slider" min="1" step="1" aria-label="Animation frame">
+          <span id="frame-readout"></span>
+        </div>
       </section>
 
       <aside class="inspector" id="inspector" aria-label="Scene inspector">

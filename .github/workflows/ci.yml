@@ -64,6 +64,7 @@ jobs:
           sudo apt-get install -y imagemagick libvulkan1 mesa-vulkan-drivers
       - run: cargo test --locked
       - run: python3 tests/workflow.py
+      - run: python3 tests/motion.py
       - run: python3 tests/modeling.py
       - run: python3 tests/surfaces.py
       - name: Run Baku script suites

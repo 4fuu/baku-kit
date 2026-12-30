@@ -14,7 +14,7 @@
 #[path = "asset_copy/basis.rs"]
 mod basis;
 #[path = "asset_copy/common.rs"]
-mod common;
+pub(crate) mod common;
 #[path = "asset_copy/merge.rs"]
 mod merge;
 #[path = "asset_copy/png.rs"]

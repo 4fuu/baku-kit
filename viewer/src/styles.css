@@ -351,7 +351,48 @@ button[aria-pressed='true']:enabled:hover,
 
 /* The canvas and projected labels always use the same viewport. */
 .stage-column {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
   min-height: 0;
+}
+#timeline {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px var(--gutter);
+  border-top: var(--line);
+  background: var(--surface);
+}
+.transport {
+  display: flex;
+  gap: 2px;
+}
+#frame-slider {
+  margin: 0;
+  cursor: pointer;
+}
+#frame-readout {
+  font: 12px var(--mono);
+  text-align: right;
+  white-space: nowrap;
+}
+@container (max-width: 510px) {
+  #timeline {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px;
+    padding: 6px 8px;
+  }
+  #frame-slider {
+    grid-area: 1 / 1 / 2 / -1;
+    width: 100%;
+  }
+  #frame-readout {
+    font-size: 11px;
+    white-space: normal;
+  }
 }
 .stage {
   --dock: 0px;

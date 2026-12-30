@@ -1696,7 +1696,7 @@ fn collision_class_ratios(
         return Err("artifact hit count does not match common hits plus hole false hits".into());
     }
     let mismatch = Some((solid_misses + hole_false_hits) as f64 / rays as f64);
-    let hole = (hole_rays > 0).then(|| hole_false_hits as f64 / hole_rays as f64);
+    let hole = (hole_rays > 0).then_some(hole_false_hits as f64 / hole_rays as f64);
     let solid_miss = Some(solid_misses as f64 / solid_rays as f64);
     let depth = Some(depth_mismatches as f64 / common_hits as f64);
     Ok((mismatch, hole, solid_miss, depth))

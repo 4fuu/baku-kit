@@ -180,11 +180,35 @@ Observed effects on the default chair:
 | `mirror` leg across X=0 | Duplicated 304 vertices and 290 faces; leg grew to 608 vertices and 580 faces; X bounds spanned `-0.2236` to `0.2236` meters |
 | `boolean` apron minus cushion | Apron grew from 604 vertices and 600 faces to 688 vertices and 638 faces; all 12 parts remained |
 
+### Mechanical motion
+
+From the repository root, use a fresh session and an unused output directory:
+
+```sh
+out=$(mktemp -d)
+bk --session cabinet session reset
+bk --session cabinet run examples/cabinet.js
+bk --session cabinet motion @examples/cabinet-motion.json
+bk --session cabinet session save "$out/cabinet.blend"
+bk --session cabinet export "$out/cabinet.glb"
+bk --session cabinet viewer --port 7400
+```
+
+Play, pause, drag the timeline or step one frame at a time. The viewer samples the exported clip without moving the source scene's playhead. To change the motion, edit the JSON and run `bk motion` again in the source session. Each call replaces the whole clip and records a revision. `bk undo` restores the previous revision.
+
+`bk motion JSON|@FILE|-` takes an integer `fps`, a last frame `frames` and a nonempty `tracks` array. Frame 1 is time zero, so 73 frames at 24 fps span three seconds. Each track binds one `part` by exact name or `bk_id` and optional `followers` that move with it. Use unparented parts in a metric scene with applied rotation and scale. A part cannot belong to two tracks.
+
+- A `hinge` rotates around a world-space `pivot` in metres. Use degrees for `limits` and key values, within −180 to 180.
+- A `rail` translates from the rest position. Omit `pivot` and use metres for `limits` and key values.
+- Set `axis` to `X`, `Y` or `Z`. Give at least two `[frame, value]` pairs in increasing frame order in `keys`. Values must lie within the inclusive `[minimum, maximum]` limits. Choose `LINEAR` (default) or `BEZIER` interpolation.
+
+Keep the `.blend` and JSON for editing. GLB contains sampled transforms, not the source controls. Import the clip into an empty metre scene with `bk import`; the first frame, rate and duration are restored. Studio rendering and coordinate conversion still require static assets. Motion is not replayed by `bk codegen`.
+
 ### GLB exchange and labels
 
 `bk import PATH [--labels MAP]` imports a `.glb` into the active scene. Existing scene parts are not modified and their `bk_id` values are reserved. Imported MESH parts and EMPTY ancestors get unique non-empty string `bk_id` values: valid unique IDs are kept, while collisions and missing or invalid IDs get deterministic suffixed or slugged IDs. In METRIC scenes imported roots are scaled once by `1/scale_length`. `--labels` applies labels to imported parts by ID or object name; ambiguous or unmatched keys fail. `bk label MAP` updates labels on existing parts by unique `bk_id` or object name; keys are not matched against current label text.
 
-`bk export PATH` writes the active scene to a `.glb` using a disposable session, leaving the live scene and history unchanged. It accepts only static `MESH` and `EMPTY` objects in the active scene, rejects instanced EMPTY objects and other object types, applies modifiers, and scales unit roots once. On the export copy it preserves public `bk_id` and `bk_label` extras on scene objects and clears other custom properties from objects, mesh data, materials, and the scene. Procedural shader graphs and bump nodes reduce to glTF-supported material data; collection membership and material custom properties do not round-trip on import. Export validation runs on the disposable copy and publishes the destination only after success, so a failed export leaves an existing destination file unchanged.
+`bk export PATH` writes the active scene to a `.glb` using a disposable session, leaving the live scene and history unchanged. It accepts `MESH` and non-instanced `EMPTY` objects, applies modifiers and scales unit roots once. It preserves public `bk_id` and `bk_label` extras on scene objects and clears other custom properties from objects, mesh data, materials and the scene. Mechanical clips include `bk_fps` and `bk_frames` on the exported scene. Procedural shader graphs and bump nodes reduce to glTF-supported material data; collection membership and material custom properties do not round-trip on import. Export validates the disposable copy before publishing, so a missing motion track or failed export leaves an existing destination unchanged.
 
 ```sh
 GLB="${TMPDIR:-/tmp}/bk-chair.glb"

@@ -1305,7 +1305,7 @@ fn disk_report(path: &Path) -> Option<Value> {
         .ok()
         .or_else(|| {
             let total = blocks.saturating_add(available);
-            (total > 0).then(|| (used as f64) * 100.0 / (total as f64))
+            (total > 0).then_some((used as f64) * 100.0 / (total as f64))
         });
     Some(json!({
         "path": target.display().to_string(),

@@ -636,7 +636,7 @@ return { type: bad.type };
 save_blend build "$FIX/unsupported_source.blend"
 open_copy export "$FIX/unsupported_source.blend" "$COPIES/unsupported_work.blend" unsupported
 run_glb_fail export "{\"action\":\"export\",\"path\":\"$OUT/unsupported.glb\"}" "$WORK/unsupported.json"
-jq -e '.error.message | contains("supports only static MESH and EMPTY") and contains("CURVE")' "$WORK/unsupported.json" >/dev/null
+jq -e '.error.message | contains("supports only MESH and EMPTY") and contains("CURVE")' "$WORK/unsupported.json" >/dev/null
 [ ! -e "$OUT/unsupported.glb" ] || { echo "unsupported export wrote a file" >&2; exit 1; }
 check_hashes unsupported
 

@@ -23,7 +23,8 @@
 // public bk_id/bk_label part metadata from active-scene objects, mesh data,
 // mesh and object-linked materials, and the active scene, then runs native
 // glTF export_extras for the active scene only. Active-scene objects must be
-// static MESH or EMPTY objects. Unsupported types are rejected before changes.
+// MESH or EMPTY objects. For mechanical scenes, export_copy validates the
+// private track list and publishes only the frame rate and last frame.
 // The in-memory export copy is not restored; .blend files are never saved here.
 
 const clean = (value) => (value === 0 ? 0 : value);
@@ -244,6 +245,17 @@ if (action === "import") {
   const beforeNames = new Set();
   for (const ob of scene.objects) beforeNames.add(ob.name);
 
+  const timing = req.timing;
+  if (timing) {
+    if (beforeNames.size || unitScale !== 1) fail("import mechanical motion into an empty metre scene");
+    if (!Number.isInteger(timing.fps) || timing.fps < 1 || timing.fps > 32767 ||
+        !Number.isInteger(timing.frames) || timing.frames < 2 || timing.frames > 1048574) {
+      fail("invalid mechanical clip timing");
+    }
+    scene.render.fps = timing.fps;
+    scene.render.fps_base = 1;
+    scene.render.frame_map_new = scene.render.frame_map_old;
+  }
   const status = await bpy.ops.import_scene.gltf({ filepath: source });
   if (!Array.isArray(status) || !status.includes("FINISHED")) {
     fail("glTF import did not finish: " + String(status));
@@ -256,6 +268,32 @@ if (action === "import") {
       newObjects.push(ob);
       newSet.add(ob);
     }
+  }
+  if (timing) {
+    const tracks = [];
+    for (const ob of newObjects) {
+      const data = ob.animation_data;
+      if (!data || !data.action) continue;
+      const strip = data.action.layers.get(0).strips.get(0);
+      const paths = new Set();
+      for (const curve of strip.channelbag(data.action_slot).fcurves) {
+        if (curve.data_path === "location") paths.add("translation");
+        else if (curve.data_path === "rotation_quaternion") paths.add("rotation");
+        else fail("unsupported mechanical channel: " + curve.data_path);
+        // glTF starts at zero seconds; bk motion starts at frame one.
+        for (const key of curve.keyframe_points) key.co[0] += 1;
+        curve.update();
+      }
+      for (const path of paths) tracks.push({name: ob.name, path});
+    }
+    if (!tracks.length) fail("missing mechanical animation tracks");
+    scene.frame_start = 1;
+    scene.frame_end = timing.frames;
+    scene.frame_step = 1;
+    scene["bk_fps"] = timing.fps;
+    scene["bk_frames"] = timing.frames;
+    scene["bk_tracks"] = JSON.stringify(tracks);
+    scene.frame_set(1);
   }
   if (unitScale !== 1) {
     const inv = 1 / unitScale;
@@ -331,12 +369,38 @@ if (action === "export") {
   }
   const scene = C.scene;
   const unitScale = sceneWorldScale();
+  const tracks = scene["bk_tracks"];
   const sceneObjects = Array.from(scene.objects);
+  const fps = scene["bk_fps"];
+  const frames = scene["bk_frames"];
+  if (tracks == null && (fps != null || frames != null || sceneObjects.some(ob => ob["bk_motion"] != null))) {
+    fail("mechanical track list is missing");
+  }
+  const options = {
+    filepath: dest,
+    export_format: "GLB",
+    export_extras: true,
+    export_apply: true,
+  };
+  let motion = null;
+  if (tracks !== undefined && tracks !== null) {
+    if (unitScale !== 1 || !Number.isInteger(fps) || fps < 1 || !Number.isInteger(frames) || frames < 2) {
+      fail("mechanical export requires meter units, positive bk_fps and bk_frames >= 2");
+    }
+    if (scene.frame_start !== 1 || scene.frame_end !== frames || scene.frame_step !== 1 ||
+        scene.render.fps !== fps || scene.render.fps_base !== 1 || scene.render.frame_map_old !== scene.render.frame_map_new) {
+      fail("scene timing differs from the mechanical clip; restore the original clock before export");
+    }
+    motion = { fps, frames, tracks: JSON.parse(tracks) };
+    options.export_animation_mode = "SCENE";
+    options.export_frame_range = true;
+    options.export_anim_slide_to_zero = true;
+  }
   for (let i = 0; i < sceneObjects.length; i++) {
     const ob = sceneObjects[i];
     if (ob.type !== "MESH" && ob.type !== "EMPTY") {
       fail(
-        "export supports only static MESH and EMPTY objects in the active scene; found " +
+        "export supports only MESH and EMPTY objects in the active scene; found " +
           ob.type +
           " object '" +
           ob.name +
@@ -397,21 +461,18 @@ if (action === "export") {
   clearProps(scene);
   C.view_layer.update();
 
-  const status = await bpy.ops.export_scene.gltf({
-    filepath: dest,
-    export_format: "GLB",
-    export_extras: true,
-    export_apply: true,
-  });
+  const status = await bpy.ops.export_scene.gltf(options);
   if (!Array.isArray(status) || !status.includes("FINISHED")) {
     fail("glTF export did not finish: " + String(status));
   }
-  return {
+  const report = {
     action: "export",
     path: dest,
     scale: clean(unitScale),
     parts: partsInfo(parts),
   };
+  if (motion) report.motion = motion;
+  return report;
 }
 
 if (action === "label") {

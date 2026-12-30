@@ -326,6 +326,27 @@ export function buildModelIndex(
   };
 }
 
+export function updatePoseBounds(root: Object3D, info: ModelInfo, parts: ReadonlyMap<Object3D, PartInfo>): void {
+  root.updateMatrixWorld(true);
+  info.box.makeEmpty();
+  for (let i = info.parts.length - 1; i >= 0; i--) {
+    const part = info.parts[i]!;
+    if ((part.object as Mesh).isMesh) {
+      part.box.setFromObject(part.object, true);
+    } else {
+      part.box.makeEmpty();
+      for (const child of part.object.children) {
+        const indexed = parts.get(child);
+        if (indexed) part.box.union(indexed.box);
+        else part.box.expandByObject(child, true);
+      }
+    }
+    part.dimensions = dimensionsFromBox(part.box).dimensions;
+    if (!part.parentId) info.box.union(part.box);
+  }
+  info.dimensions = dimensionsFromBox(info.box).dimensions;
+}
+
 export function getPartByBkId(info: ModelInfo, bkId: string): PartInfo | null {
   return info.parts.find((part) => part.bkId === bkId) ?? null;
 }

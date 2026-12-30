@@ -2,9 +2,11 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { formatMeters, type Dimensions } from './format';
+import { Timeline } from './timeline';
 import {
   buildModelIndex,
   disposeObject3D,
+  updatePoseBounds,
   type GltfAssociations,
   type ModelInfo,
   type PartInfo,
@@ -20,6 +22,7 @@ export interface PickEvent {
 
 export interface SceneViewCallbacks {
   onPick?: (event: PickEvent) => void;
+  onPose?: () => void;
 }
 
 export interface CameraSnapshot {
@@ -71,8 +74,8 @@ function niceCeil(value: number): number {
 }
 
 function setLinePoints(line: THREE.LineSegments, points: THREE.Vector3[]): void {
-  line.geometry.dispose();
-  line.geometry = new THREE.BufferGeometry().setFromPoints(points);
+  line.geometry.setFromPoints(points);
+  line.geometry.computeBoundingSphere();
 }
 
 export class SceneView {
@@ -102,6 +105,7 @@ export class SceneView {
   private readonly dimLabels: Record<'x' | 'y' | 'z', DimLabel>;
 
   private modelRoot: THREE.Object3D | null = null;
+  private timeline: Timeline | null = null;
   private modelInfo: ModelInfo | null = null;
   private partByObject = new Map<THREE.Object3D, PartInfo>();
   private selectedPartId: string | null = null;
@@ -363,11 +367,35 @@ export class SceneView {
     return null;
   }
 
-  private readonly frame = (): void => {
+  get playback() {
+    return this.timeline?.state ?? null;
+  }
+
+  togglePlayback(): void {
+    if (!this.timeline) return;
+    this.timeline.toggle(performance.now());
+    this.refreshPose();
+  }
+
+  seek(frame: number): void {
+    if (!this.timeline) return;
+    this.timeline.seek(frame);
+    this.refreshPose();
+  }
+
+  private refreshPose(): void {
+    if (!this.modelRoot || !this.modelInfo) return;
+    updatePoseBounds(this.modelRoot, this.modelInfo, this.partByObject);
+    this.refreshHelpers();
+    this.callbacks.onPose?.();
+  }
+
+  private readonly frame = (now: number): void => {
     if (this.disposed) {
       return;
     }
     this.animationFrame = requestAnimationFrame(this.frame);
+    if (this.timeline?.tick(now)) this.refreshPose();
     const controlsMoved = this.controls.update();
     if (this.needsRender || controlsMoved) {
       this.needsRender = false;
@@ -447,17 +475,27 @@ export class SceneView {
     this.keyLight.shadow.normalBias = Math.max(radius * 0.022, 0.004);
   }
 
-  setModel(root: THREE.Object3D, revision: string | null, associations: GltfAssociations | null = null): ModelInfo {
+  private releaseModel(): void {
+    this.timeline?.dispose();
+    this.timeline = null;
     if (this.modelRoot) {
       this.scene.remove(this.modelRoot);
       disposeObject3D(this.modelRoot);
     }
-    this.modelRoot = root;
+    this.modelRoot = null;
+    this.modelInfo = null;
+    this.partByObject.clear();
     this.selectedPartId = null;
-    this.scene.add(root);
-    root.updateMatrixWorld(true);
+  }
 
-    this.modelInfo = buildModelIndex(root, revision, associations);
+  setModel(root: THREE.Object3D, revision: string | null, associations: GltfAssociations | null, clip?: THREE.AnimationClip): ModelInfo {
+    const timeline = Timeline.create(root, clip);
+    const info = buildModelIndex(root, revision, associations);
+    this.releaseModel();
+    this.timeline = timeline;
+    this.modelRoot = root;
+    this.scene.add(root);
+    this.modelInfo = info;
     this.partByObject = new Map(this.modelInfo.parts.map((part) => [part.object, part]));
     this.applyWireframeToModel();
 
@@ -476,14 +514,7 @@ export class SceneView {
   }
 
   clearModel(): void {
-    if (this.modelRoot) {
-      this.scene.remove(this.modelRoot);
-      disposeObject3D(this.modelRoot);
-    }
-    this.modelRoot = null;
-    this.modelInfo = null;
-    this.partByObject.clear();
-    this.selectedPartId = null;
+    this.releaseModel();
     this.selectionHelper.visible = false;
     this.dimGroup.visible = false;
     for (const axis of ['x', 'y', 'z'] as const) {
@@ -672,6 +703,7 @@ export class SceneView {
       return;
     }
     const projected = new THREE.Vector3();
+    const placed: { x: number; y: number; width: number }[] = [];
     for (const axis of ['x', 'y', 'z'] as const) {
       const label = this.dimLabels[axis];
       projected.copy(label.anchor).project(this.camera);
@@ -680,9 +712,21 @@ export class SceneView {
         label.root.hidden = true;
         continue;
       }
-      const x = (projected.x * 0.5 + 0.5) * width;
-      const y = (-projected.y * 0.5 + 0.5) * height;
+      let x = (projected.x * 0.5 + 0.5) * width;
+      let y = (-projected.y * 0.5 + 0.5) * height;
       label.root.hidden = false;
+      if (this.timeline) {
+        const labelWidth = label.root.offsetWidth;
+        const spacing = label.root.offsetHeight + 4;
+        const margin = labelWidth / 2 + 4;
+        x = THREE.MathUtils.clamp(x, margin, width - margin);
+        y = THREE.MathUtils.clamp(y, spacing / 2, height - spacing / 2);
+        const direction = y > height / 2 ? -1 : 1;
+        while (placed.some(other => Math.abs(other.x - x) < (labelWidth + other.width) / 2 + 4 && Math.abs(other.y - y) < spacing)) {
+          y += direction * spacing;
+        }
+        placed.push({ x, y, width: labelWidth });
+      }
       label.root.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -50%)`;
     }
   }
@@ -872,10 +916,7 @@ export class SceneView {
     canvas.removeEventListener('dblclick', this.onDoubleClick);
     this.controls.removeEventListener('change', this.invalidate);
     this.controls.dispose();
-    if (this.modelRoot) {
-      this.scene.remove(this.modelRoot);
-      disposeObject3D(this.modelRoot);
-    }
+    this.releaseModel();
     this.environmentTexture.dispose();
     this.grid.geometry.dispose();
     this.renderer.dispose();

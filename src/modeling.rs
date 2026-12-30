@@ -47,6 +47,11 @@ pub enum Model {
     },
     /// Set the generated chair backrest angle in degrees from vertical (0–30)
     Backrest { angle: f64 },
+    /// Apply a mechanical clip with keyed hinges and sliding rails
+    Motion {
+        /// JSON object with fps, frames and tracks, @FILE or - for stdin
+        clip: String,
+    },
     /// Generate a procedural geometry part with stable names and IDs
     #[command(
         after_help = "Operations: revolve, rounded_box, extrude, sweep, loft, curve_mesh.\nOptions are passed as {op, part, ...options}; op and part must not appear in the options object.\nExamples:\n  bk geometry revolve vase '{\"profile\":[[0,0],[0.05,0],[0.05,0.2],[0,0.2]]}'\n  bk geometry rounded_box housing '{\"size\":[0.4,0.3,0.2],\"radius\":0.03}'"
@@ -221,6 +226,7 @@ impl Model {
         match self {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
+            Self::Motion { .. } => "motion",
             Self::Geometry { .. } => "geometry",
             Self::Parts { .. } => "parts",
             Self::Pattern { .. } => "pattern",
@@ -849,6 +855,30 @@ fn check_script_report(
 
 fn check_selection(report: &Value) -> Result<(), BkError> {
     check_script_report(report, "INVALID_EDIT", "Selection failed")
+}
+
+fn motion_timing(path: &Path) -> Option<Value> {
+    use std::io::{BufReader, Read};
+
+    // Blender imports actions, but drops the scene extras that describe their clock.
+    #[derive(serde::Deserialize)]
+    struct Document {
+        #[serde(default)]
+        scene: usize,
+        scenes: Vec<Value>,
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0; 20];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"glTF" || &header[16..] != b"JSON" {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    let doc: Document = serde_json::from_reader(BufReader::new(file.take(len.into()))).ok()?;
+    let extras = &doc.scenes.get(doc.scene)?["extras"];
+    let fps = extras.get("bk_fps")?;
+    let frames = extras.get("bk_frames")?;
+    Some(json!({"fps": fps, "frames": frames}))
 }
 
 fn part_params(kind: &str, op: &str, part: &str, options: Option<&str>) -> Result<Value, BkError> {
@@ -1659,6 +1689,15 @@ impl Scene<'_> {
                 include_str!("../scripts/backrest.js"),
                 json!({"backrest_angle":angle}),
             ),
+            Model::Motion { clip } => {
+                let params = parse_json_object(&clip, "motion clip", &mut false)?;
+                self.edit(
+                    &baseline(&head)?,
+                    kind,
+                    include_str!("../scripts/motion.js"),
+                    params,
+                )
+            }
             Model::Geometry { op, part, options } => {
                 let params = part_params(kind, &op, &part, Some(&options))?;
                 self.edit(&baseline(&head)?, kind, GEOMETRY, params)
@@ -1705,12 +1744,11 @@ impl Scene<'_> {
                     return Err(BkError::usage("INVALID_PATH", "Expected a .glb file"));
                 }
                 let labels = spec.as_deref().map(labels).transpose()?;
-                self.edit(
-                    &baseline(&head)?,
-                    kind,
-                    glb,
-                    json!({"action":"import","path":path,"labels":labels}),
-                )
+                let mut params = json!({"action":"import","path":path,"labels":labels});
+                if let Some(timing) = motion_timing(&path) {
+                    params["timing"] = timing;
+                }
+                self.edit(&baseline(&head)?, kind, glb, params)
             }
             Model::Label { labels: spec } => {
                 let params = json!({"action":"label","labels":labels(&spec)?});

@@ -11,6 +11,8 @@ use crate::runtime::{
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
+mod animation;
+
 const GLB: &str = include_str!("../scripts/glb.js");
 
 fn snapshot_index(store: &HistoryStore) -> Result<Map<String, Value>, BkError> {
@@ -179,6 +181,9 @@ pub(crate) fn export_copy(
             "EXPORT_FAILED",
             "Baku did not produce a GLB file",
         ));
+    }
+    if let Some(motion) = report.as_object_mut().unwrap().remove("motion") {
+        animation::finish(&output, motion)?;
     }
     std::fs::rename(output, dest)
         .map_err(|e| io_error(format!("Could not publish {}: {e}", dest.display())))?;

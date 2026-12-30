@@ -2,6 +2,12 @@ const wrap = (body: string): string =>
   `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
 
 export const icons = {
+  first: wrap('<path d="M5 5v14M19 5 8 12l11 7z"/>'),
+  previous: wrap('<path d="m15 5-7 7 7 7"/>'),
+  play: wrap('<path d="M7 4v16l13-8z" fill="currentColor"/>'),
+  pause: wrap('<path d="M8 5v14M16 5v14" stroke-width="4"/>'),
+  next: wrap('<path d="m9 5 7 7-7 7"/>'),
+  last: wrap('<path d="M19 5v14M5 5l11 7-11 7z"/>'),
   dimensions: wrap(
     '<path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="M12 12 20 7.5M12 12 4 7.5M12 12v9"/><path d="M15.8 4.8v5.4"/>',
   ),

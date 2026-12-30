@@ -1,6 +1,6 @@
 ---
 name: baku-kit
-description: "Builds and refines editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for procedural modeling, mesh edits, PBR materials, UVs, texture baking, validation, studio renders, live viewer review, script generation, GLB import/export, LOD and collision meshes, or delivery packages."
+description: "Builds and refines editable 3D assets with the Baku Kit bk CLI and Baku runtime. Use for mechanical animation, procedural modeling, mesh edits, PBR materials, UVs, texture baking, validation, studio renders, live viewer review, script generation, GLB import/export, LOD and collision meshes, or delivery packages."
 ---
 
 # Baku Kit
@@ -53,7 +53,8 @@ Use `bk` from a shell to build and refine editable 3D assets. You plan the work,
 - `bk preview --view ...` renders fixed-camera views and a contact sheet; `bk compare` compares branches, revisions, snapshots or a reference image under one locked camera and framing.
 - `bk viewer --port 7400` serves the loopback viewer; forward the port in a sandbox. Refresh follows published edits. If an edit committed but preview failed, use `bk viewer --refresh` instead of repeating the edit.
 - `bk render --path PATH` needs a scene camera and uses CPU Cycles by default. For background jobs, check `bk job status|wait`; an accepted job is not complete and jobs do not survive session shutdown.
-- `bk export PATH` exports only the active scene's static `MESH` and non-instanced `EMPTY` hierarchy in metres; unsupported object types fail before output. Reopen or reimport to verify dimensions, identity and lost materials.
+- `bk motion @clip.json` replaces the whole mechanical clip. Bind top-level parts by ID or exact name in a metre scene. For example, `{"fps":24,"frames":25,"tracks":[{"part":"Door","kind":"hinge","axis":"Z","pivot":[0,0,0],"limits":[-90,0],"keys":[[1,0],[25,-90]],"followers":["Handle"]}]}` rotates a door and handle in degrees. For a `rail`, omit `pivot` and use metres. Frame 1 is time zero. Check the hinge, followers and travel at intermediate frames in the viewer.
+- `bk export PATH` exports `MESH` and non-instanced `EMPTY` hierarchies in metres. Save the editable `.blend` and motion JSON separately. Reimport a baked mechanical GLB into an empty metre scene to verify timing and poses. Use static assets for `bk studio` and coordinate conversion.
 
 ## History, codegen, and trusted runs
 
