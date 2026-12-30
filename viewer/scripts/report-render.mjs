@@ -1,5 +1,5 @@
 import * as T from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadMotion } from '../src/motion.ts';
 
 const sides = ['left', 'right'];
 const colors = ['#12688a', '#ad4526'];
@@ -7,17 +7,9 @@ const camera = new T.OrthographicCamera();
 let clips, report, renderer;
 
 async function load(input, { part, pivot }) {
-  const manager = new T.LoadingManager();
-  manager.setURLModifier(url => {
-    if (!/^(blob:|data:)/.test(url)) throw new Error('Expected a self-contained GLB');
-    return url;
-  });
-  const { parser, scene, animations } = await new GLTFLoader(manager).parseAsync(
-    Uint8Array.from(atob(input), c => c.charCodeAt(0)).buffer, '');
-  const { bk_fps: fps, bk_frames: frames } = scene.userData;
-  if (!Number.isSafeInteger(fps) || fps < 1 || !Number.isSafeInteger(frames) || frames < 2) {
-    throw new Error('Invalid bk_fps or bk_frames');
-  }
+  const file = new File([Uint8Array.from(atob(input), c => c.charCodeAt(0))], 'clip.glb');
+  const { parser, root: scene, timeline } = await loadMotion(file, new AbortController().signal);
+  const { fps, frames } = timeline;
   const duration = (frames - 1) / fps;
   const nodes = new Map();
   scene.traverse(object => {
@@ -30,30 +22,9 @@ async function load(input, { part, pivot }) {
     return hits[0][1];
   }
   const object = match(part), rig = match(pivot);
-  if (!rig.getObjectById(object.id)) throw new Error(`${part} is not under ${pivot}`);
-  const motion = animations[0];
-  const channels = parser.json.animations?.[0].channels;
-  if (animations.length !== 1 || motion.name !== 'Motion' || !motion.tracks.length ||
-      motion.tracks.length !== channels.length || !motion.validate()) throw new Error('Invalid Motion tracks');
-  const targets = new Set();
-  const tracks = channels.map(({ target }, i) => {
-    const node = nodes.get(target.node);
-    const track = motion.tracks[i];
-    const { times, values } = track;
-    const rotation = target.path === 'rotation';
-    if (!node || targets.has(node) || (!rotation && target.path !== 'translation') ||
-        times.length < 2 || times[0] !== 0 || times.some((t, j) => !Number.isFinite(t) || (j && t <= times[j - 1])) ||
-        Math.abs(times.at(-1) - duration) > duration * 1e-6 || !values.every(Number.isFinite) ||
-        values.length !== times.length * (rotation ? 4 : 3)) throw new Error('Invalid Motion track or clock');
-    targets.add(node);
-    const interpolant = track.createInterpolant();
-    const property = rotation ? node.quaternion : node.position;
-    return time => property.fromArray(interpolant.evaluate(time));
-  });
-  for (const [i, node] of nodes) {
-    if ((node === rig || parser.json.nodes[i].name?.startsWith('Motion.')) && !targets.has(node)) {
-      throw new Error(`Missing Motion track for ${parser.json.nodes[i].name}`);
-    }
+  if (object === rig || !rig.getObjectById(object.id) ||
+      !parser.json.animations[0].channels.some(({ target }) => nodes.get(target.node) === rig)) {
+    throw new Error(`${part} must be under the animated controller ${pivot}`);
   }
 
   scene.updateMatrixWorld(true);
@@ -70,7 +41,7 @@ async function load(input, { part, pivot }) {
   key.position.set(3, 5, 4);
   scene.add(key, new T.HemisphereLight(0xffffff, 0xe3e7ed, 1.7));
   function seek(time) {
-    for (const apply of tracks) apply(time);
+    timeline.seek(1 + time * fps);
     scene.updateMatrixWorld(true);
   }
   return { scene, seek, object, rig, center, clock: { fps, frames, duration } };

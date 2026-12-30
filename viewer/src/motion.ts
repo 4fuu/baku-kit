@@ -47,7 +47,7 @@ function motionTimeline({ scene, animations, parser }: GLTF): Timeline {
     }
     if (times.length < 2 || times[0] !== 0 || Math.abs(times[times.length - 1]! - duration) > duration * 1e-6 ||
         !times.every((t, j) => Number.isFinite(t) && (!j || t > times[j - 1]!))) {
-      throw new Error(`Motion track ${name} must span 0 to ${duration.toFixed(3)} seconds.`);
+      throw new Error(`Motion track ${name} must match the scene clock: 0 to ${duration.toFixed(3)} seconds.`);
     }
   }
   if (controllers.size) throw new Error(`Missing Motion track: ${[...controllers.values()].join(', ')}`);
@@ -70,7 +70,7 @@ export async function loadMotion(source: string | File, signal: AbortSignal) {
   });
   const gltf = await new GLTFLoader(manager).parseAsync(buffer, '');
   try {
-    return { root: gltf.scene, timeline: motionTimeline(gltf) };
+    return { root: gltf.scene, timeline: motionTimeline(gltf), parser: gltf.parser };
   } catch (error) {
     disposeObject3D(gltf.scene);
     throw error;
