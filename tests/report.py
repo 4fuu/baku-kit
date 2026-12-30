@@ -36,13 +36,41 @@ def check(out, mode):
         'ffprobe', '-v', 'error', '-show_streams', '-of', 'json', video]))['streams'][0]
     assert stream['codec_name'] == 'h264' and stream['nb_frames'] == '121'
     assert stream['avg_frame_rate'] == '30/1'
-    for name in ['poses.png', 'trajectories.png']:
-        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', out / name, '-f', 'null', '-'], check=True)
-    # Ignore labels and compare the rendered geometry at one second in each half.
-    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-ss', '1', '-i', video, '-frames:v', '1',
-                                   '-vf', 'crop=1200:420:0:0,scale=300:105', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
-    changed = sum(abs(raw[i] - raw[i + 151]) > 25 for i in range(len(raw)) if i % 300 < 149)
-    assert changed > 200 if mode == 'elapsed' else changed < 100, changed
+
+    def pixels(path, height, width=300):
+        return subprocess.check_output(['ffmpeg', '-v', 'error', '-xerror', '-i', path,
+                                        '-vf', f'scale={width}:{height}', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+
+    def panel(raw, row, x):
+        # Exclude the labels and the center gutter from each 300 x 125 frame.
+        start = row * 300 * 125 + x
+        return b''.join(raw[j:j + 149] for j in range(start, start + 300 * 105, 300))
+
+    def changed(a, b):
+        return sum(abs(x - y) > 25 for x, y in zip(a, b, strict=True))
+
+    raw = pixels(video, 125)
+    assert len(raw) == 121 * 300 * 125
+    sheet = pixels(out / 'poses.png', 625)
+    for i in range(121):
+        matching = min(2 * i, 120) if mode == 'elapsed' else i
+        assert changed(panel(raw, i, 0), panel(raw, matching, 151)) < 100, (mode, i)
+    for row in range(5):
+        i = 30 * row
+        if row:
+            assert changed(panel(raw, i - 30, 151), panel(raw, i, 151)) > 200, (mode, i)
+        for x in [0, 151]:
+            assert changed(panel(raw, i, x), panel(sheet, row, x)) < 100, (mode, row, x)
+
+    plot = pixels(out / 'trajectories.png', 650, 1200)
+    # At 25% and 75% of the swing the elapsed fast door has a line but no quarter-time dot.
+    arc = [(495, 517), (458, 381), (370, 271), (245, 207), (105, 198)]
+    for side in [0, 600]:
+        for index, (x, y) in enumerate([*arc, (154, 536)]):
+            ink = sum(plot[j * 1200 + side + k] < 190
+                      for j in range(y - 10, y + 11) for k in range(x - 10, x + 11))
+            line_only = side == 0 and mode == 'elapsed' and index in (1, 3)
+            assert (30 < ink < 110 if line_only else 110 < ink < 260), (mode, side, x, y, ink)
 
 
 if __name__ == '__main__':
