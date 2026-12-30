@@ -22,6 +22,9 @@ const CHAIR_JS: &str = include_str!("../scripts/chair.js");
 const EDIT_JS: &str = include_str!("../scripts/edit.js");
 const MATERIAL_JS: &str = include_str!("../scripts/material.js");
 const MOTION_JS: &str = include_str!("../scripts/motion.js");
+const RIG_JS: &str = include_str!("../scripts/rig.js");
+const KEYFRAME_JS: &str = include_str!("../scripts/keyframe.js");
+const RIG_ID_BASE: &str = "baku-kit/rig/v1";
 const BACKREST_JS: &str = include_str!("../scripts/backrest.js");
 const GEOMETRY_JS: &str = include_str!("../scripts/geometry.js");
 
@@ -1441,6 +1444,294 @@ fn validate_selection(value: &Value) -> Result<Value, OpError> {
     Ok(Value::Object(out))
 }
 
+type BoneParents = BTreeMap<String, Option<String>>;
+
+fn rig_name(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 63
+        && !value.contains(['\0', '\r', '\n', '\u{2028}', '\u{2029}'])
+        && value != "__proto__"
+}
+
+fn validate_joint(fields: &Value, creating: bool) -> Result<(), OpError> {
+    let invalid = || OpError::InvalidParams("invalid rest bone fields".into());
+    let obj = fields
+        .as_object()
+        .filter(|o| !o.is_empty())
+        .ok_or_else(invalid)?;
+    let allowed: &[&str] = if creating {
+        &["name", "head", "tail", "roll", "parent", "use_connect"]
+    } else {
+        &["head", "tail", "roll", "parent", "use_connect"]
+    };
+    check_keys(obj, allowed, "bone")?;
+    if fields
+        .get("roll")
+        .is_some_and(|v| finite_number(v).is_none())
+        || fields.get("use_connect").is_some_and(|v| !v.is_boolean())
+        || (!fields["parent"].is_null() && !fields["parent"].as_str().is_some_and(rig_name))
+    {
+        return Err(invalid());
+    }
+    for key in ["head", "tail"] {
+        if (creating || obj.contains_key(key)) && vec3_f64(&fields[key]).is_none() {
+            return Err(invalid());
+        }
+    }
+    if let (Some(head), Some(tail)) = (vec3_f64(&fields["head"]), vec3_f64(&fields["tail"])) {
+        if head
+            .iter()
+            .zip(tail)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            <= 1e-10
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn plan_bones(params: &Value, mut bones: BoneParents) -> Result<BoneParents, OpError> {
+    let invalid = |msg: &str| OpError::InvalidParams(msg.into());
+    let obj = params
+        .as_object()
+        .ok_or_else(|| invalid("expected rig object"))?;
+    if params["action"] == "template" {
+        check_keys(
+            obj,
+            &["action", "name", "target", "bones", "mirror", "mirror_axis"],
+            "template",
+        )?;
+        if params.get("mirror_axis").is_some_and(|v| v != "X")
+            || params.get("mirror").is_some_and(|v| !v.is_boolean())
+            || params
+                .get("name")
+                .is_some_and(|v| !v.as_str().is_some_and(rig_name))
+        {
+            return Err(invalid(
+                "expected a valid template name, boolean mirror and X axis",
+            ));
+        }
+        let mirror = params["mirror"].as_bool().unwrap_or(true);
+        let mut add = |name: &str, parent: Option<&str>| -> Result<(), OpError> {
+            if !rig_name(name)
+                || bones
+                    .insert(name.into(), parent.map(str::to_owned))
+                    .is_some()
+            {
+                return Err(invalid("invalid or repeated bone name"));
+            }
+            if mirror {
+                let right = |s: &str| {
+                    s.strip_suffix(".L")
+                        .map(|n| format!("{n}.R"))
+                        .ok_or_else(|| invalid("expected .L bone names for mirror"))
+                };
+                if bones
+                    .insert(right(name)?, parent.map(right).transpose()?)
+                    .is_some()
+                {
+                    return Err(invalid("mirrored bone already exists"));
+                }
+            }
+            Ok(())
+        };
+        if let Some(specs) = params.get("bones") {
+            for spec in specs
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| invalid("expected nonempty bones"))?
+            {
+                validate_joint(spec, true)?;
+                if mirror
+                    && ["head", "tail"]
+                        .iter()
+                        .any(|k| spec[k][0].as_f64().unwrap() < 0.0)
+                {
+                    return Err(invalid("expected nonnegative X for mirrored bones"));
+                }
+                if spec["use_connect"] == true && spec["parent"].is_null() {
+                    return Err(invalid("connected bone requires parent"));
+                }
+                add(
+                    spec["name"].as_str().unwrap_or_default(),
+                    spec["parent"].as_str(),
+                )?;
+            }
+        } else {
+            add("shoulder.L", None)?;
+            add("upper_arm.L", Some("shoulder.L"))?;
+            add("forearm.L", Some("upper_arm.L"))?;
+            add("hand.L", Some("forearm.L"))?;
+            add("index.L", Some("hand.L"))?;
+            add("middle.L", Some("hand.L"))?;
+        }
+    } else {
+        check_keys(
+            obj,
+            &["action", "rig", "renames", "joints", "rest_pose", "space"],
+            "edit_bones",
+        )?;
+        if params
+            .get("space")
+            .is_some_and(|v| v != "armature" && v != "world")
+        {
+            return Err(invalid("invalid bone space"));
+        }
+        let mut edited = false;
+        let mut used: BTreeSet<_> = bones.keys().cloned().collect();
+        for key in ["renames", "joints", "rest_pose"] {
+            let Some(map) = params.get(key) else { continue };
+            for (name, fields) in map
+                .as_object()
+                .ok_or_else(|| invalid("expected bone edit map"))?
+            {
+                let parent = bones
+                    .get_mut(name)
+                    .ok_or_else(|| invalid("unknown bone in edit"))?;
+                edited = true;
+                if key == "renames" {
+                    if !fields
+                        .as_str()
+                        .is_some_and(|s| rig_name(s) && used.insert(s.into()))
+                    {
+                        return Err(invalid("invalid or occupied rename"));
+                    }
+                } else {
+                    validate_joint(fields, false)?;
+                    if let Some(v) = fields.get("parent") {
+                        *parent = v.as_str().map(str::to_owned);
+                    }
+                }
+            }
+        }
+        if !edited {
+            return Err(invalid("expected a bone edit"));
+        }
+        let rename = |s: String| {
+            params["renames"][&s]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or(s)
+        };
+        bones = bones
+            .into_iter()
+            .map(|(name, parent)| (rename(name), parent.map(rename)))
+            .collect();
+    }
+    for name in bones.keys() {
+        let mut seen = BTreeSet::new();
+        let mut cursor = Some(name);
+        while let Some(n) = cursor {
+            if !seen.insert(n) {
+                return Err(invalid("cyclic bone parents"));
+            }
+            cursor = bones
+                .get(n)
+                .ok_or_else(|| invalid("unknown bone parent"))?
+                .as_ref();
+        }
+    }
+    Ok(bones)
+}
+
+fn validate_keyframes(params: &Value, bones: Option<&BoneParents>) -> Result<(), OpError> {
+    let invalid = |msg: &str| OpError::InvalidParams(msg.into());
+    let gaze = params["action"] == "gaze_mouth";
+    let field = if gaze { "gaze" } else { "tracks" };
+    check_keys(
+        params.as_object().unwrap(),
+        &["action", "rig", "frames", "fps", field],
+        "keyframe",
+    )?;
+    let max = params
+        .get("frames")
+        .map_or(Some(1048574), integer_number)
+        .filter(|n| (1..=1048574).contains(n))
+        .ok_or_else(|| invalid("invalid frame range"))?;
+    if params
+        .get("fps")
+        .is_some_and(|v| !matches!(integer_number(v), Some(1..=32767)))
+    {
+        return Err(invalid("invalid fps"));
+    }
+    let tracks = if gaze {
+        std::slice::from_ref(&params["gaze"])
+    } else {
+        params["tracks"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| invalid("expected nonempty tracks"))?
+            .as_slice()
+    };
+    for track in tracks {
+        let obj = track
+            .as_object()
+            .ok_or_else(|| invalid("expected track object"))?;
+        if gaze {
+            check_keys(
+                obj,
+                &[
+                    if bones.is_some() { "bone" } else { "target" },
+                    "keys",
+                    "interpolation",
+                ],
+                "gaze",
+            )?;
+        } else {
+            check_keys(
+                obj,
+                &["bone", "channel", "index", "keys", "interpolation"],
+                "bone track",
+            )?;
+            let width = match track.get("channel").map(Value::as_str) {
+                None | Some(Some("rotation_euler" | "location" | "scale")) => 3,
+                Some(Some("rotation_quaternion")) => 4,
+                _ => return Err(invalid("invalid bone channel")),
+            };
+            if track
+                .get("index")
+                .is_some_and(|v| !integer_number(v).is_some_and(|i| (0..width).contains(&i)))
+            {
+                return Err(invalid("invalid channel index"));
+            }
+        }
+        if let Some(bones) = bones {
+            if !track["bone"]
+                .as_str()
+                .is_some_and(|n| bones.contains_key(n) && !n.contains(['"', '\\']))
+            {
+                return Err(invalid("unknown or unsafe bone name"));
+            }
+        }
+        if track
+            .get("interpolation")
+            .is_some_and(|v| v != "LINEAR" && v != "BEZIER")
+        {
+            return Err(invalid("invalid interpolation"));
+        }
+        let mut last = 0;
+        for key in track["keys"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| invalid("expected nonempty keys"))?
+        {
+            let frame = integer_number(&key[0]).unwrap_or_default();
+            if !key.as_array().is_some_and(|a| a.len() == 2)
+                || frame <= last
+                || frame > max
+                || (gaze && vec3_f64(&key[1]).is_none())
+                || (!gaze && finite_number(&key[1]).is_none())
+            {
+                return Err(invalid("invalid key value or frame order"));
+            }
+            last = frame;
+        }
+    }
+    Ok(())
+}
+
 fn validate_material(params: &Value) -> Result<(), OpError> {
     let invalid = |msg: &str| OpError::InvalidParams(msg.into());
     let object = params
@@ -1997,6 +2288,7 @@ struct Planner {
     omitted_revisions: Vec<String>,
     warnings: Vec<String>,
     known_parts: BTreeMap<String, KnownPart>,
+    rigs: BTreeMap<String, BoneParents>,
     known_names: BTreeMap<String, String>,
     known_datablock_ids: BTreeSet<String>,
     planned_collections: BTreeSet<String>,
@@ -2024,6 +2316,7 @@ impl Planner {
             omitted_revisions: Vec::new(),
             warnings: Vec::new(),
             known_parts: BTreeMap::new(),
+            rigs: BTreeMap::new(),
             known_names: BTreeMap::new(),
             known_datablock_ids: BTreeSet::new(),
             planned_collections: BTreeSet::new(),
@@ -2208,7 +2501,7 @@ impl Planner {
                         Ok(edit) => self.emit_edit(&revision, sequence, &kind, edit),
                     }
                 }
-                "material" | "motion" => {
+                "material" | "motion" | "rig" | "keyframe" => {
                     if let Err(error) = check_version(operation) {
                         self.omit_unknown(
                             &revision,
@@ -2221,7 +2514,11 @@ impl Planner {
                         );
                         continue;
                     }
-                    self.emit_script(&revision, sequence, &kind, action, params);
+                    if matches!(kind.as_str(), "rig" | "keyframe") {
+                        self.emit_animation(&revision, sequence, &kind, action, params);
+                    } else {
+                        self.emit_script(&revision, sequence, &kind, action, params);
+                    }
                 }
                 "label" => {
                     if let Err(error) = check_version(operation) {
@@ -2558,6 +2855,240 @@ impl Planner {
         );
     }
 
+    fn emit_animation(
+        &mut self,
+        revision: &str,
+        sequence: u64,
+        kind: &str,
+        action: Option<String>,
+        mut params: Value,
+    ) {
+        let op = action.as_deref().unwrap_or_default();
+        if !matches!(
+            (kind, op),
+            ("rig", "template" | "edit_bones" | "ik_fk" | "grip_driver")
+                | ("keyframe", "bones" | "gaze_mouth" | "shape_keys" | "blend")
+        ) {
+            self.omit_unknown(
+                revision,
+                sequence,
+                kind,
+                action,
+                "unsupported_action",
+                "Unsupported animation action.".into(),
+                inferred_parts(kind, &params),
+            );
+            return;
+        }
+        let template = kind == "rig" && op == "template";
+        let create = template && params.get("target").is_none();
+        let object_gaze = kind == "keyframe"
+            && op == "gaze_mouth"
+            && params.get("gaze").is_some()
+            && !params["gaze"]["bone"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty());
+        let facial = kind == "keyframe"
+            && (matches!(op, "shape_keys" | "blend")
+                || (op == "gaze_mouth" && params.get("mouth").is_some()));
+        let field = if template {
+            "target"
+        } else if facial {
+            "mesh"
+        } else {
+            "rig"
+        };
+        let name = params["name"].as_str().unwrap_or("ArmRig").to_owned();
+        let selector = if object_gaze {
+            params["gaze"]["target"].as_str()
+        } else {
+            params[field].as_str()
+        }
+        .filter(|s| !s.trim().is_empty());
+        let mut blockers = BTreeSet::new();
+        let id = if create {
+            blockers.extend(self.untrusted_name_sources.iter().cloned());
+            format!("{RIG_ID_BASE}/{name}")
+        } else if let Some(key) = selector {
+            if !object_gaze && self.known_parts.contains_key(key) {
+                key.to_owned()
+            } else {
+                blockers.extend(self.untrusted_name_sources.iter().cloned());
+                self.known_names
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| key.to_owned())
+            }
+        } else if field == "rig"
+            && params.get(field).is_none()
+            && !object_gaze
+            && self.rigs.len() == 1
+        {
+            blockers.extend(self.untrusted_name_sources.iter().cloned());
+            self.rigs.keys().next().unwrap().clone()
+        } else {
+            blockers.extend(self.untrusted_name_sources.iter().cloned());
+            if object_gaze {
+                "unresolved gaze target".into()
+            } else {
+                format!("unresolved {field}")
+            }
+        };
+        let ids = vec![id.clone()];
+        if !create {
+            if let Err((sources, _)) = self.check_reads(&ids) {
+                blockers.extend(sources);
+            }
+        }
+        let mixed = facial && params.get("gaze").is_some();
+        if kind == "rig" && op == "grip_driver" {
+            let control = params["grip_object"].as_str().unwrap_or("GripControl");
+            if let Some(control_id) = self.known_names.get(control).cloned() {
+                self.taint_ids(&[control_id], revision);
+            }
+        }
+        if !blockers.is_empty() {
+            if mixed || (!create && selector.is_none() && !self.rigs.contains_key(&id)) {
+                self.taint_all_existing(revision);
+            } else {
+                self.taint_ids(&ids, revision);
+            }
+            self.add_omitted(
+                revision,
+                sequence,
+                kind,
+                action,
+                "dependency_blocked",
+                "Animation requires a trusted creator and untainted target.".into(),
+                blockers.into_iter().collect(),
+                ids,
+            );
+            return;
+        }
+        if create
+            && (self.planned_objects.contains(&name)
+                || self.known_datablock_ids.contains(&id)
+                || self.known_names.contains_key(&id)
+                || self.known_parts.contains_key(&name))
+        {
+            self.omit_unknown(
+                revision,
+                sequence,
+                kind,
+                action,
+                "write_conflict",
+                "Rig name or ID is already claimed.".into(),
+                ids,
+            );
+            return;
+        }
+        if facial || matches!(op, "ik_fk" | "grip_driver") {
+            if mixed {
+                self.omit_unknown(
+                    revision,
+                    sequence,
+                    kind,
+                    action,
+                    "unsupported_action",
+                    "Unsupported animation action or scene-dependent inputs.".into(),
+                    ids,
+                );
+            } else {
+                self.taint_ids(&ids, revision);
+                self.add_omitted(
+                    revision,
+                    sequence,
+                    kind,
+                    action,
+                    "unsupported_action",
+                    "Cannot reproduce controller or shape key state.".into(),
+                    Vec::new(),
+                    ids,
+                );
+            }
+            return;
+        }
+        let result = if create {
+            plan_bones(&params, BTreeMap::new()).map(Some)
+        } else if object_gaze
+            && self.known_parts[&id].kind == "EMPTY"
+            && selector.and_then(|key| self.known_names.get(key)) == Some(&id)
+            && params.get("rig").is_none()
+        {
+            validate_keyframes(&params, None).map(|_| None)
+        } else if let Some(bones) = self.rigs.get(&id).filter(|_| !object_gaze) {
+            params[field] = json!(id);
+            if kind == "rig" {
+                plan_bones(&params, bones.clone()).map(Some)
+            } else {
+                validate_keyframes(&params, Some(bones)).map(|_| None)
+            }
+        } else {
+            Err(OpError::InvalidParams(
+                "expected an emitted armature or explicit gaze Empty".into(),
+            ))
+        };
+        match result {
+            Err(error) => {
+                if create {
+                    self.omit_unknown(
+                        revision,
+                        sequence,
+                        kind,
+                        action,
+                        error.reason_code(),
+                        error.describe(),
+                        ids,
+                    );
+                } else {
+                    self.taint_ids(&ids, revision);
+                    self.add_omitted(
+                        revision,
+                        sequence,
+                        kind,
+                        action,
+                        error.reason_code(),
+                        error.describe(),
+                        Vec::new(),
+                        ids,
+                    );
+                }
+                return;
+            }
+            Ok(Some(bones)) => {
+                self.rigs.insert(id.clone(), bones);
+            }
+            Ok(None) => {}
+        }
+        if create {
+            self.known_parts.insert(
+                id.clone(),
+                KnownPart {
+                    kind: "ARMATURE",
+                    root: id.clone(),
+                },
+            );
+            self.known_names.insert(name.clone(), id.clone());
+            self.planned_objects.insert(name);
+            self.known_datablock_ids.insert(id.clone());
+        }
+        let (group, title) = self.group_for_target(&id);
+        let prefix = camel_case(kind);
+        self.push_step(
+            revision,
+            sequence,
+            kind,
+            action,
+            if create { Vec::new() } else { ids.clone() },
+            ids,
+            group,
+            title,
+            StepOp::ScriptStep { params },
+            &format!("bk{prefix}Spec"),
+            format!("bkRun{prefix}"),
+        );
+    }
+
     fn emit_script(
         &mut self,
         revision: &str,
@@ -2664,7 +3195,7 @@ impl Planner {
         if ids.iter().any(|id| {
             let part = &self.known_parts[id];
             if motion {
-                &part.root != id
+                &part.root != id || part.kind == "ARMATURE"
             } else {
                 part.kind != "MESH"
             }
@@ -3178,6 +3709,8 @@ fn is_whitelisted_kind(kind: &str) -> bool {
             | "geometry"
             | "motion"
             | "material"
+            | "rig"
+            | "keyframe"
     )
 }
 
@@ -3210,7 +3743,7 @@ fn record_gap_entries(record: &RevisionRecord) -> Vec<(String, Option<String>)> 
 fn operation_action(kind: &str, params: &Value) -> Option<String> {
     match kind {
         "geometry" | "material" => params.get("op").and_then(Value::as_str).map(str::to_string),
-        "edit" | "label" | "import" => params
+        "edit" | "label" | "import" | "rig" | "keyframe" => params
             .get("action")
             .and_then(Value::as_str)
             .map(str::to_string),
@@ -3232,6 +3765,19 @@ fn geometry_part_id(params: &Value) -> Option<String> {
 }
 
 fn inferred_parts(kind: &str, params: &Value) -> Vec<String> {
+    if matches!(kind, "rig" | "keyframe") {
+        return [
+            &params["rig"],
+            &params["target"],
+            &params["mesh"],
+            &params["gaze"]["target"],
+            &params["name"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    }
     if kind == "geometry" {
         return geometry_part_id(params).into_iter().collect();
     }
@@ -3746,7 +4292,12 @@ async function bkRunScriptStep(run, revision, spec) {
     out.push_str(
         "\n// --- Shared implementations (each embedded once; top-level return isolated) ---\n",
     );
-    for (kind, source) in [("material", MATERIAL_JS), ("motion", MOTION_JS)] {
+    for (kind, source) in [
+        ("material", MATERIAL_JS),
+        ("motion", MOTION_JS),
+        ("rig", RIG_JS),
+        ("keyframe", KEYFRAME_JS),
+    ] {
         if planner.steps.iter().any(|step| step.kind == kind) {
             writeln!(
                 out,
@@ -4049,6 +4600,15 @@ fn render_preflight(out: &mut String, planner: &Planner) {
                 let revision = js_string(&step.revision);
                 if step.kind == "motion" {
                     writeln!(out, "  for (const track of {spec}.tracks) bkRequireAvailable(registry, [track.part, ...(track.followers || [])], \"motion part\", {revision});").unwrap();
+                } else if step.kind == "rig" && step.reads.is_empty() {
+                    writeln!(
+                        out,
+                        "  {{ const name = {spec}.name ?? 'ArmRig', id = '{RIG_ID_BASE}/' + name;"
+                    )
+                    .unwrap();
+                    writeln!(out, "    bkRegisterPlan(registry, {revision}, {{ collectionNames: [], objectNames: [name], meshNames: [], materialNames: [], ids: [id], objects: [{{ id, name, type: 'ARMATURE' }}] }}); }}").unwrap();
+                } else if matches!(step.kind.as_str(), "rig" | "keyframe") {
+                    writeln!(out, "  bkResolveAvailable(registry, {spec}.rig ?? {spec}.target ?? {}, \"animation target\", {revision});",js_string(&step.reads[0])).unwrap();
                 } else {
                     writeln!(out, "  bkResolveAvailable(registry, {spec}.part, \"material part\", {revision});").unwrap();
                 }

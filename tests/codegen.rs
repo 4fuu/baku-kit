@@ -213,6 +213,155 @@ fn recipe(operations: Vec<Value>) -> codegen::CodegenOutcome {
     generate_with_context(&records, true, None)
 }
 
+fn template(name: &str) -> Value {
+    json!({"kind":"rig","version":1,"params":{"action":"template","name":name}})
+}
+
+fn bone_keys(rig: &str, bone: &str) -> Value {
+    json!({"kind":"keyframe","version":1,"params":{"action":"bones","rig":rig,"tracks":[{"bone":bone,"keys":[[1,0],[10,0.43],[20,-0.2]]}]}})
+}
+
+#[test]
+fn animation_uses_emitted_ids_and_tracks_renamed_and_appended_bones() {
+    let id = "baku-kit/rig/v1/ArmRig";
+    let result = recipe(vec![
+        template("ArmRig"),
+        json!({"kind":"rig","version":1,"params":{"action":"template","target":id,"bones":[{"name":"tip.L","parent":"hand.L","head":[1,0,0],"tail":[1,0,1]}]}}),
+        json!({"kind":"rig","version":1,"params":{"action":"edit_bones","renames":{"tip.R":"pointer"},"joints":{"tip.R":{"parent":null}},"rest_pose":{"tip.R":{"roll":0.2}}}}),
+        bone_keys("ArmRig", "pointer"),
+        bone_keys(id, "tip.R"),
+        bone_keys("ArmRig", "tip.L"),
+    ]);
+    let emitted = result.report.emitted;
+    assert_eq!(emitted.len(), 4);
+    assert!(emitted[0].reads.is_empty());
+    assert_eq!(emitted[0].writes, [id]);
+    for step in &emitted[1..] {
+        assert_eq!(step.reads, [id]);
+        assert_eq!(step.writes, [id]);
+    }
+    assert_eq!(emitted[2].action.as_deref(), Some("edit_bones"));
+    assert_eq!(emitted[3].action.as_deref(), Some("bones"));
+    assert_eq!(result.report.omitted[0].reason_code, "invalid_params");
+    assert_eq!(result.report.omitted[1].blocked_by, ["op4"]);
+    let script = result.script.unwrap();
+    assert_eq!(script.matches("function bkImplRig(").count(), 1);
+    assert_eq!(top_level_return_lines(&script), ["return await bkMain();"]);
+}
+
+#[test]
+fn mixed_gaze_selectors_block_the_bone_owner() {
+    let result = recipe(vec![
+        template("A"),
+        geometry_operation(geometry_part("focus")),
+        json!({"kind":"keyframe","version":1,"params":{"action":"gaze_mouth","rig":"A","gaze":{"bone":"hand.L","target":"BK_Geometry_focus_Root","keys":[[1,[0,0,0]]]}}}),
+        bone_keys("A", "hand.L"),
+    ]);
+    assert_eq!(result.report.omitted[0].reason_code, "invalid_params");
+    assert_eq!(result.report.omitted[1].blocked_by, ["op2"]);
+}
+
+#[test]
+fn omitted_controls_block_their_rig_and_not_an_independent_rig() {
+    for action in ["ik_fk", "grip_driver"] {
+        let result = recipe(vec![
+            template("A"),
+            template("B"),
+            json!({"kind":"rig","version":1,"params":{"action":action,"rig":"A"}}),
+            bone_keys("baku-kit/rig/v1/A", "hand.L"),
+            bone_keys("B", "hand.R"),
+        ]);
+        assert_eq!(result.report.omitted[0].reason_code, "unsupported_action");
+        assert_eq!(result.report.omitted[1].reason_code, "dependency_blocked");
+        assert_eq!(result.report.omitted[1].blocked_by, ["op2"]);
+        assert_eq!(result.report.emitted.last().unwrap().revision, "op4");
+    }
+}
+
+#[test]
+fn animation_requires_an_untainted_creator_even_with_a_valid_name() {
+    let edit = json!({"kind":"rig","version":1,"params":{"action":"edit_bones","rig":"A","rest_pose":{"index.L":{"roll":0.7}}}});
+    let keys = bone_keys("A", "hand.L");
+    let imported = recipe(vec![import_operation("a.glb"), edit.clone(), keys.clone()]);
+    assert!(imported.script.is_none());
+    for omitted in &imported.report.omitted[1..] {
+        assert_eq!(omitted.reason_code, "dependency_blocked");
+        assert!(omitted.blocked_by.contains(&"op0".into()));
+    }
+    for op in [edit.clone(), keys.clone()] {
+        let mut gap = record(3, "gap", "main", op);
+        gap.gaps.push(json!({"kind":"native"}));
+        let result = generate_with_context(
+            &[
+                baseline(1, "start"),
+                record(2, "rig", "main", template("A")),
+                gap,
+                record(4, "read", "main", keys.clone()),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(
+            result.report.omitted[0].reason_code,
+            "unexpected_native_gap"
+        );
+        assert_eq!(result.report.omitted[1].blocked_by, ["gap"]);
+    }
+    for kind in ["sync", "script", "pose", "clip", "skin"] {
+        let result = recipe(vec![
+            template("A"),
+            json!({"kind":kind,"version":1}),
+            edit.clone(),
+            keys.clone(),
+        ]);
+        for omitted in &result.report.omitted[1..] {
+            assert_eq!(omitted.reason_code, "dependency_blocked");
+            assert!(omitted.blocked_by.contains(&"op1".into()));
+        }
+    }
+}
+
+#[test]
+fn malformed_rig_and_keyframe_params_are_not_reconstructed() {
+    for bad in [
+        json!({"mirror_axis":"Y"}),
+        json!({"name":"bad\nname"}),
+        json!({"bones":[]}),
+        json!({"bones":[{"name":"x.L","head":[0,0,0],"tail":[1,0,0],"parent":"x.L"}]}),
+        json!({"other":1}),
+    ] {
+        let mut op = template("A");
+        op["params"]
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let result = recipe(vec![op, bone_keys("A", "hand.L")]);
+        assert!(result.script.is_none(), "{bad}");
+        assert_eq!(result.report.omitted[1].reason_code, "dependency_blocked");
+    }
+    for bad in [
+        json!({"keys":[[2,0],[1,0]]}),
+        json!({"keys":[[1,"bad"]]}),
+        json!({"keys":[[0,1]]}),
+        json!({"index":3}),
+        json!({"channel":"custom"}),
+        json!({"other":1}),
+    ] {
+        let mut op = bone_keys("A", "hand.L");
+        op["params"]["tracks"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        let result = recipe(vec![template("A"), op, bone_keys("A", "hand.R")]);
+        assert_eq!(
+            result.report.omitted[0].reason_code, "invalid_params",
+            "{bad}"
+        );
+        assert_eq!(result.report.omitted[1].blocked_by, ["op1"]);
+        assert!(!result.script.unwrap().contains("function bkImplKeyframe("));
+    }
+}
+
 fn paint() -> Value {
     json!({"kind":"material","version":1,"params":{"op":"create","part":"baku-kit/geometry/v1/object/door","slot":0,"faces":"all","base_color":"#2d7fb8"}})
 }
