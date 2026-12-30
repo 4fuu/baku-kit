@@ -99,7 +99,7 @@ enum Command {
     },
     #[command(flatten)]
     Model(modeling::Model),
-    /// Export meshes, hierarchy and mechanical motion in meters using a disposable session
+    /// Export a static model, mechanical motion or single-armature character clips as a GLB in meters
     Export { path: std::path::PathBuf },
     /// Derive and verify a separate copy of a self-contained GLB
     AssetCopy(copy_command::CopyArgs),

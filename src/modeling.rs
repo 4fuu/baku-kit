@@ -60,7 +60,7 @@ pub enum Model {
     },
     /// Build, edit and control skeletons (IK/FK, constraints, drivers, limits)
     Rig {
-        /// Rig action (for example template, edit_bones, ik_fk, grip_driver, inspect)
+        /// Rig action (template, edit_bones, ik_fk, grip_driver, inspect, measure)
         action: String,
         /// JSON object with action options, @FILE or - for stdin
         #[arg(default_value = "{}")]
@@ -68,7 +68,7 @@ pub enum Model {
     },
     /// Generate, mirror, transfer, audit and correct skin weights
     Skin {
-        /// Skin action (for example generate, mirror, transfer, audit, set_weights, normalize, limit)
+        /// Skin action (generate, mirror, transfer, inspect, audit, set_weights, normalize, limit)
         action: String,
         /// JSON object with action options, @FILE or - for stdin
         #[arg(default_value = "{}")]
@@ -76,7 +76,7 @@ pub enum Model {
     },
     /// Save, load and apply body poses or reset body/expression state
     Pose {
-        /// Pose action (library_save, library_list, library_load, apply, reset_body, reset_expression, inspect)
+        /// Pose action (library_save, library_list, library_load, capture_pose, apply, reset_body, reset_expression, inspect)
         action: String,
         /// JSON object with action options, @FILE or - for stdin
         #[arg(default_value = "{}")]
@@ -90,11 +90,11 @@ pub enum Model {
         #[arg(default_value = "{}")]
         options: String,
     },
-    /// Edit and retarget motion clips (curves, trim, loop, blend, retarget, foot-slide)
+    /// Edit and retarget motion clips or measure foot sliding during ground contact
     Clip {
-        /// Clip action (inspect, measure, foot_slide, curves, trim, loop, blend, retarget, map_bones)
+        /// Clip action (inspect, measure, foot_slide, curves, trim, loop, blend, retarget, block_poses)
         action: String,
-        /// JSON object with action options, @FILE or - for stdin
+        /// JSON object, @FILE or - for stdin. For retarget, map source to target names with bone_map
         #[arg(default_value = "{}")]
         options: String,
     },
