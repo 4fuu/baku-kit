@@ -331,7 +331,7 @@ function verify(data, saved) {
     return {object,kind,baked,fingerprint,cached_fingerprint,is_baked,is_outdated};
   });
   const remediation = ["Run bk sim bake before rendering or delivery."];
-  if (!issues.some(i => i.code === stale)) remediation.push("For unbaked preview only, request --device CPU with allow_live_cpu: true.");
+  if (!issues.some(i => i.code === stale)) remediation.push("After baking, use bk render --device CPU if no GPU is available.");
   return {ok:true,valid:!issues.length,simulations,issues,remediation};
 }
 

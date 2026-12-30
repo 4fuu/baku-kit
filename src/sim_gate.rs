@@ -23,7 +23,7 @@ pub fn evaluate_gate_report(
         remediation: if code == "UNBAKED_SIMULATION" {
             vec![
                 "Run bk sim bake before rendering or delivery.".into(),
-                "For preview only, request --device CPU with allow_live_cpu: true.".into(),
+                "After baking, use bk render --device CPU if no GPU is available.".into(),
             ]
         } else {
             vec!["Check bk sim verify and rebake with bk sim bake.".into()]
