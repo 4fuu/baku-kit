@@ -115,6 +115,15 @@ def drop(session, root):
         compression = .4 - min(max(z)-min(z) for z in zs)
         print('soft final bottom, compression:', min(zs[-1]), compression)
         assert min(zs[0]) > .49 and 0 <= min(zs[-1]) < .09 and compression > .01
+    if rigid:
+        script_query(session, 'C.scene.frame_set(1); D.objects.get("Floor").location[2] = -2; return true;')
+        assert sim(session, 'verify')['valid']
+        edit = 'D.objects.get("Box").rigid_body.collision_collections[1] = true;'
+    else:
+        edit = 'D.objects.get("Box").soft_body.speed = .5;'
+    script_query(session, edit + ' return true;')
+    issue, = sim(session, 'verify')['issues']
+    assert issue['code'] == STALE and issue['cached_fingerprint'] != issue['expected_fingerprint']
 
 
 def render(session, path):
@@ -163,6 +172,18 @@ def cloth(session, root):
     assert pin < 1e-4 and start > .23 and end < .75 * start and vs[-1][24][0] - control > .02
     assert render(session, root / 'cloth.png') is None
     assert sim(session, 'verify')['valid']
+    sheet = 'const o = D.objects.get("Sheet"); const m = o.modifiers.get("Cloth"); '
+    script_query(session, sheet + 'm.settings.time_scale = .25; return true;')
+    print('cloth time scale:', stale())
+    assert sim(session, 'gate', device='GPU')['code'] == STALE
+    sim(session, 'bake')
+    slow = reopen(session, 'Sheet', root / 'slow.blend')
+    delta = max(math.dist(a, b) for v, f in zip(vs, slow) for a, b in zip(v, f['vertices']))
+    print('time scale max displacement:', delta)
+    assert delta > .05
+    script_query(session, sheet + 'm.settings.time_scale = 1; return true;')
+    sim(session, 'bake')
+    assert sim(session, 'verify')['valid']
     script_query(session, 'D.objects.get("Floor").location[0] = .3; return true;')
     changed = stale()
     print('moved floor:', changed)
@@ -207,6 +228,13 @@ def cloth(session, root):
     stale()
     sim(session, 'bake')
     assert sim(session, 'verify')['valid']
+    for edit in ['m.collision_settings.self_friction = 2;', 'D.objects.get("Floor").collision.cloth_friction = 3;',
+                 'o.vertex_groups.new({name:"Bend"}); m.settings.vertex_group_bending = "Bend";',
+                 'o.vertex_groups.get("Bend").add({index:[7], weight:.75, type:"REPLACE"});']:
+        script_query(session, sheet + edit + ' return true;')
+        stale()
+        sim(session, 'bake')
+        assert sim(session, 'verify')['valid']
 
 
 if __name__ == '__main__':

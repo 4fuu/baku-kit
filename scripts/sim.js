@@ -5,7 +5,6 @@ const {action, frame_start = 1, frame_end = 24, fps = 24, colliders = [], rigid_
   cloth, soft_body, wind = [], purpose = "render", device = "CPU", allow_live_cpu = false} = params;
 const winds = Array.isArray(wind) ? wind : [wind];
 const stale = "STALE_SIMULATION_CACHE", unbaked = "UNBAKED_SIMULATION";
-const rigidFields = "type mass friction restitution collision_shape collision_margin enabled kinematic use_margin linear_damping angular_damping";
 const softFields = "mass friction pull push damping goal_default";
 const modifier = (o, type) => Array.from(o.modifiers).find(m => m.type === type);
 const pick = (o, fields) => Object.fromEntries(fields.split(" ").map(k => [k, o[k]]));
@@ -230,35 +229,46 @@ function geometry(o) {
   const me = o.data;
   return {name:o.name, matrix:matrix(o).map(rounded), location:Array.from(o.location,rounded), scale:Array.from(o.scale),
     vertices:Array.from(me.vertices,v => Array.from(v.co,rounded)), edges:Array.from(me.edges,e => Array.from(e.vertices)),
-    faces:Array.from(me.polygons,p => Array.from(p.vertices)), rigid:o.rigid_body && pick(o.rigid_body,rigidFields)};
+    faces:Array.from(me.polygons,p => Array.from(p.vertices)), rigid:o.rigid_body && staticInputs(o.rigid_body)};
 }
 
-function fieldInputs(settings) {
+// Soft-body estimates are outputs even though Blender exposes writable RNA arrays.
+const diagnostics = new Set(["location_mass_center","rotation_estimate","scale_estimate","use_diagnose","use_estimate_matrix"]);
+
+function staticInputs(settings) {
   const values = {};
-  for (const {identifier:key} of settings.rna_properties) {
-    if (key === "rna_type" || !(key in settings)) continue;
+  for (const {identifier:key,is_readonly,array_length,type} of settings.rna_properties) {
+    if (is_readonly || diagnostics.has(key) || !(key in settings)) continue;
     const value = settings[key];
-    if (key === "collection" && value) {
+    if (array_length) {
+      values[key] = Array.from(value);
+    } else if (type !== "POINTER" || !value) {
+      values[key] = value;
+    } else if (["collection","collision_collection","constraints"].includes(key)) {
       values[key] = [value.name, Array.from(value.all_objects,o => o.name).sort()];
+    } else if (key === "rest_shape_key") {
+      values[key] = [value.name, digest(Array.from(value.data,p => Array.from(p.co,rounded)))];
     } else {
-      values[key] = value && typeof value === "object" ? value.name : value;
+      values[key] = value.name;
     }
   }
+  if (settings.effector_weights) values.effectors = staticInputs(settings.effector_weights);
   return values;
 }
 
 function parameters({o,m,kind}) {
-  if (!m) return pick(o.rigid_body,rigidFields);
-  const isCloth = kind === "CLOTH";
-  const s = isCloth ? m.settings : o.soft_body;
-  const group = o.vertex_groups.get(isCloth ? s.vertex_group_mass : s.vertex_group_goal);
-  const weights = group && Array.from(o.data.vertices,v => Array.from(v.groups).find(g => g.group === group.index)?.weight ?? 0);
-  const settings = isCloth ? pick(s,"quality mass air_damping tension_stiffness compression_stiffness shear_stiffness bending_stiffness pin_stiffness vertex_group_mass use_sewing_springs sewing_force_max") :
-    pick(s,softFields + " use_goal vertex_group_goal use_edges use_stiff_quads goal_spring goal_friction");
-  const c = m.collision_settings;
-  return {...settings, weights, ...pick(m,"show_render show_viewport"), effectors:fieldInputs(s.effector_weights),
-    collision:c && pick(c,"use_collision distance_min friction collision_quality use_self_collision"),
-    collection:c?.collection && [c.collection.name, Array.from(c.collection.all_objects,x => x.name).sort()]};
+  if (!m) return staticInputs(o.rigid_body);
+  const settings = staticInputs(kind === "CLOTH" ? m.settings : o.soft_body);
+  const collision = m.collision_settings && staticInputs(m.collision_settings);
+  const groups = new Map();
+  for (const [key,name] of Object.entries({...settings,...collision})) {
+    if (!key.startsWith("vertex_group_") || !name || groups.has(name)) continue;
+    const group = o.vertex_groups.get(name);
+    groups.set(name, group && Array.from(o.data.vertices,v => Array.from(v.groups).find(g => g.group === group.index)?.weight ?? 0));
+  }
+  const weights = groups.get(kind === "CLOTH" ? settings.vertex_group_mass : settings.vertex_group_goal) ?? null;
+  return {...settings, ...pick(m,"show_render show_viewport"), collision, collection:collision?.collection,
+    weights, group_weights:Object.fromEntries(groups)};
 }
 
 function cacheStatus(pc) {
@@ -278,13 +288,14 @@ function inputs(inv) {
   const colliders = inv.colliders.map(o => {
     const m = modifier(o,"COLLISION");
     return {object:o.name, geometry:digest(geometry(o)), modifier:m && pick(m,"show_render show_viewport"),
-      settings:o.collision && pick(o.collision,"use use_culling thickness_outer thickness_inner friction_factor damping_factor")};
+      settings:o.collision && staticInputs(o.collision)};
   });
   const forces = inv.forces.map(o => ({object:o.name, matrix:matrix(o).map(rounded), location:Array.from(o.location,rounded),
-    scale:Array.from(o.scale), ...fieldInputs(o.field)}));
-  const world = inv.world && {...pick(inv.world,"enabled substeps_per_frame solver_iterations time_scale"),
-    effectors:fieldInputs(inv.world.effector_weights),
-    members:inv.world.collection && Array.from(inv.world.collection.all_objects,x => x.name).sort(), bodies:inv.bodies.map(geometry)};
+    scale:Array.from(o.scale), ...staticInputs(o.field)}));
+  const world = inv.world && {...staticInputs(inv.world), bodies:inv.bodies.map(geometry),
+    joints:Array.from(inv.world.constraints?.all_objects ?? []).filter(o => o.rigid_body_constraint)
+      .map(o => ({name:o.name, matrix:matrix(o).map(rounded), settings:staticInputs(o.rigid_body_constraint)}))
+      .sort((a,b) => a.name < b.name ? -1 : 1)};
   const shared = digest({clock,colliders,forces,world});
   const simulations = inv.simulations.map(sim => {
     const {o,kind,pc} = sim;
