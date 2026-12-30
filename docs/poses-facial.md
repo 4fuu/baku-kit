@@ -1,0 +1,237 @@
+# Pose library and facial animation (4E)
+
+Phase 4E implements `scripts/pose.js` (`bk pose ...`) and `scripts/keyframe.js` (`bk keyframe ...`) for Baku 0.7.5 (Psychoscript, no Python). The acceptance behavior is body pose save/reuse from a pose library, facial shape-key blending with keyed gaze and mouth movement, resetting the expression without changing the body pose, and resetting the body without losing facial animation.
+
+## CLI and read-only isolation
+
+`bk pose ACTION [OPTIONS]` and `bk keyframe ACTION [OPTIONS]` take a JSON options object, `@FILE` or `-`. `OPTIONS` must not contain `action` (`INVALID_ARGUMENT`).
+
+Read-only actions (`pose inspect`, `pose capture_pose`, `pose library_list`, `pose library_save`, `keyframe inspect`) run in a disposable copy of the live session (`src/modeling.rs` `phase4_read_only` / `read_report_isolated`). They never mutate the live scene or history. `pose library_list` is answered directly by Rust from the library directory; `pose library_save` captures the pose in the isolated copy and Rust writes the file atomically. `pose library_load` runs as a normal `Scene::edit` transaction after Rust reads the entry and injects `params.pose`.
+
+All expected validation failures are returned before any scene write as:
+
+```json
+{ "ok": false, "changed": false, "error": { "code": "<CODE>", "message": "...", "hint": "..." } }
+```
+
+`bk` exits with code 2 and leaves the history sequence unchanged. A `POSE_NOT_FOUND` library lookup exits with code 3. Successful write actions return `{ "ok": true, "changed": true, ... }`.
+
+## Pose library (`bk pose library_*`)
+
+- Default library directory: `$BK_HOME/pose-library`; override with `"library": "/abs/dir"` (an ordinary absolute path outside the repository is accepted).
+- Entry name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; anything else (`""`, `"../evil"`, `"bad/name"`, `".hidden"`) fails with `INVALID_ARGUMENT` and writes nothing.
+- File: `<library>/<name>.pose.json` containing `{ "schema": "bk.pose/1", "name": "<name>", "pose": { ... } }`.
+- `library_save` accepts `{ name, library?, overwrite?, rig?, bones? }`. Existing entries fail with `OUTPUT_EXISTS` unless `overwrite: true`; the old file is not replaced on failure.
+- `library_list` accepts `{ library? }` and returns `{ ok: true, action: "library_list", library, poses: ["sorted-name", ...], sequence }`.
+- `library_load` accepts `{ name, library?, rig?, bones?, frame?, mode?, keyframe? }` and applies the stored pose exactly like `pose apply` (see below). Missing entries fail with `POSE_NOT_FOUND`.
+
+## `scripts/pose.js` actions
+
+### `capture_pose` (read-only)
+
+Parameters: `rig?` (armature object name or `bk_id`, optional when there is one armature), `bones?` (explicit nonempty bone list). Default bone list is `scene["bk_body_bones"]` filtered to the rig, else every bone that is not a face bone. Face bones come from `scene["bk_face_bones"]`, else bone names containing `eye` (case-insensitive) and are always excluded from `pose.bones` even if listed explicitly.
+
+Returns:
+
+```json
+{
+  "ok": true, "changed": false, "action": "capture_pose", "frame": 1,
+  "pose": {
+    "rig": "SynthRig",
+    "bones": {
+      "spine": {
+        "location": [0, 0, 0],
+        "rotation_mode": "XYZ",
+        "rotation_euler": [0, 0, 0],
+        "rotation_quaternion": [1, 0, 0, 0],
+        "rotation_axis_angle": [0, 0, 1, 0],
+        "scale": [1, 1, 1]
+      }
+    },
+    "face_bones_excluded": ["eye.L", "eye.R"]
+  }
+}
+```
+
+Shape key values, `GazeTarget` transforms, object-level transforms and face bones are never stored in `pose.bones`.
+
+### `apply` and `library_load` (write)
+
+Parameters: `pose` (required; for `library_load` injected by Rust), `rig?`, `bones?` (whitelist of bones to apply), `frame?` (integer `1..1048574`, default current frame), `mode?` (`"override"` default, or `"keyframe"`), `keyframe?` (boolean alias that forces `"keyframe"` mode).
+
+Every bone in the pose (or whitelist) must exist on the target armature; location/scale/euler/quaternion/axis-angle arrays must have the right length with finite numbers; `rotation_mode` must be one of `XYZ`, `XZY`, `YXZ`, `YZX`, `ZXY`, `ZYX`, `AXIS_ANGLE`, `QUATERNION`. Invalid input returns `INVALID_POSE` / `BONE_NOT_FOUND` / `POSE_MISSING_BONE` / `INVALID_ARGUMENT`.
+
+- `mode: "override"` (default): sets the armature `animation_data.action = null` and mutes every NLA track on the armature before writing the pose channels, then calls `view_layer.update()`. The body therefore keeps the posed static channels across later `frame_set` calls. Shape keys, `GazeTarget`, face bones, constraints and the armature object location are not touched. `frame` changes the scene frame first if provided.
+- `mode: "keyframe"` (or `keyframe: true`): keeps the armature's current active Action (or creates `<rig>.Pose` with `use_fake_user = true` if none is active) and inserts/updates the applied channels at `frame` in its F-Curves without deleting other keys.
+
+Returns `{ ok: true, changed: true, action: "apply"|"library_load", rig, mode, applied_bones, frame, animation_suspended }`.
+
+### `reset_body` (write)
+
+Parameters: `rig?`, `bones?` (subset; default `scene["bk_body_bones"]`, else all non-face bones), `mute_animation?` (default `true`), `include_object?` / `include_root_motion?` (default `false`).
+
+Resets selected body bones to rest local channels (`location [0,0,0]`, `rotation_euler [0,0,0]`, `rotation_quaternion [1,0,0,0]`, `rotation_axis_angle [0,0,1,0]`, `scale [1,1,1]`) and keeps them there by clearing the armature `animation_data.action` and muting its NLA tracks (unless `mute_animation: false`). Object-level `rig.location/rotation/scale` is reset only when `include_object` or `include_root_motion` is `true`.
+
+It never touches `mesh.data.shape_keys` values or `shape_keys.animation_data`, `GazeTarget` location/action, face bone channels/constraints, or the actions in `D.actions` (so facial curves remain available to bind again). Returns:
+
+```json
+{
+  "ok": true, "changed": true, "action": "reset_body", "rig": "SynthRig",
+  "reset_bones": ["root", "hips", "..."],
+  "included_object": false, "animation_suspended": true,
+  "preserved": {
+    "face_shape_keys": ["Smile", "MouthOpen", "Blink"],
+    "shape_key_curves_present": true,
+    "shape_key_action": "Walk.Face",
+    "shape_key_action_bound": true,
+    "gaze_action": "Walk.Gaze",
+    "face_bones": ["eye.L", "eye.R"]
+  }
+}
+```
+
+`shape_key_curves_present` checks both active shape-key actions and curves stored on muted NLA strips, so it stays `true` after `reset_expression` unbinds the active action.
+
+### `reset_expression` (write)
+
+Parameters: `mesh?` (name or `bk_id`), `shape_keys?` (explicit non-Basis list), `value?` (default `0`), `include_gaze?` (default `true`), `gaze_target?`, `gaze_neutral?` (`[x,y,z]`), `keep_curves?` (default `false`).
+
+Targets meshes with shape keys (or `params.mesh`). Default shape keys are `scene["bk_face_shape_keys"]` present on the mesh, else every key except the first Basis block. Values must be finite and inside each key block's `slider_min..slider_max`.
+
+- Sets each target shape key's `value` to `value` (default `0`).
+- Unless `keep_curves: true`, sets `shape_keys.animation_data.action = null`, clears the active slot and mutes every NLA track on `shape_keys.animation_data`, so later frames stay at `value`. Action datablocks remain in `D.actions`.
+- If `include_gaze !== false`, resolves the gaze object (`params.gaze_target`, else `scene["bk_gaze_target"]`, else the unique EMPTY whose name starts with `GazeTarget`), unbinds/mutes its animation and sets its location to `params.gaze_neutral` or the neutral default `[0, current_y, current_z]`.
+- Resets face bone local channels (`eye.L`/`eye.R`) to rest while preserving their constraints.
+- **Never** modifies or unbinds `rig.animation_data.action`, never mutes/modifies armature NLA tracks, and never writes body bone channels.
+
+Returns `{ ok: true, changed: true, action: "reset_expression", reset_shape_keys, reset_gaze, gaze_neutral, reset_face_bones, value }`.
+
+### `inspect` (read-only)
+
+Parameters: `rig?`. Returns `{ ok, changed: false, action: "inspect", frame, rigs, body_bones, face_bones, shape_keys, shape_key_actions, rig_action, gaze }`:
+
+- `rigs`: `[{ name, bk_id, bone_count }]`.
+- `body_bones` / `face_bones`: per bone `{ location, rotation_mode, rotation_euler, rotation_quaternion, scale, world_head, world_tail }` (`world_*` from evaluated pose bone with `matrix_world`).
+- `shape_keys`: `{ "<mesh>": { "<key>": { value, has_action, action_name, curve_key_count } } }`.
+- `shape_key_actions`: `{ "<mesh>": { action, slot, nla_tracks: [{name, mute, strip_count}], nla_curve_count } }`.
+- `rig_action`: `{ name, slot, nla_tracks, curve_count }`.
+- `gaze`: `{ name, location, action_name, action_slot, nla_tracks }` or `null`.
+
+## `scripts/keyframe.js` actions
+
+### Clip/action resolution
+
+When `scene["bk_clips"]` is present (character scene), `params.clip` selects a clip; default is `scene["bk_active_clip"]`, else the first clip. `params.frames` / `params.fps` override and update the selected clip, updating `scene.frame_start/frame_end/frame_step`, `scene["bk_frames"]`, `scene.render.fps/fps_base` and `scene["bk_fps"]` when the clip is active. Key frames are validated as increasing integers inside `1..clip.frames`; outside/duplicate frames return `INVALID_KEYFRAME`.
+
+Actions are reused from the clip metadata (`bone_action`, `face_action`, `aux_actions` matching the object). Missing actions are created (e.g. `<clip>.Face`, `<clip>.Body`, `<clip>.Gaze`) and written back to `scene["bk_clips"]`. Every written action gets `use_fake_user = true`, is bound as the owner's active action when the clip is active (or the scene has no clips), and additionally gets a muted NLA strip when needed. Writing to a non-active clip restores the previous active action/slot and keeps the clip action bound through its muted NLA strip. Curves are written with `fcurve_ensure_for_datablock` after assigning the action to `animation_data.action`; only the targeted `(data_path, index)` curves are rewritten via `keyframe_points.clear()/add()`, preserving all unrelated curves (for example writing `MouthOpen` leaves the existing `Smile` curve intact).
+
+For character clips, every written curve automatically gets constant endpoint keys at frame `1` and `clip.frames` when the supplied keys do not include them, so `export_force_sampling` produces exactly `clip.frames` samples covering the clip range. `interpolation` is `"LINEAR"` (default) or `"BEZIER"` (`AUTO_CLAMPED` handles).
+
+### `shape_keys` (write)
+
+Parameters: `mesh?`, `shape_keys?` (`{ "<key>": value }` direct values), `tracks?` (`[{ shape_key, keys: [[frame, value], ...], interpolation? }]`), or `keys?` (`{ "<key>": [[frame, value], ...] }`; mutually exclusive with `tracks`), `clip?`, `frames?`, `fps?`.
+
+Shape key names must exist, must not be the Basis block (`INVALID_SHAPE_KEY`), and values must be finite and inside `slider_min..slider_max` (`INVALID_VALUE`). Frames must be strictly increasing integers inside the clip range (`INVALID_KEYFRAME`). Tracks are written into the clip face action (or the mesh's current shape-key action in a non-character scene), then the current frame is re-evaluated; `shape_keys` direct values are applied afterwards.
+
+Returns `{ ok: true, changed: true, operation: "shape_keys", action: "<face action name>", mesh, keyed: [...], values: { all non-Basis keys }, clip }`.
+
+### `blend` (write)
+
+Parameters: `mesh?`, `weights?` or `key_weights?` (`{ "Smile": 0.5, "MouthOpen": 0.25 }`), `zero_others?` (default `true`), `apply?` (default `true`), `keyframe?` (default `false`), `frame?`, `interpolation?`, `keys?` (`{ "<key>": [[frame, value], ...] }` batch tracks), `clip?`, `frames?`, `fps?`.
+
+Validates every weight name/value like `shape_keys`. Unlisted non-Basis keys are set to `0` when `zero_others` is true. `apply: true` sets the key block values directly (and updates the depsgraph); `keyframe: true` additionally inserts/updates a key for each listed weight at `frame` (default current frame) in the face action without clearing the rest of the curve. If both `weights` and `keys` are supplied, both are honoured.
+
+Returns `{ ok: true, changed: true, operation: "blend", action: "<face action name or null>", mesh, weights: { all non-Basis key values }, applied_weights, keyed, zeroed, frame, clip }`.
+
+Note: `blend` with `keyframe: false` while an active face action drives the same shape keys sets the live value at the current frame, but a later frame change or `.blend` reopen will re-evaluate the bound curve. Use `reset_expression` to unbind the face action before a purely static blend, or use `keyframe: true` to make the weights durable.
+
+### `gaze_mouth` (write)
+
+Parameters: `gaze?`, `mouth?` (at least one required), `mesh?`, `clip?`, `frames?`, `fps?`.
+
+- `gaze`: `target?` (default `scene["bk_gaze_target"]`, else unique EMPTY starting with `GazeTarget`), `keys: [[frame, [x,y,z]], ...]` (or scalars with `axis: "X"|"Y"|"Z"`), or `x_keys: { x: [[frame, v], ...], y: [...], z: [...] }`, `interpolation?`. Alternatively `bone: "<bone name>"` writes `rotation_euler` curves on that rig bone into the clip bone action instead of the target object.
+- `mouth`: `shape_key?` (default `"MouthOpen"`), `keys: [[frame, value], ...]`, `interpolation?`.
+
+Writes target-object gaze `location` curves into the matching `aux_actions` action (creating `<clip>.Gaze` and appending/updating `{ object, action }` in `scene["bk_clips"]` when absent). Writes mouth curves into the clip face action. Frames and mouth values use the same bounds as `shape_keys`. All validation happens before any write.
+
+Returns `{ ok: true, changed: true, operation: "gaze_mouth", action: "gaze_mouth", gaze_action, mouth_action, mouth_shape_key, gaze_target, gaze_keys, mouth_keys, clip, activated }`.
+
+### `bones` (write)
+
+Parameters: `rig?`, `tracks: [{ bone, channel?, index?, keys: [[frame, value], ...], interpolation? }]`, `clip?`, `frames?`, `fps?`. `channel` is `rotation_euler` (default), `rotation_quaternion`, `location` or `scale`; `index` defaults to `0` and must fit the channel width. Rotation modes are set to `XYZ` for Euler keys and `QUATERNION` for quaternion keys. Curves are written into the clip bone action (or the rig's current action / `<rig>.Body` in a non-character scene) and `expected_tracks` in the exporter derive from those curves.
+
+Returns `{ ok: true, changed: true, operation: "bones", action: "<bone action name>", rig, tracks_written, clip }`.
+
+### `inspect` (read-only)
+
+Parameters: `mesh?`, `sample_frames?` (nonempty numeric list), `clip?`, `gaze_target?`. Does not call `bpy.ops`, `ba.*`, `fs` or write anything. Returns:
+
+```json
+{
+  "ok": true, "changed": false, "action": "inspect", "frame": 1,
+  "clip": { "name": "Walk", "active": "Walk", "frames": 25, "fps": 24, "is_active": true },
+  "mesh": null,
+  "sample_frames": [1, 7, 13, 19, 25],
+  "shape_keys": {
+    "SynthBody": {
+      "action": "Walk.Face", "action_slot": "OBSynthBodyMesh",
+      "nla_tracks": [{ "name": "Walk", "mute": true, "strip_count": 1 }],
+      "keys": { "MouthOpen": { "value": 0.1, "slider_min": 0, "slider_max": 1 } },
+      "curves": [{
+        "data_path": "key_blocks[\"MouthOpen\"].value", "array_index": 0,
+        "key_count": 3, "first_frame": 1, "last_frame": 25,
+        "values_at_sample_frames": [0.1, 0.5, 0.9, 0.5, 0.1],
+        "values_at_frames": [0.1, 0.5, 0.9, 0.5, 0.1]
+      }]
+    }
+  },
+  "gaze": {
+    "name": "GazeTarget", "location": [-0.25, -0.8, 1.55],
+    "action": "Walk.Gaze", "action_name": "Walk.Gaze", "action_slot": "OBGazeTarget",
+    "nla_tracks": [], "curves": [{ "data_path": "location", "array_index": 0, "key_count": 3, "values_at_sample_frames": [] }]
+  },
+  "rigs": [{ "name": "SynthRig", "bone_action": "Walk.Body", "action_name": "Walk.Body", "action_slot": "OBSynthRig", "nla_tracks": [], "bone_curve_count": 33, "object_curve_count": 3 }],
+  "actions": { "Walk.Face": { "curve_count": 2, "shape_key_curve_count": 2, "location_curve_count": 0, "use_fake_user": true } }
+}
+```
+
+`values_at_sample_frames` / `values_at_frames` are `fc.evaluate(frame)` results for each `sample_frames` entry when `sample_frames` is supplied.
+
+## Isolation model
+
+- **Body pose vs facial state:** `capture_pose` / `apply` / `library_load` / `reset_body` only write body bone channels (and `apply` may change the armature's active action/NLA state). They never touch shape keys, `shape_keys.animation_data`, `GazeTarget`, eye-bone constraints or facial actions.
+- **Expression reset vs body:** `reset_expression` only touches shape keys, `shape_keys.animation_data`, `GazeTarget` and eye bone channels. It never touches `rig.animation_data`, armature NLA tracks, body bone channels or armature object transforms.
+- **Accepted clips:** keyframe writes reuse and update existing `bk_clips` actions and keep `use_fake_user`/binding so `bk export` immediately sees gaze, mouth, shape-key and bone tracks (verified with a 25-frame `Walk` GLB containing `GazeTarget.translation` and `SynthBody.weights`).
+
+## Error codes
+
+Pose: `INVALID_ARGUMENT`, `INVALID_POSE`, `RIG_NOT_FOUND`, `AMBIGUOUS_RIG`, `BONE_NOT_FOUND`, `POSE_MISSING_BONE`, `MESH_NOT_FOUND`, `AMBIGUOUS_MESH`, `NO_SHAPE_KEYS`, `NO_BODY_BONES`, `SHAPE_KEY_NOT_FOUND`, `INVALID_SHAPE_KEY`, `INVALID_VALUE`, `GAZE_TARGET_NOT_FOUND`, `AMBIGUOUS_GAZE_TARGET`, `NOT_IMPLEMENTED`.
+
+Keyframe: `INVALID_ARGUMENT`, `CLIP_NOT_FOUND`, `MESH_NOT_FOUND`, `AMBIGUOUS_MESH`, `NO_SHAPE_KEYS`, `RIG_NOT_FOUND`, `AMBIGUOUS_RIG`, `BONE_NOT_FOUND`, `SHAPE_KEY_NOT_FOUND`, `INVALID_SHAPE_KEY`, `INVALID_VALUE`, `INVALID_KEYFRAME`, `GAZE_TARGET_NOT_FOUND`, `AMBIGUOUS_GAZE_TARGET`, `NOT_IMPLEMENTED`.
+
+Rust-side pose library: `POSE_NOT_FOUND` (exit 3), `OUTPUT_EXISTS`, `INVALID_ARGUMENT`, `INVALID_POSE`.
+
+## Known limitations
+
+- `capture_pose` / `library_save` run in an isolated copy of the saved live scene. With an active body Action, transient pose-channel edits are re-evaluated from the curve when the copy opens, so pose the rig with `pose apply` (default override mode) or `pose apply` in keyframe mode before saving a library entry.
+- `blend` with `keyframe: false` sets live shape-key values only; an active face action will overwrite them at the next `frame_set`/reopen. Use `reset_expression` first or `keyframe: true`.
+- `shape_keys` direct values (`params.shape_keys`) combined with an active face curve for the same key behave the same way until the curve is rewritten or the action is unbound.
+- `reset_expression` with `keep_curves: true` leaves the active curve bound, so the next evaluation can restore non-zero values; the default unbinds and mutes.
+- `apply` in `keyframe` mode keys only channels present in the pose object at the current/`frame`; partial poses leave other channels untouched.
+- Curve endpoint padding uses constant first/last values (no linear extrapolation).
+- `gaze_mouth` bone mode writes plain `rotation_euler` channels on the named bone and does not special-case eye constraints; object-target mode is the intended fixture path.
+- `keyframe bones` accepts `tracks`; the alternative `pose_keys` shorthand is not implemented.
+- Non-character scenes create `<owner>.Face` / `<owner>.Body` / `<GazeTarget>.Gaze` actions on first write and do not create `bk_clips` metadata.
+- The gaze neutral reset default is `[0, current_y, current_z]`, which centers X but keeps the current Y/Z coordinates unless `gaze_neutral` is supplied.
+- `reset_body` does not reset armature object root motion unless `include_object`/`include_root_motion` is true.
+
+## Verification
+
+```bash
+. ~/.cargo/env
+export PATH=/tmp/baku-0.7.5-linux-x64/bin:/usr/bin:$PATH
+export BK=$PWD/target/debug/bk BK_BA=/usr/local/bin/ba BAKU_GPU=0 PYTHONDONTWRITEBYTECODE=1
+python3 tests/poses_face.py
+```
+
+`tests/poses_face.py` covers pose library save/list/load across reopen and a fresh process/BK_HOME, overwrite/name rules, linear shape-key blend against an independent formula, gaze/mouth curve sampling and evaluated eye/mouth motion, GLB export channels, reset isolation in static-override and animated-body modes, save/reopen persistence, negative inputs with unchanged history, and deliberate-pollution self-checks for the body/curve/blend checkers.
