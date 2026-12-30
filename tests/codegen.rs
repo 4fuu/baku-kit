@@ -205,6 +205,186 @@ fn main_call_order(script: &str) -> Vec<String> {
         .collect()
 }
 
+fn recipe(operations: Vec<Value>) -> codegen::CodegenOutcome {
+    let mut records = vec![baseline(1, "start")];
+    for (i, op) in operations.into_iter().enumerate() {
+        records.push(record(i as u64 + 2, &format!("op{i}"), "main", op));
+    }
+    generate_with_context(&records, true, None)
+}
+
+fn paint() -> Value {
+    json!({"kind":"material","version":1,"params":{"op":"create","part":"baku-kit/geometry/v1/object/door","slot":0,"faces":"all","base_color":"#2d7fb8"}})
+}
+
+fn slide() -> Value {
+    json!({"kind":"motion","version":1,"params":{"fps":24,"frames":25,"tracks":[{"part":"BK_Geometry_door_Root","kind":"rail","axis":"Y","limits":[0,1],"keys":[[1,0],[25,1]]}]}})
+}
+
+#[test]
+fn material_omissions_block_only_dependent_parts() {
+    let mut unsupported = paint();
+    unsupported["params"]["slot"] = json!(1);
+    unsupported["params"]["pattern"] = json!({"type":"checker"});
+    unsupported["params"]["name"] = json!("NeverPaint");
+    let mut update = paint();
+    update["params"]["op"] = json!("update");
+    let mut independent = paint();
+    independent["params"]["part"] = json!("BK_Geometry_other");
+    let result = recipe(vec![
+        geometry_operation(geometry_part("door")),
+        geometry_operation(geometry_part("other")),
+        paint(),
+        unsupported,
+        update,
+        slide(),
+        independent,
+    ]);
+    let emitted = &result.report.emitted;
+    assert_eq!(emitted.len(), 4);
+    assert_eq!(emitted[2].kind, "material");
+    assert_eq!(emitted[2].action.as_deref(), Some("create"));
+    assert_eq!(emitted[3].writes, ["baku-kit/geometry/v1/object/other"]);
+    assert_eq!(emitted[3].reads, emitted[3].writes);
+    let omitted = result.report.omitted;
+    assert_eq!(omitted.len(), 3);
+    assert_eq!(omitted[0].reason_code, "unsupported_material_params");
+    for op in &omitted[1..] {
+        assert_eq!(op.reason_code, "dependency_blocked");
+        assert!(op.blocked_by.contains(&"op3".to_string()));
+    }
+    let script = result.script.unwrap();
+    assert!(!script.contains("NeverPaint"));
+    assert_eq!(script.matches("function bkImplMaterial(").count(), 1);
+}
+
+#[test]
+fn malformed_or_external_materials_never_emit_replacements() {
+    for fields in [
+        json!({"textures":{"base_color":"/tmp/external.png"}}),
+        json!({"pattern":{}}),
+        json!({"effects":[]}),
+        json!({"preset":"wood"}),
+        json!({"unknown":1}),
+        json!({"slot":-1}),
+        json!({"slot":0.5}),
+        json!({"faces":{"by":"region"}}),
+        json!({"faces":"none"}),
+        json!({"faces":[2,2]}),
+        json!({"faces":[]}),
+        json!({"faces":{"by":"indices","indices":[0],"extra":true}}),
+        json!({"base_color":[1,2,0]}),
+        json!({"roughness":-0.1}),
+        json!({"ior":3.01}),
+        json!({"op":"assign"}),
+        json!({"op":"inspect"}),
+    ] {
+        let mut op = paint();
+        op["params"]["name"] = json!("NeverPaint");
+        op["params"]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let result = recipe(vec![geometry_operation(geometry_part("door")), op]);
+        assert_eq!(result.report.status, "partial", "{fields}");
+        assert!(!result.report.complete);
+        let script = result.script.unwrap();
+        assert!(!script.contains("NeverPaint") && !script.contains("bkImplMaterial"));
+    }
+}
+
+#[test]
+fn motion_blocks_rebinding_and_static_descendant_edits_but_not_other_parts() {
+    let mut clip = slide();
+    clip["params"]["tracks"].as_array_mut().unwrap().push(json!({"part":"baku-kit/geometry/v1/root/panel","followers":["BK_Geometry_knob_Root"],"axis":"Z","kind":"hinge","pivot":[1,0,0],"limits":[0,180],"keys":[[1,0],[25,90]]}));
+    let mut ops: Vec<_> = ["door", "panel", "knob", "stand"]
+        .map(|name| geometry_operation(geometry_part(name)))
+        .into();
+    ops.extend([clip, slide()]);
+    for part in ["panel", "knob", "stand"] {
+        ops.push(edit_operation(json!({"action":"transform","target":format!("baku-kit/geometry/v1/object/{part}"),"translate":[0.12,0,0]})));
+    }
+    let result = recipe(ops);
+    assert_eq!(result.report.emitted[4].kind, "motion");
+    assert_eq!(result.report.emitted[5].revision, "op8");
+    assert_eq!(result.report.omitted.len(), 3);
+    for op in result.report.omitted {
+        assert_eq!(op.reason_code, "dependency_blocked");
+        assert_eq!(op.blocked_by, ["op4"]);
+    }
+}
+
+#[test]
+fn motion_rejects_invalid_tracks_and_duplicate_aliases() {
+    for fields in [
+        json!({"pivot":[0,0,0]}),
+        json!({"kind":"hinge"}),
+        json!({"kind":"hinge","pivot":[0,0,0],"limits":[0,181]}),
+        json!({"axis":"Q"}),
+        json!({"keys":[[1,0],[1,1]]}),
+        json!({"keys":[[1,0],[26,1]]}),
+        json!({"keys":[[1,0],[25,1.1]]}),
+        json!({"interpolation":"CUSTOM"}),
+        json!({"extra":1}),
+        json!({"followers":["baku-kit/geometry/v1/root/door"]}),
+    ] {
+        let mut op = slide();
+        op["params"]["tracks"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let result = recipe(vec![geometry_operation(geometry_part("door")), op]);
+        assert_eq!(
+            result.report.omitted[0].reason_code, "invalid_params",
+            "{fields}"
+        );
+        assert!(!result.script.unwrap().contains("bkImplMotion"));
+    }
+}
+
+#[test]
+fn material_and_motion_respect_versions_native_gaps_and_unknown_writes() {
+    for op in [paint(), slide()] {
+        let creator = geometry_operation(geometry_part("door"));
+        let mut future = op.clone();
+        future["version"] = json!(2);
+        let result = recipe(vec![creator.clone(), future]);
+        assert_eq!(result.report.omitted[0].reason_code, "unsupported_version");
+        assert_eq!(result.report.status, "partial");
+        let mut gap = record(3, "gap", "main", op.clone());
+        gap.gaps.push(json!({"kind":"native"}));
+        let result = generate_with_context(
+            &[
+                baseline(1, "start"),
+                record(2, "creator", "main", creator.clone()),
+                gap,
+                record(4, "read", "main", op.clone()),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(
+            result.report.omitted[0].reason_code,
+            "unexpected_native_gap"
+        );
+        assert_eq!(result.report.omitted[1].blocked_by, ["gap"]);
+        for unknown in [
+            json!({"kind":"sync"}),
+            json!({"kind":"script"}),
+            json!({"kind":"parts"}),
+            json!({"kind":"pattern"}),
+            edit_operation(json!({"action":"bend","target":"baku-kit/geometry/v1/object/door"})),
+        ] {
+            let result = recipe(vec![creator.clone(), unknown, op.clone()]);
+            assert_eq!(result.report.omitted[1].reason_code, "dependency_blocked");
+            assert_eq!(result.report.omitted[1].blocked_by, ["op1"]);
+        }
+        let result = recipe(vec![import_operation("door.glb"), op]);
+        assert!(result.script.is_none());
+        assert_eq!(result.report.omitted[1].blocked_by, ["op0"]);
+    }
+}
+
 #[test]
 fn smoke_vase_generates_complete_script() {
     let records = vec![

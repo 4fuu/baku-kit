@@ -490,6 +490,230 @@ fn write_generated(dir: &Path, name: &str, script: &str) -> PathBuf {
     path
 }
 
+struct RecipeSession<'a> {
+    home: &'a Path,
+    name: &'a str,
+    ba: &'a Path,
+}
+
+impl<'a> RecipeSession<'a> {
+    fn new(home: &'a Path, name: &'a str, ba: &'a Path) -> Self {
+        let session = Self { home, name, ba };
+        session.run(&["session", "reset"]);
+        session
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bk"));
+        cmd.env("BK_HOME", self.home)
+            .env("BK_BA", self.ba)
+            .env("BAKU_GPU", "0")
+            .args(["--json", "--session", self.name]);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Value {
+        let output = self.command().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].take()
+    }
+}
+
+impl Drop for RecipeSession<'_> {
+    fn drop(&mut self) {
+        let _ = self.command().args(["session", "close"]).output();
+    }
+}
+
+#[test]
+fn real_baku_material_slots_and_principled_values_replay() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let source = RecipeSession::new(dir, "source", &ba);
+    let part = "baku-kit/geometry/v1/object/box";
+    source.run(&[
+        "geometry",
+        "rounded_box",
+        "box",
+        r#"{"size":[0.2,0.2,0.2]}"#,
+    ]);
+    source.run(&["material", "create", part, r##"{"slot":0,"faces":"all","name":"Lake","base_color":"#2d7fb8","roughness":0.35,"metallic":0.21,"ior":1.46,"alpha":0.8}"##]);
+    source.run(&[
+        "material",
+        "update",
+        part,
+        r#"{"slot":0,"faces":"all","roughness":0.6}"#,
+    ]);
+    source.run(&[
+        "material",
+        "create",
+        part,
+        r#"{"slot":1,"faces":[1,2],"base_color":[0.3,0.2,0.1]}"#,
+    ]);
+    source.run(&[
+        "material",
+        "assign",
+        part,
+        r#"{"slot":1,"faces":{"by":"indices","indices":[3]}}"#,
+    ]);
+    let path = dir.join("material.js");
+    let path = path.to_str().unwrap();
+    let report = source.run(&["codegen", "main", "--out", path]);
+    assert_eq!(report["report"]["status"], "complete", "{report}");
+    let target = RecipeSession::new(dir, "target", &ba);
+    assert_eq!(target.run(&["run", path])["result"]["steps"], 5);
+    let probe = write_generated(
+        dir,
+        "slots.js",
+        r#"
+const mesh = D.objects.get('BK_Geometry_box').data;
+return {
+  faces: Array.from(mesh.polygons, p => p.material_index),
+  slots: Array.from(mesh.materials, m => {
+    const sockets = Array.from(m.node_tree.nodes).find(n => n.type === 'BSDF_PRINCIPLED').inputs;
+    return [m.name, Array.from(sockets.get('Base Color').default_value),
+      ...['Roughness','Metallic','IOR','Alpha'].map(k => sockets.get(k).default_value)];
+  })
+};"#,
+    );
+    let args = ["script", probe.to_str().unwrap()];
+    let expected = source.run(&args)["result"].take();
+    let actual = target.run(&args)["result"].take();
+    assert_eq!(expected["slots"][0][0], "Lake");
+    assert_eq!(expected["slots"][0][1].as_array().unwrap().len(), 4);
+    approx_value(&expected["slots"][0][2], &json!(0.6), 1e-6, "roughness");
+    assert_eq!(&expected["faces"].as_array().unwrap()[..4], &[0, 1, 1, 1]);
+    assert_eq!(expected["faces"], actual["faces"]);
+    approx_value(&expected["slots"], &actual["slots"], 1e-6, "slots");
+}
+
+#[test]
+fn real_baku_imported_motion_after_native_setup_writes_no_script() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let glb = dir.join("door.glb");
+    let source = RecipeSession::new(dir, "source", &ba);
+    source.run(&[
+        "geometry",
+        "rounded_box",
+        "door",
+        r#"{"size":[0.2,0.2,0.2]}"#,
+    ]);
+    source.run(&["export", glb.to_str().unwrap()]);
+    drop(source);
+    let imported = RecipeSession::new(dir, "imported", &ba);
+    imported.run(&["import", glb.to_str().unwrap()]);
+    let setup = write_generated(dir, "setup.js", "const root = D.objects.get('BK_Geometry_door_Root'); root.rotation_mode = 'XYZ'; root.rotation_euler = [0,0,0]; root.scale = [1,1,1]; return true;");
+    imported.run(&["run", setup.to_str().unwrap()]);
+    imported.run(&["motion", r#"{"fps":24,"frames":25,"tracks":[{"part":"baku-kit/geometry/v1/root/door","kind":"rail","axis":"Y","limits":[0,1],"keys":[[1,0],[25,1]]}]}"#]);
+    let path = dir.join("nothing.js");
+    let report = imported.run(&["codegen", "main", "--out", path.to_str().unwrap()]);
+    assert_eq!(report["report"]["status"], "nothing");
+    assert!(!path.exists());
+    let omitted = &report["report"]["omitted"];
+    assert_eq!(omitted[2]["reason_code"], "dependency_blocked");
+    assert_eq!(
+        omitted[2]["blocked_by"],
+        json!([omitted[0]["revision"], omitted[1]["revision"]])
+    );
+}
+
+#[test]
+fn real_baku_motion_samples_match_complete_and_partial_recipes() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let source = RecipeSession::new(dir, "source", &ba);
+    for name in ["door", "handle", "drawer", "stand"] {
+        source.run(&["geometry", "rounded_box", name, r#"{"size":[0.4,0.1,0.5]}"#]);
+    }
+    source.run(&["motion", &json!({"fps":24,"frames":25,"tracks":[
+        {"part":"BK_Geometry_door_Root","kind":"hinge","axis":"Z","pivot":[-1,0,0],"limits":[-95,0],"keys":[[1,0],[13,-90],[25,0]],"followers":["BK_Geometry_handle_Root"]},
+        {"part":"baku-kit/geometry/v1/root/drawer","kind":"rail","axis":"Y","limits":[-0.5,0],"keys":[[1,0],[25,-0.5]],"interpolation":"BEZIER"}
+    ]}).to_string()]);
+    let stand = "baku-kit/geometry/v1/object/stand";
+    source.run(&["edit", "transform", stand, r#"{"translate":[0.12,0,0]}"#]);
+    let complete = dir.join("complete.js");
+    let report = source.run(&["codegen", "main", "--out", complete.to_str().unwrap()]);
+    assert_eq!(report["report"]["status"], "complete", "{report}");
+    let gap = write_generated(
+        dir,
+        "gap.js",
+        "C.scene['omitted_marker'] = 42; return true;",
+    );
+    source.run(&["run", gap.to_str().unwrap()]);
+    source.run(&[
+        "material",
+        "create",
+        stand,
+        r#"{"slot":0,"faces":"all","name":"BlockedPaint"}"#,
+    ]);
+    let partial = dir.join("partial.js");
+    let report = source.run(&["codegen", "main", "--out", partial.to_str().unwrap()]);
+    assert_eq!(report["report"]["status"], "partial");
+    let omitted = &report["report"]["omitted"];
+    assert_eq!(omitted[0]["kind"], "script");
+    assert_eq!(omitted[0]["reason_code"], "unsupported_kind");
+    assert_eq!(omitted[1]["reason_code"], "dependency_blocked");
+    assert!(omitted[1]["blocked_by"]
+        .as_array()
+        .unwrap()
+        .contains(&omitted[0]["revision"]));
+    let script = fs::read_to_string(&partial).unwrap();
+    assert!(!script.contains("omitted_marker") && !script.contains("BlockedPaint"));
+    let probe = write_generated(
+        dir,
+        "poses.js",
+        r#"
+const poses = [1,7,13,25].flatMap(frame => {
+  C.scene.frame_set(frame);
+  return ['door','handle','drawer','stand'].map(name => {
+    const m = D.objects.get('BK_Geometry_' + name).matrix_world;
+    return [...m.translation, ...Array.from(m.to_3x3(), row => Array.from(row)).flat()];
+  });
+});
+C.scene.frame_set(1);
+return poses;"#,
+    );
+    let sample = |session: &RecipeSession| -> [[f64; 12]; 16] {
+        serde_json::from_value(session.run(&["script", probe.to_str().unwrap()])["result"].take())
+            .unwrap()
+    };
+    let expected = sample(&source);
+    assert!((expected[8][1] + 1.0).abs() < 1e-5 && (expected[9][1] + 1.0).abs() < 1e-5);
+    assert!((expected[14][1] + 0.5).abs() < 1e-5 && (expected[15][0] - 0.12).abs() < 1e-5);
+    let max_error = |poses: &[[f64; 12]; 16]| {
+        expected
+            .iter()
+            .flatten()
+            .zip(poses.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max)
+    };
+    for (name, path) in [("clean", complete), ("partial", partial)] {
+        let target = RecipeSession::new(dir, name, &ba);
+        assert_eq!(
+            target.run(&["run", path.to_str().unwrap()])["result"]["steps"],
+            6
+        );
+        let mut actual = sample(&target);
+        assert!(max_error(&actual) < 1e-4);
+        actual[5][4] += 0.2;
+        assert!(max_error(&actual) > 0.19);
+    }
+}
+
 #[test]
 fn real_baku_vase_matches_source() {
     let Some(ba) = ba_executable() else {
