@@ -702,6 +702,18 @@ function retarget(ts, clips, fps) {
         ),
       "Invalid bone mapping: " + src,
     );
+    // Blender renames the target's F-Curves, but not paths stored in scene JSON.
+    if (req.clip_data && req.bone_map && !obj.pose.bones.get(src)) {
+      const old = bonePath(src);
+      for (const clip of clips) {
+        for (const t of clip.source_tracks ?? []) {
+          if (t.action === clip.bone_action && t.data_path.startsWith(old)) {
+            t.data_path = bonePath(dst) + t.data_path.slice(old.length);
+          }
+        }
+        for (const t of clip.expected_tracks ?? []) if (t.node === src) t.node = dst;
+      }
+    }
     const path = bonePath(dst),
       channel = rotationChannel(pb);
     stageVector(
@@ -823,6 +835,11 @@ function edit(obj, clips, c, ts) {
       }
   } else check(false, "Unknown clip action");
 
+  for (const track of c.source_tracks ?? []) {
+    const owner = ts.find(t => t.a.name === track.action);
+    const key = track.data_path + ":" + track.array_index;
+    check(owner?.curves.has(key), "Missing track: " + track.action + " " + key);
+  }
   const curves_touched = [];
   for (const t of ts)
     for (const [key, e] of t.edits) {
@@ -836,8 +853,9 @@ function edit(obj, clips, c, ts) {
       );
       curves_touched.push(t.role + ":" + key);
     }
-  const target = dest ? { ...c, name: dest, aux_actions: [] } : c;
+  const target = dest ? { ...c, name: dest, aux_actions: [], source_tracks: [] } : c;
   target.frames = frames;
+  target.source_tracks ??= [];
   const activate = req.activate !== false || target.name === scene["bk_active_clip"];
   for (const t of ts) {
     const owner = t.owner;
@@ -853,7 +871,11 @@ function edit(obj, clips, c, ts) {
     }
     a.use_fake_user = true;
     bind(owner, a, a.slots.length ? a.slots[0] : null);
-    for (const e of t.edits.values()) rewriteCurve(a, owner, e);
+    const declared = new Set(target.source_tracks.filter(x => x.action === a.name).map(x => x.data_path + ":" + x.array_index));
+    for (const [key, e] of t.edits) {
+      rewriteCurve(a, owner, e);
+      if (!declared.has(key)) target.source_tracks.push({ action: a.name, data_path: e.path, array_index: e.index });
+    }
     ad.action_slot = a.slots[0];
     let track = Array.from(ad.nla_tracks).find(x => x.name === target.name);
     if (!track) {

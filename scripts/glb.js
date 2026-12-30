@@ -2,6 +2,7 @@
 // Params (global `params` object):
 //   { action: "import", path: string, labels?: { <id|name|baseName>: string } }
 //   { action: "export", path: string }
+//   { action: "validate_tracks", clips?: string[] } (read-only, before delivery baking)
 //   { action: "label", labels: { <id|name>: string } }
 // Returns { action, path?, scale, parts } with parts sorted by name:
 //   { id, label, name, parent, type }.
@@ -23,7 +24,8 @@
 // public bk_id/bk_label part metadata from active-scene objects, mesh data,
 // mesh and object-linked materials, and the active scene, then runs native
 // glTF export_extras for the active scene only. Active-scene objects must be
-// MESH or EMPTY objects. For mechanical scenes, export_copy validates the
+// MESH, EMPTY or ARMATURE objects. Character scenes require one armature.
+// For mechanical scenes, export_copy validates the
 // private track list and publishes only the frame rate and last frame.
 // The in-memory export copy is not restored; .blend files are never saved here.
 
@@ -394,10 +396,11 @@ if (action === "import") {
       if (!beforeActionNames.has(act.name)) D.actions.remove(act);
     }
 
-    const writeCurves = (action, idblock, curves) => {
+    const writeCurves = (clip, action, idblock, curves, sourceTracks) => {
       idblock.animation_data_create();
       idblock.animation_data.action = action;
       for (const c of curves) {
+        sourceTracks.push({ action: action.name, data_path: c.path, array_index: c.index });
         const fc = action.fcurve_ensure_for_datablock(idblock, c.path, { index: c.index });
         fc.keyframe_points.add(c.keys.length);
         for (let i = 0; i < c.keys.length; i++) {
@@ -418,6 +421,15 @@ if (action === "import") {
       if (!bagCurves(action, idblock.animation_data.action_slot).length && curves.length) {
         fail("created action did not bind its channelbag slot for " + idblock.name);
       }
+      const track = idblock.animation_data.nla_tracks.new();
+      track.name = clip.name;
+      track.mute = true;
+      const strip = track.strips.new(action.name, 1, action);
+      strip.action_frame_start = 1;
+      strip.action_frame_end = clip.frames;
+      strip.frame_start = 1;
+      strip.frame_end = clip.frames;
+      idblock.animation_data.action = null;
     };
 
     const lerpSample = (st, t, ti) => {
@@ -435,6 +447,7 @@ if (action === "import") {
     const resolvedClips = [];
     const faceActionsByMesh = new Map();
     for (const clip of charPlan.clips) {
+      const sourceTracks = [];
       let boneAct = null;
       let faceAct = null;
       const rigCurves = extracted.get(rig.name) && extracted.get(rig.name).get(clip.name);
@@ -444,16 +457,7 @@ if (action === "import") {
         boneAct.use_fake_user = true;
         boneAct["bk_clip_name"] = clip.name;
         boneAct["bk_clip_role"] = "body";
-        writeCurves(boneAct, rig, rigCurves);
-        const track = rig.animation_data.nla_tracks.new();
-        track.name = clip.name;
-        track.mute = true;
-        const strip = track.strips.new(clip.name + ".Body", 1, boneAct);
-        strip.action_frame_start = 1;
-        strip.action_frame_end = clip.frames;
-        strip.frame_start = 1;
-        strip.frame_end = clip.frames;
-        rig.animation_data.action = null;
+        writeCurves(clip, boneAct, rig, rigCurves, sourceTracks);
       }
 
       const tracksForClip = (charPlan.shape_tracks || []).filter(st => st.clip === clip.name);
@@ -489,18 +493,9 @@ if (action === "import") {
             }
             curves.push({ path: `key_blocks["${tn}"].value`, index: 0, keys });
           }
-          writeCurves(faceAct, keysData, curves);
+          writeCurves(clip, faceAct, keysData, curves, sourceTracks);
           if (!faceActionsByMesh.has(meshName)) faceActionsByMesh.set(meshName, []);
           faceActionsByMesh.get(meshName).push({ clip: clip.name, action: faceAct });
-          const ft = keysData.animation_data.nla_tracks.new();
-          ft.name = clip.name;
-          ft.mute = true;
-          const strip = ft.strips.new(actName, 1, faceAct);
-          strip.action_frame_start = 1;
-          strip.action_frame_end = clip.frames;
-          strip.frame_start = 1;
-          strip.frame_end = clip.frames;
-          keysData.animation_data.action = null;
         }
       }
 
@@ -525,8 +520,7 @@ if (action === "import") {
         const actName = clip.name + ".Gaze";
         const auxAct = D.actions.new(actName);
         auxAct.use_fake_user = true;
-        writeCurves(auxAct, ob, curves);
-        ob.animation_data.action = null;
+        writeCurves(clip, auxAct, ob, curves, sourceTracks);
         cleanAux.push({ object: ob.name, action: auxAct.name });
       }
 
@@ -537,6 +531,7 @@ if (action === "import") {
         aux_actions: cleanAux,
         fps: fps,
         frames: clip.frames,
+        source_tracks: sourceTracks,
         expected_tracks: clip.expected_tracks,
       });
     }
@@ -656,6 +651,120 @@ if (action === "import") {
   return importReport;
 }
 
+function boundSlot(owner, name) {
+  const ad = owner.animation_data;
+  if (!ad) return null;
+  if (ad.action?.name === name && ad.action_slot) return ad.action_slot;
+  for (const tr of ad.nla_tracks) {
+    for (const st of tr.strips) if (st.action?.name === name && st.action_slot) return st.action_slot;
+  }
+  return null;
+}
+
+function characterTracks(scene, selected) {
+  const objects = Array.from(scene.objects);
+  const rigs = objects.filter(ob => ob.type === "ARMATURE");
+  if (rigs.length !== 1) fail("character export requires exactly one ARMATURE object in the active scene, found " + rigs.length);
+  const rig = rigs[0];
+  const faceMeshes = objects.filter(ob => ob.type === "MESH" && ob.data.shape_keys);
+  const fps = scene["bk_fps"];
+  const clips = JSON.parse(scene["bk_clips"]);
+  if (!Array.isArray(clips) || !clips.length) fail("bk_clips must be a nonempty JSON array");
+  const clipPlans = [];
+  const bindings = new Map();
+  for (const c of clips) {
+    if (!c || !validId(c.name) || bindings.has(c.name)) fail("bk_clips entries need unique nonempty names");
+    if (selected && !selected.includes(c.name)) continue;
+    const reject = message => fail(`clip ${c.name}: ${message}`);
+    if (!Number.isInteger(c.frames) || c.frames < 2 || (c.fps !== undefined && c.fps !== fps)) {
+      reject("invalid frames or fps mismatch with scene fps " + fps);
+    }
+    const owners = [];
+    bindings.set(c.name, owners);
+    const sources = new Set();
+    const channels = new Map();
+    const collect = (name, candidates, face = false) => {
+      if (!validId(name)) reject("invalid action name");
+      const act = D.actions.get(name);
+      if (!act) reject("character action missing: " + name);
+      if (!act.slots.length) reject("empty action: " + name);
+      const before = owners.length;
+      for (const ob of candidates) {
+        const owner = face ? ob.data.shape_keys : ob;
+        const slot = boundSlot(owner, name);
+        if (!slot) continue;
+        owners.push({ owner, act, slot });
+        let keyed = false;
+        for (const layer of act.layers) for (const strip of layer.strips) {
+          const bag = strip.channelbag(slot);
+          if (!bag) continue;
+          for (const fc of bag.fcurves) {
+            const { data_path, array_index } = fc;
+            let node = ob.name, path;
+            if (face) {
+              const m = /^key_blocks\["([^"]+)"\]\.value$/.exec(data_path);
+              if (!m || !owner.key_blocks.get(m[1]) || array_index !== 0) continue;
+              path = "weights";
+            } else {
+              const m = /^(?:pose\.bones\["([^"]+)"\]\.)?(location|rotation_quaternion|rotation_euler|scale)$/.exec(data_path);
+              if (!m || (m[1] && (ob !== rig || !rig.data.bones.get(m[1])))) continue;
+              if (array_index >= (m[2] === "rotation_quaternion" ? 4 : 3)) continue;
+              if (m[1]) node = m[1];
+              path = m[2] === "location" ? "translation" : m[2] === "scale" ? "scale" : "rotation";
+            }
+            if (!fc.keyframe_points.length || fc.mute) reject(`empty or muted track: ${name} ${data_path}[${array_index}]`);
+            keyed = true;
+            sources.add(JSON.stringify([name, data_path, array_index]));
+            channels.set(node + "\n" + path, { node, path });
+          }
+        }
+        if (!keyed) reject("empty action or no exportable curves: " + name);
+      }
+      if (owners.length === before) reject(`action ${name} is not bound to expected owner ${face ? "shape keys" : candidates[0].name}`);
+    };
+    if (c.bone_action != null) collect(c.bone_action, [rig]);
+    if (c.face_action != null) collect(c.face_action, faceMeshes, true);
+    const auxActions = c.aux_actions ?? [];
+    if (!Array.isArray(auxActions)) reject("invalid aux_actions");
+    for (const aux of auxActions) {
+      if (!validId(aux?.object)) reject("invalid auxiliary object");
+      const ob = scene.objects.get(aux.object);
+      if (!ob) reject("aux action object missing from scene: " + aux.object);
+      collect(aux.action, [ob]);
+    }
+    // A single glTF channel can combine several axes or morphs. Check each authored curve before baking.
+    if (!Array.isArray(c.source_tracks ?? []) || !Array.isArray(c.expected_tracks ?? [])) reject("invalid track list");
+    for (const t of c.source_tracks ?? []) {
+      if (!t || !sources.has(JSON.stringify([t.action, t.data_path, t.array_index]))) {
+        reject(`missing source track: ${t?.action} ${t?.data_path}[${t?.array_index}]`);
+      }
+    }
+    for (const t of c.expected_tracks ?? []) {
+      if (!t || !channels.has(t.node + "\n" + t.path)) reject(`missing track: ${t?.node}.${t?.path}`);
+    }
+    if (!channels.size) reject("no exportable keyframe curves");
+    const expectedTracks = Array.from(channels.values()).sort((a, b) =>
+      a.node < b.node ? -1 : a.node > b.node ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    clipPlans.push({
+      name: c.name, bone_action: c.bone_action ?? null, face_action: c.face_action ?? null,
+      aux_actions: auxActions.map(({ object, action }) => ({ object, action })),
+      fps, frames: c.frames, expected_tracks: expectedTracks,
+    });
+  }
+  return { rig, clipPlans, bindings };
+}
+
+if (action === "validate_tracks") {
+  if (C.scene["bk_clip_kind"] === "character" || C.scene["bk_clips"] != null) {
+    try {
+      characterTracks(C.scene, req.clips);
+    } catch (e) {
+      return { ok: false, error: { code: "MISSING_ANIMATION_TRACK", message: e.message } };
+    }
+  }
+  return { ok: true };
+}
+
 if (action === "export") {
   const dest = req.path;
   if (typeof dest !== "string" || dest.length === 0) fail("export requires params.path");
@@ -691,11 +800,7 @@ if (action === "export") {
         scene.render.fps !== fps || scene.render.fps_base !== 1 || scene.render.frame_map_old !== scene.render.frame_map_new) {
       fail("scene timing differs from the character clock; restore the original clock before export");
     }
-    const rigs = sceneObjects.filter(ob => ob.type === "ARMATURE");
-    if (rigs.length !== 1) {
-      fail("character export requires exactly one ARMATURE object in the active scene, found " + rigs.length);
-    }
-    const rig = rigs[0];
+    const { rig, clipPlans, bindings } = characterTracks(scene);
     const bones = [];
     const boneNames = new Set();
     for (const b of rig.data.bones) {
@@ -708,112 +813,7 @@ if (action === "export") {
       });
       boneNames.add(b.name);
     }
-    const rawClips = JSON.parse(scene["bk_clips"]);
-    if (!Array.isArray(rawClips) || !rawClips.length) fail("bk_clips must be a nonempty JSON array");
-
-    const actionCurves = (action) => {
-      const out = [];
-      for (let li = 0; li < action.layers.length; li++) {
-        const strips = action.layers[li].strips;
-        for (let si = 0; si < strips.length; si++) {
-          const bags = strips[si].channelbags;
-          for (let bi = 0; bi < bags.length; bi++) {
-            const fcs = bags[bi].fcurves;
-            for (let ci = 0; ci < fcs.length; ci++) out.push(fcs[ci]);
-          }
-        }
-      }
-      return out;
-    };
     const faceMeshes = sceneObjects.filter(ob => ob.type === "MESH" && ob.data && ob.data.shape_keys);
-    const findActionOn = (dataOwner, actionName, expectedOwnerName) => {
-      if (!actionName) return null;
-      const act = D.actions.get(actionName);
-      if (!act) fail("character action missing: " + actionName);
-      if (dataOwner.animation_data) {
-        if (dataOwner.animation_data.action && dataOwner.animation_data.action.name === act.name) return dataOwner;
-        for (const tr of dataOwner.animation_data.nla_tracks) {
-          for (const st of tr.strips) if (st.action && st.action.name === act.name) return dataOwner;
-        }
-      }
-      fail("action " + act.name + " is not bound to expected owner " + expectedOwnerName);
-    };
-
-    const clipPlans = [];
-    const clipNamesSeen = new Set();
-    for (const c of rawClips) {
-      if (!c || typeof c !== "object" || typeof c.name !== "string" || !c.name || clipNamesSeen.has(c.name)) {
-        fail("bk_clips entries need unique nonempty names");
-      }
-      clipNamesSeen.add(c.name);
-      if (!Number.isInteger(c.frames) || c.frames < 2 || (c.fps !== undefined && c.fps !== fps)) {
-        fail("clip " + c.name + " has invalid frames or fps mismatch with scene fps " + fps);
-      }
-      const boneAction = c.bone_action || null;
-      const faceAction = c.face_action || null;
-      const auxActions = Array.isArray(c.aux_actions) ? c.aux_actions : [];
-      if (!boneAction && !faceAction && !auxActions.length) fail("clip " + c.name + " needs at least one action");
-      const expectedMap = new Map();
-      if (boneAction) {
-        const owner = findActionOn(rig, boneAction, rig.name);
-        const act = D.actions.get(boneAction);
-        for (const curve of actionCurves(act)) {
-          const m = /^pose\.bones\["([^"]+)"\]\.(location|rotation_quaternion|rotation_euler|scale)$/.exec(curve.data_path);
-          if (m && boneNames.has(m[1])) {
-            const path = m[2] === "location" ? "translation" : m[2] === "scale" ? "scale" : "rotation";
-            expectedMap.set(m[1] + "\n" + path, { node: m[1], path: path });
-          } else if (curve.data_path === "location" || curve.data_path === "rotation_quaternion" || curve.data_path === "rotation_euler") {
-            const path = curve.data_path === "location" ? "translation" : "rotation";
-            expectedMap.set(rig.name + "\n" + path, { node: rig.name, path: path });
-          }
-        }
-        void owner;
-      }
-      if (faceAction) {
-        const act = D.actions.get(faceAction);
-        for (const fm of faceMeshes) {
-          const sk = fm.data.shape_keys;
-          let bound = sk.animation_data && sk.animation_data.action && sk.animation_data.action.name === act.name;
-          if (!bound && sk.animation_data) {
-            for (const tr of sk.animation_data.nla_tracks) {
-              for (const st of tr.strips) if (st.action && st.action.name === act.name) bound = true;
-            }
-          }
-          if (bound && actionCurves(act).length) {
-            expectedMap.set(fm.name + "\nweights", { node: fm.name, path: "weights" });
-          }
-        }
-      }
-      const cleanAux = [];
-      for (const aux of auxActions) {
-        if (!aux || typeof aux.object !== "string" || typeof aux.action !== "string") {
-          fail("clip " + c.name + " aux_actions entries need object and action strings");
-        }
-        const ob = sceneObjects.find(o => o.name === aux.object);
-        if (!ob) fail("aux action object missing from scene: " + aux.object);
-        findActionOn(ob, aux.action, ob.name);
-        const act = D.actions.get(aux.action);
-        for (const curve of actionCurves(act)) {
-          const path = curve.data_path === "location" ? "translation" :
-            (curve.data_path === "rotation_quaternion" || curve.data_path === "rotation_euler") ? "rotation" :
-            curve.data_path === "scale" ? "scale" : null;
-          if (path) expectedMap.set(ob.name + "\n" + path, { node: ob.name, path: path });
-        }
-        cleanAux.push({ object: ob.name, action: aux.action });
-      }
-      const expectedTracks = Array.from(expectedMap.values()).sort((a, b) =>
-        a.node < b.node ? -1 : a.node > b.node ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-      if (!expectedTracks.length) fail("clip " + c.name + " has no exportable keyframe curves");
-      clipPlans.push({
-        name: c.name,
-        bone_action: boneAction,
-        face_action: faceAction,
-        aux_actions: cleanAux,
-        fps: fps,
-        frames: c.frames,
-        expected_tracks: expectedTracks,
-      });
-    }
 
     const parseListProp = (key, fallback) => {
       const raw = scene[key];
@@ -887,16 +887,6 @@ if (action === "export") {
       }
     }
 
-    const bagCurvesForSlot = (action, slot) => {
-      for (let li = 0; li < action.layers.length; li++) {
-        const strips = action.layers[li].strips;
-        for (let si = 0; si < strips.length; si++) {
-          const bag = strips[si].channelbag(slot);
-          if (bag) return Array.from(bag.fcurves);
-        }
-      }
-      return [];
-    };
     if (constrainedBones.length) {
       const nlaOwners = [rig];
       for (const fm of faceMeshes) nlaOwners.push(fm.data.shape_keys);
@@ -914,39 +904,9 @@ if (action === "export") {
           owner.animation_data.action = null;
           for (const tr of owner.animation_data.nla_tracks) tr.mute = true;
         }
-        if (cp.bone_action) {
-          const ba = D.actions.get(cp.bone_action);
-          rig.animation_data.action = ba;
-          if (ba.slots && ba.slots.length) rig.animation_data.action_slot = ba.slots[0];
-        }
-        if (cp.face_action) {
-          for (const fm of faceMeshes) {
-            const kd = fm.data.shape_keys;
-            const fa = D.actions.get(cp.face_action);
-            const bag0 = fa.layers[0].strips[0];
-            let matched = false;
-            for (const sl of fa.slots) {
-              const bag = bag0.channelbag(sl);
-              if (!bag || !bag.fcurves.length) continue;
-              const m0 = /^key_blocks\["([^"]+)"\]/.exec(bag.fcurves[0].data_path);
-              if (m0 && kd.key_blocks.get(m0[1])) matched = true;
-              break;
-            }
-            if (matched) {
-              kd.animation_data_create();
-              kd.animation_data.action = fa;
-              if (fa.slots && fa.slots.length) kd.animation_data.action_slot = fa.slots[0];
-            }
-          }
-        }
-        for (const aux of cp.aux_actions) {
-          const ob = sceneObjects.find(o => o.name === aux.object);
-          if (ob) {
-            ob.animation_data_create();
-            const aa = D.actions.get(aux.action);
-            ob.animation_data.action = aa;
-            if (aa.slots && aa.slots.length) ob.animation_data.action_slot = aa.slots[0];
-          }
+        for (const { owner, act, slot } of bindings.get(cp.name)) {
+          owner.animation_data.action = act;
+          owner.animation_data.action_slot = slot;
         }
         const sampled = constrainedBones.map(() => []);
         for (let f = 1; f <= cp.frames; f++) {
@@ -984,10 +944,7 @@ if (action === "export") {
         const sampled = samplesByClip.get(cp.name);
         if (!targetBoneAct || !sampled) continue;
         rig.animation_data.action = targetBoneAct;
-        if (targetBoneAct.slots && targetBoneAct.slots.length) {
-          rig.animation_data.action_slot = targetBoneAct.slots[0];
-        }
-        void bagCurvesForSlot;
+        rig.animation_data.action_slot = bindings.get(cp.name).find(b => b.owner === rig).slot;
         for (let bi = 0; bi < constrainedBones.length; bi++) {
           const bn = constrainedBones[bi].name;
           for (let ax = 0; ax < 4; ax++) {
@@ -1056,7 +1013,7 @@ if (action === "export") {
     const allowedArmature = ob.type === "ARMATURE";
     if (ob.type !== "MESH" && ob.type !== "EMPTY" && !allowedArmature) {
       fail(
-        "export supports only MESH and EMPTY objects in the active scene; found " +
+        "export supports only MESH and EMPTY objects plus ARMATURE objects (exactly one ARMATURE for character scenes); found " +
           ob.type +
           " object '" +
           ob.name +
@@ -1164,4 +1121,4 @@ if (action === "label") {
   };
 }
 
-fail('params.action must be "import", "export", or "label"');
+fail('params.action must be "import", "export", "validate_tracks", or "label"');
