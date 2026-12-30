@@ -188,6 +188,56 @@ for (const kb of kd.key_blocks) if (kb.name !== "Basis") sk[kb.name] = kb.value;
 return { verts: verts, sk: sk };
 """
 
+EYE_SCRIPT = r"""
+const scene = C.scene;
+const rig = D.objects.get("SynthRig");
+const frames = __FRAMES__;
+const orig = scene.frame_current;
+const bodyNames = JSON.parse(scene["bk_body_bones"]);
+function mulPoint(m, v) {
+  return [
+    m[0][0]*v[0] + m[0][1]*v[1] + m[0][2]*v[2] + m[0][3],
+    m[1][0]*v[0] + m[1][1]*v[1] + m[1][2]*v[2] + m[1][3],
+    m[2][0]*v[0] + m[2][1]*v[1] + m[2][2]*v[2] + m[2][3],
+  ];
+}
+const out = {};
+for (const f of frames) {
+  scene.frame_set(f);
+  C.view_layer.update();
+  const dg = C.evaluated_depsgraph_get();
+  const rEv = rig.evaluated_get(dg);
+  const rwm = rEv.matrix_world;
+  const eye = {};
+  for (const bn of ["eye.L", "eye.R"]) {
+    const pb = rig.pose.bones.get(bn);
+    const ev = rEv.pose.bones.get(bn);
+    const h = mulPoint(rwm, [ev.head[0], ev.head[1], ev.head[2]]);
+    const t = mulPoint(rwm, [ev.tail[0], ev.tail[1], ev.tail[2]]);
+    const d = [t[0]-h[0], t[1]-h[1], t[2]-h[2]];
+    const n = Math.hypot(d[0], d[1], d[2]) || 1;
+    eye[bn] = {
+      rot: [pb.rotation_euler[0], pb.rotation_euler[1], pb.rotation_euler[2]],
+      dir: [d[0]/n, d[1]/n, d[2]/n],
+    };
+  }
+  const body = {};
+  for (const bn of bodyNames) {
+    const pb = rig.pose.bones.get(bn);
+    body[bn] = {
+      location: [pb.location[0], pb.location[1], pb.location[2]],
+      rotation_euler: [pb.rotation_euler[0], pb.rotation_euler[1], pb.rotation_euler[2]],
+      rotation_quaternion: [pb.rotation_quaternion[0], pb.rotation_quaternion[1], pb.rotation_quaternion[2], pb.rotation_quaternion[3]],
+      scale: [pb.scale[0], pb.scale[1], pb.scale[2]],
+    };
+  }
+  out[String(f)] = { eye: eye, body: body };
+}
+scene.frame_set(orig);
+C.view_layer.update();
+return out;
+"""
+
 CLIP_META_SCRIPT = r"""
 const scene = C.scene;
 const body = D.objects.get("SynthBody");
@@ -224,6 +274,15 @@ def read_body(session, frames, env=None, script_runner=None):
 
 def read_face(session, frames):
     return script_query(session, FACE_SCRIPT.replace("__FRAMES__", json.dumps(frames)))
+
+
+def read_eye(session, frames):
+    return script_query(session, EYE_SCRIPT.replace("__FRAMES__", json.dumps(frames)))
+
+
+def angle_rad(a, b):
+    dot = max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
+    return math.acos(dot)
 
 
 def max_body_delta(a, b):
@@ -822,6 +881,142 @@ def check_reset_isolation(root):
     srun(session, "session", "close")
 
 
+def check_face_bone_gaze_isolation(root):
+    session = "eyebone_main"
+    srun(session, "session", "reset")
+    srun(session, "run", str(FIXTURE))
+    # Mute eye constraints so evaluated bone direction reflects the eye rotation curves.
+    script_query(
+        session,
+        r"""
+const rig = D.objects.get("SynthRig");
+for (const bn of ["eye.L", "eye.R"]) {
+  const pb = rig.pose.bones.get(bn);
+  for (const c of pb.constraints) c.influence = 0;
+}
+C.view_layer.update();
+return true;
+""",
+    )
+    frames = [1, 7, 13, 19, 25]
+    expected_x = {1: 0.1, 7: 0.225, 13: 0.35, 19: 0.475, 25: 0.6}
+    gaze_payload = {"gaze": {"bone": "eye.L", "keys": [[1, [0.1, 0, 0]], [25, [0.6, 0, 0]]]}}
+    gm = result_of(srun(session, "keyframe", "gaze_mouth", json.dumps(gaze_payload)))
+    assert gm["ok"] is True and gm["gaze_target"] == "eye.L"
+
+    before = read_eye(session, frames)
+    for f, val in expected_x.items():
+        assert abs(before[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4, (f, before[str(f)]["eye"]["eye.L"]["rot"])
+    assert abs(angle_rad(before["1"]["eye"]["eye.L"]["dir"], before["25"]["eye"]["eye.L"]["dir"]) - 0.5) < 1e-3
+
+    # reset_body must restore body rest while keeping the eye-bone curves playing.
+    rb = result_of(srun(session, "pose", "reset_body"))
+    assert rb["ok"] is True
+    preserved = rb["preserved"]
+    assert preserved["face_bone_curves_present"] is True
+    assert preserved["face_bone_action"] == "Walk.Body.FaceOnly"
+    assert preserved["rig_action_before"] == "Walk.Body"
+    assert preserved["rig_action_after"] == "Walk.Body.FaceOnly"
+    after_body = read_eye(session, frames)
+    for f, val in expected_x.items():
+        rot = after_body[str(f)]["eye"]["eye.L"]["rot"]
+        assert abs(rot[0] - val) < 1e-4, (f, rot)
+        expected_sin = math.sin(val)
+        assert abs(after_body[str(f)]["eye"]["eye.L"]["dir"][2] - expected_sin) < 1e-3, (
+            f, after_body[str(f)]["eye"]["eye.L"]["dir"]
+        )
+        if f == 25:
+            assert after_body["25"]["eye"]["eye.L"]["dir"][2] - after_body["1"]["eye"]["eye.L"]["dir"][2] > 0.4
+        for bone, data in after_body[str(f)]["body"].items():
+            assert all(abs(v) < 1e-5 for v in data["location"]), (f, bone, data["location"])
+            assert all(abs(v) < 1e-5 for v in data["rotation_euler"]), (f, bone, data["rotation_euler"])
+            assert all(abs(got - exp) < 1e-5 for got, exp in zip(data["rotation_quaternion"], (1, 0, 0, 0))), (
+                f, bone, data["rotation_quaternion"]
+            )
+            assert all(abs(v - 1.0) < 1e-5 for v in data["scale"]), (f, bone, data["scale"])
+    assert abs(angle_rad(after_body["1"]["eye"]["eye.L"]["dir"], after_body["25"]["eye"]["eye.L"]["dir"]) - 0.5) < 1e-3
+    acts_after_body = result_of(srun(session, "keyframe", "inspect"))["actions"]
+    assert acts_after_body["Walk.Body"]["curve_count"] == 39
+    assert acts_after_body["Walk.Body.FaceOnly"]["curve_count"] == 3
+    assert acts_after_body["Walk.Body.FaceOnly"]["use_fake_user"] is True
+
+    # Save/reopen after reset_body: split face action must survive and keep playing.
+    body_blend = root / "eye_reset_body.blend"
+    srun(session, "session", "save", str(body_blend))
+    srun(session, "session", "close")
+    srun(session, "session", "open", str(body_blend))
+    reopened_pose = result_of(srun(session, "pose", "inspect"))
+    assert reopened_pose["rig_action"]["name"] == "Walk.Body.FaceOnly"
+    reopened_body = read_eye(session, frames)
+    for f, val in expected_x.items():
+        assert abs(reopened_body[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4
+        assert abs(reopened_body[str(f)]["eye"]["eye.L"]["dir"][2] - math.sin(val)) < 1e-3
+        for bone, data in reopened_body[str(f)]["body"].items():
+            assert all(abs(v) < 1e-5 for v in data["rotation_euler"]), (f, bone)
+            assert all(abs(v) < 1e-5 for v in data["location"]), (f, bone)
+
+    # Re-key eye-bone animation and verify reset_expression clears it without touching body curves.
+    gm2 = result_of(srun(session, "keyframe", "gaze_mouth", json.dumps(gaze_payload)))
+    assert gm2["ok"] is True and gm2["gaze_action"] == "Walk.Body"
+    rekeyed = read_eye(session, frames)
+    for f, val in expected_x.items():
+        assert abs(rekeyed[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4
+    body_before_expr = read_body(session, frames)["frames"]
+    body_spread = max(
+        math.dist(body_before_expr["1"][bone]["head"], body_before_expr["13"][bone]["head"])
+        for bone in body_before_expr["1"]
+    )
+    assert body_spread > 0.05, body_spread
+
+    re = result_of(srun(session, "pose", "reset_expression"))
+    assert re["ok"] is True
+    assert re["scrubbed_face_bone_curves"] >= 3
+    assert any(a["action"] == "Walk.Body" and a["removed"] >= 3 for a in re["scrubbed_actions"])
+    after_expr = read_eye(session, frames)
+    for f in frames:
+        rot = after_expr[str(f)]["eye"]["eye.L"]["rot"]
+        assert all(abs(v) < 1e-5 for v in rot), (f, rot)
+    z_values = [after_expr[str(f)]["eye"]["eye.L"]["dir"][2] for f in frames]
+    assert max(z_values) - min(z_values) < 1e-3, z_values
+    max_angle = max(
+        angle_rad(after_expr["1"]["eye"]["eye.L"]["dir"], after_expr[str(f)]["eye"]["eye.L"]["dir"])
+        for f in frames
+    )
+    assert max_angle < 0.05, max_angle
+    body_after_expr = read_body(session, frames)["frames"]
+    assert max_body_delta(body_before_expr, body_after_expr) < 1e-4
+    acts_after_expr = result_of(srun(session, "keyframe", "inspect"))["actions"]
+    assert acts_after_expr["Walk.Body"]["curve_count"] == 36
+    assert acts_after_expr["Walk.Body.FaceOnly"]["curve_count"] == 0
+    pose_after_expr = result_of(srun(session, "pose", "inspect"))
+    assert pose_after_expr["rig_action"]["name"] == "Walk.Body"
+
+    # Save/reopen after reset_expression: eyes stay rest and body animation remains.
+    expr_blend = root / "eye_reset_expression.blend"
+    srun(session, "session", "save", str(expr_blend))
+    srun(session, "session", "close")
+    srun(session, "session", "open", str(expr_blend))
+    reopen_pose = result_of(srun(session, "pose", "inspect"))
+    assert reopen_pose["rig_action"]["name"] == "Walk.Body"
+    reopen_expr = read_eye(session, frames)
+    for f in frames:
+        rot = reopen_expr[str(f)]["eye"]["eye.L"]["rot"]
+        assert all(abs(v) < 1e-5 for v in rot), (f, rot)
+    reopen_z = [reopen_expr[str(f)]["eye"]["eye.L"]["dir"][2] for f in frames]
+    assert max(reopen_z) - min(reopen_z) < 1e-3, reopen_z
+    reopen_max_angle = max(
+        angle_rad(reopen_expr["1"]["eye"]["eye.L"]["dir"], reopen_expr[str(f)]["eye"]["eye.L"]["dir"])
+        for f in frames
+    )
+    assert reopen_max_angle < 0.05, reopen_max_angle
+    reopen_body = read_body(session, frames)["frames"]
+    assert max_body_delta(body_before_expr, reopen_body) < 1e-4
+    reopen_acts = result_of(srun(session, "keyframe", "inspect"))["actions"]
+    assert reopen_acts["Walk.Body"]["curve_count"] == 36
+    assert reopen_acts["Walk.Body.FaceOnly"]["curve_count"] == 0
+    srun(session, "session", "close")
+
+
 def check_negative_inputs(root):
     session = "neg_main"
     srun(session, "session", "reset")
@@ -878,6 +1073,7 @@ def workflow(root):
     check_pose_library(root)
     check_facial_blend_and_keyframes(root)
     check_reset_isolation(root)
+    check_face_bone_gaze_isolation(root)
     check_negative_inputs(root)
 
 
@@ -887,7 +1083,7 @@ if __name__ == "__main__":
         try:
             workflow(Path(home))
         finally:
-            for sess in ("pose_main", "pose_fresh", "face_main", "iso_main", "neg_main"):
+            for sess in ("pose_main", "pose_fresh", "face_main", "iso_main", "eyebone_main", "neg_main"):
                 try:
                     subprocess.run(
                         [os.getenv("BK", "bk"), "--json", "--session", sess, "session", "close"],

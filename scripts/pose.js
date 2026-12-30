@@ -98,6 +98,173 @@ function countCurvesForPath(act, dataPath) {
   return n;
 }
 
+function actionBags(act) {
+  const bags = [];
+  if (!act) return bags;
+  for (let li = 0; li < act.layers.length; li++) {
+    const strips = act.layers[li].strips;
+    for (let si = 0; si < strips.length; si++) {
+      const cbags = strips[si].channelbags;
+      for (let bi = 0; bi < cbags.length; bi++) bags.push(cbags[bi]);
+    }
+  }
+  return bags;
+}
+
+function uniqueActionName(base) {
+  if (!D.actions.get(base)) return base;
+  let n = 2;
+  while (D.actions.get(base + "." + n)) n++;
+  return base + "." + n;
+}
+
+function faceBoneSet(scene, rigObj) {
+  const set = new Set();
+  for (const name of faceBoneList(scene, rigObj)) set.add(name);
+  if (rigObj) {
+    for (const b of rigObj.data.bones) {
+      if (b.name.toLowerCase().indexOf("eye") >= 0) set.add(b.name);
+    }
+  }
+  return set;
+}
+
+function curveBoneName(fc) {
+  const m = /^pose\.bones\["([^"]+)"\]\./.exec(fc.data_path);
+  return m ? m[1] : null;
+}
+
+function classifyActionCurves(act, faceSet) {
+  const faceEntries = [];
+  let otherCount = 0;
+  if (!act) return { faceEntries: faceEntries, faceCount: 0, otherCount: 0 };
+  const bags = actionBags(act);
+  for (let bi = 0; bi < bags.length; bi++) {
+    const fcs = bags[bi].fcurves;
+    for (let ci = 0; ci < fcs.length; ci++) {
+      const fc = fcs[ci];
+      const bone = curveBoneName(fc);
+      if (bone !== null && faceSet.has(bone)) {
+        faceEntries.push({ bag: bags[bi], fc: fc });
+      } else {
+        otherCount++;
+      }
+    }
+  }
+  return { faceEntries: faceEntries, faceCount: faceEntries.length, otherCount: otherCount };
+}
+
+function copyFaceCurvesToNewAction(rigObj, originalAction, faceEntries) {
+  const saved = [];
+  for (let i = 0; i < faceEntries.length; i++) {
+    const fc = faceEntries[i].fc;
+    const pts = [];
+    for (let j = 0; j < fc.keyframe_points.length; j++) {
+      const kp = fc.keyframe_points[j];
+      let hl = null;
+      let hr = null;
+      try {
+        hl = [kp.handle_left[0], kp.handle_left[1]];
+        hr = [kp.handle_right[0], kp.handle_right[1]];
+      } catch (e) {
+        hl = null;
+        hr = null;
+      }
+      pts.push({
+        co: [kp.co[0], kp.co[1]],
+        interpolation: kp.interpolation,
+        hlt: kp.handle_left_type,
+        hrt: kp.handle_right_type,
+        hl: hl,
+        hr: hr,
+      });
+    }
+    saved.push({ path: fc.data_path, index: fc.array_index, pts: pts });
+  }
+  const name = uniqueActionName(originalAction.name + ".FaceOnly");
+  const newAct = D.actions.new(name);
+  newAct.use_fake_user = true;
+  originalAction.use_fake_user = true;
+  const ad = rigObj.animation_data ? rigObj.animation_data : rigObj.animation_data_create();
+  ad.action = newAct;
+  for (let i = 0; i < saved.length; i++) {
+    const s = saved[i];
+    const nfc = newAct.fcurve_ensure_for_datablock(rigObj, s.path, { index: s.index });
+    nfc.keyframe_points.clear();
+    nfc.keyframe_points.add(s.pts.length);
+    for (let j = 0; j < s.pts.length; j++) {
+      const pt = s.pts[j];
+      const kp = nfc.keyframe_points[j];
+      kp.co = [pt.co[0], pt.co[1]];
+      kp.interpolation = pt.interpolation;
+      if (pt.hlt) kp.handle_left_type = pt.hlt;
+      if (pt.hrt) kp.handle_right_type = pt.hrt;
+      try {
+        if (pt.hl) kp.handle_left = [pt.hl[0], pt.hl[1]];
+        if (pt.hr) kp.handle_right = [pt.hr[0], pt.hr[1]];
+      } catch (e) {
+        // handle coordinates are optional on some curve types
+      }
+    }
+    nfc.update();
+  }
+  if (newAct.slots && newAct.slots.length > 0) ad.action_slot = newAct.slots[0];
+  newAct.use_fake_user = true;
+  return newAct;
+}
+
+function scrubFaceBoneCurves(rigObj, faceSet) {
+  const result = { removed: 0, actions: [] };
+  if (!rigObj || !rigObj.animation_data) return result;
+  const ad = rigObj.animation_data;
+  const actions = [];
+  const seen = new Set();
+  function addAction(act) {
+    if (act && !seen.has(act.name)) {
+      seen.add(act.name);
+      actions.push(act);
+    }
+  }
+  addAction(ad.action);
+  for (const tr of ad.nla_tracks) {
+    for (const st of tr.strips) addAction(st.action);
+  }
+  for (const act of D.actions) {
+    if (!act || !act.name || act.name.indexOf(".FaceOnly") < 0) continue;
+    if (!act.slots) continue;
+    let ownedByRig = false;
+    for (let si = 0; si < act.slots.length; si++) {
+      const sl = act.slots[si];
+      if (!sl) continue;
+      if (sl.identifier === "OB" + rigObj.name || sl.name === rigObj.name) ownedByRig = true;
+    }
+    if (ownedByRig) addAction(act);
+  }
+  for (let ai = 0; ai < actions.length; ai++) {
+    const act = actions[ai];
+    let removedHere = 0;
+    const bags = actionBags(act);
+    for (let bi = 0; bi < bags.length; bi++) {
+      const bag = bags[bi];
+      const toRemove = [];
+      for (let ci = 0; ci < bag.fcurves.length; ci++) {
+        const fc = bag.fcurves[ci];
+        const bone = curveBoneName(fc);
+        if (bone !== null && faceSet.has(bone)) toRemove.push(fc);
+      }
+      for (let ri = 0; ri < toRemove.length; ri++) {
+        bag.fcurves.remove(toRemove[ri]);
+        removedHere++;
+      }
+    }
+    if (removedHere > 0) {
+      result.removed += removedHere;
+      result.actions.push({ action: act.name, removed: removedHere });
+    }
+  }
+  return result;
+}
+
 function sceneRigs(scene) {
   const out = [];
   for (const ob of scene.objects) {
@@ -558,9 +725,31 @@ function resetBody(scene) {
   }
   const includeObject = req.include_object === true || req.include_root_motion === true;
   const muteAnimation = req.mute_animation !== false;
+  let faceBoneCurvesPresent = false;
+  let faceBoneActionName = null;
+  let rigActionBefore = null;
+  if (rigObj.animation_data && rigObj.animation_data.action) {
+    rigActionBefore = rigObj.animation_data.action.name;
+  }
   if (muteAnimation && rigObj.animation_data) {
-    rigObj.animation_data.action = null;
-    for (const tr of rigObj.animation_data.nla_tracks) tr.mute = true;
+    const ad = rigObj.animation_data;
+    const faceSet = faceBoneSet(scene, rigObj);
+    const cls = classifyActionCurves(ad.action, faceSet);
+    for (const tr of ad.nla_tracks) tr.mute = true;
+    if (cls.faceEntries.length > 0) {
+      faceBoneCurvesPresent = true;
+      if (cls.otherCount > 0) {
+        const faceAct = copyFaceCurvesToNewAction(rigObj, ad.action, cls.faceEntries);
+        ad.action = faceAct;
+        if (faceAct.slots && faceAct.slots.length > 0) ad.action_slot = faceAct.slots[0];
+        faceBoneActionName = faceAct.name;
+      } else {
+        faceBoneActionName = ad.action.name;
+        if (ad.action.slots && ad.action.slots.length > 0) ad.action_slot = ad.action.slots[0];
+      }
+    } else {
+      ad.action = null;
+    }
   }
   if (includeObject) {
     rigObj.location = [0, 0, 0];
@@ -576,7 +765,13 @@ function resetBody(scene) {
     pb.rotation_axis_angle = [0, 0, 1, 0];
     pb.scale = [1, 1, 1];
   }
-  C.view_layer.update();
+  if (faceBoneCurvesPresent) {
+    scene.frame_set(scene.frame_current);
+    C.view_layer.update();
+  } else {
+    C.view_layer.update();
+  }
+  const rigActionAfter = rigObj.animation_data && rigObj.animation_data.action ? rigObj.animation_data.action.name : null;
   const meshes = meshShapeKeyItems(scene);
   const shapeKeyNames = [];
   let shapeKeyCurvesPresent = false;
@@ -619,6 +814,10 @@ function resetBody(scene) {
       shape_key_action_bound: shapeKeyActionBound,
       gaze_action: gazeActionName,
       face_bones: faceBoneList(scene, rigObj),
+      face_bone_curves_present: faceBoneCurvesPresent,
+      face_bone_action: faceBoneActionName,
+      rig_action_before: rigActionBefore,
+      rig_action_after: rigActionAfter,
     },
   };
 }
@@ -724,7 +923,14 @@ function resetExpression(scene) {
     if (gr.error) return gr.error;
     gazeObj = gr.gaze;
   }
-  const faceNames = rigObj ? faceBoneList(scene, rigObj) : [];
+  let faceNames = [];
+  if (rigObj) {
+    const fset = faceBoneSet(scene, rigObj);
+    for (const n of faceBoneList(scene, rigObj)) faceNames.push(n);
+    for (const b of rigObj.data.bones) {
+      if (fset.has(b.name) && faceNames.indexOf(b.name) < 0) faceNames.push(b.name);
+    }
+  }
   for (const mesh of targets) {
     const kd = mesh.data.shape_keys;
     for (const name of plan.find(function (p) { return p.mesh === mesh; }).names) {
@@ -757,7 +963,9 @@ function resetExpression(scene) {
     resetGaze = true;
   }
   const resetFaceBones = [];
+  let scrubbedFaceCurves = { removed: 0, actions: [] };
   if (rigObj) {
+    scrubbedFaceCurves = scrubFaceBoneCurves(rigObj, faceBoneSet(scene, rigObj));
     for (const name of faceNames) {
       const pb = rigObj.pose.bones.get(name);
       if (!pb) continue;
@@ -778,6 +986,8 @@ function resetExpression(scene) {
     reset_gaze: resetGaze,
     gaze_neutral: gazeNeutral,
     reset_face_bones: resetFaceBones,
+    scrubbed_face_bone_curves: scrubbedFaceCurves.removed,
+    scrubbed_actions: scrubbedFaceCurves.actions,
     value: resetValue,
   };
 }
