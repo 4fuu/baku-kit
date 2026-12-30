@@ -12,6 +12,7 @@ from glb_oracle import ClipSampler, load_glb
 from phase4_acceptance import check_tracks, cloth_frames
 from physics import FLOOR, SHEET, STALE, UNBAKED, sim
 from render_deliver_gates import package_hashes, png_hash, scene
+from surfaces import decode_png
 
 
 OPTIONS = ['--width', '64', '--height', '64', '--samples', '1', '--sequence-frames', '4']
@@ -21,6 +22,55 @@ WRIST = '''
     const hand = rig.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L");
     return {muted:ik.mute, tail:Array.from(hand.tail)};
 '''
+
+
+def check_unlit_preview(session, package, size, *options):
+    assert script_query(session, 'return D.lights.length;') == 0
+    srun(session, 'anim-deliver', package, *options)
+    assert script_query(session, 'return D.lights.length;') == 0
+    manifest = json.loads((package / 'manifest.json').read_text())
+    lighting = manifest['render_only']
+    assert not lighting['lighting_and_cameras']
+    lights = lighting['preview_lights']
+    assert len(lights) == 3 and all(l['type'] == 'SUN' and l['energy'] > 0 for l in lights)
+    with scene('anim_preview_copy', package / 'baked/source.blend') as baked:
+        assert script_query(baked, 'return D.lights.length;') == 0
+    doc, _ = load_glb(package / 'web/clips.glb')
+    assert 'KHR_lights_punctual' not in doc.get('extensionsUsed', [])
+    assert not {l['name'] for l in lights}.intersection(n.get('name') for n in doc['nodes'])
+    masks = []
+    for f in manifest['sequence']['frames']:
+        w, h, channels, pixels = decode_png(package / f['path'])
+        assert (w, h) == size
+        mask = {i for i in range(0, len(pixels), channels) if max(pixels[i:i+3]) > 32}
+        assert len(mask) > w*h/100, (f, len(mask))
+        masks.append(mask)
+    return masks
+
+
+def check_previews(root):
+    with scene('anim_walk') as session:
+        srun(session, 'run', FIXTURE)
+        for name, size, options in [('walk', (192, 144), []), ('small', (64, 64), OPTIONS)]:
+            masks = check_unlit_preview(session, root / name, size, '--clips', 'Walk', *options)
+            assert len(masks) == 4
+            assert all(len(a ^ b) > size[0]*size[1]/100 for a, b in zip(masks, masks[1:]))
+
+        # A present but unpowered light leaves only Cycles dither. Don't override it.
+        script_query(session, '''
+            bpy.ops.object.light_add({type:"POINT", location:[1,-2,3]});
+            C.object.data.energy = 0;
+            return true;
+        ''')
+        dark = root / 'dark'
+        error = srun(session, 'anim-deliver', dark, '--clips', 'Walk', *OPTIONS, error='ANIM_DELIVERY_FAILED')['error']
+        assert 'contrast' in error['message'] and not os.path.lexists(dark), error
+
+    with scene('anim_cabinet') as session:
+        srun(session, 'run', FIXTURE.parent / 'cabinet.js')
+        srun(session, 'motion', (FIXTURE.parent / 'cabinet-motion.json').read_text())
+        first, last = check_unlit_preview(session, root / 'cabinet', (192, 144), '--sequence-frames', '2')
+        assert first == last
 
 
 def check_source(session, root, package):
@@ -87,6 +137,8 @@ def check_package(package, wrist):
     names = {c['name'] for c in controls}
     assert {'HandIKTarget', 'GazeTarget'} <= names
     assert manifest['render_only']['render_engine'] == 'CYCLES'
+    assert not manifest['render_only']['preview_lights']
+    assert set(manifest['render_only']['lighting_and_cameras']) == {'Camera', 'Point'}
     assert not names.intersection(manifest['render_only']['lighting_and_cameras'])
     motion = manifest['baked_motion']
     assert motion['constraint_bake_applied'] and motion['simulation_baked']
@@ -101,6 +153,7 @@ def check_package(package, wrist):
 
     with scene('anim_baked', package / 'baked/source.blend') as baked:
         measured = cloth_frames(baked)
+        assert script_query(baked, 'return Array.from(D.lights, l => [l.type, l.energy]);') == [['POINT', 120]]
         baked_wrist = script_query(baked, WRIST)
         assert baked_wrist['muted'] and math.dist(baked_wrist['tail'], wrist) < 1e-4, baked_wrist
     replay, = json.loads((package / 'simulation-replay.json').read_text())
@@ -127,7 +180,7 @@ def check_import(session, root, package):
     assert walk['source_tracks'] and {'node': 'shin.L', 'path': 'rotation'} in walk['expected_tracks']
     assert [name for name, slot in before['bindings']] == ['Walk.Body', 'Walk.Face', 'Walk.Gaze']
     delivered = root / 'roundtrip'
-    srun(session, 'anim-deliver', delivered, '--clips', 'Walk', *OPTIONS)
+    check_unlit_preview(session, delivered, (64, 64), '--clips', 'Walk', *OPTIONS)
     assert script_query(session, bindings) == before
     with scene('anim_roundtrip', delivered / 'baked/source.blend') as baked:
         assert script_query(baked, bindings) == before
@@ -157,6 +210,7 @@ def run():
     with TemporaryDirectory() as home, TemporaryDirectory() as output:
         os.environ.update(BK_HOME=home, BAKU_GPU='0')
         root = Path(output)
+        check_previews(root)
         package = root / 'delivered'
         with scene('anim_src') as session:
             wrist = check_source(session, root, package)
