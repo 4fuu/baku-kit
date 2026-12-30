@@ -70,9 +70,15 @@ Returns `{ ok: true, changed: true, action: "apply"|"library_load", rig, mode, a
 
 Parameters: `rig?`, `bones?` (subset; default `scene["bk_body_bones"]`, else all non-face bones), `mute_animation?` (default `true`), `include_object?` / `include_root_motion?` (default `false`).
 
-Resets selected body bones to rest local channels (`location [0,0,0]`, `rotation_euler [0,0,0]`, `rotation_quaternion [1,0,0,0]`, `rotation_axis_angle [0,0,1,0]`, `scale [1,1,1]`) and keeps them there by clearing the armature `animation_data.action` and muting its NLA tracks (unless `mute_animation: false`). Object-level `rig.location/rotation/scale` is reset only when `include_object` or `include_root_motion` is `true`.
+Resets selected body bones to rest local channels (`location [0,0,0]`, `rotation_euler [0,0,0]`, `rotation_quaternion [1,0,0,0]`, `rotation_axis_angle [0,0,1,0]`, `scale [1,1,1]`) and keeps them there (unless `mute_animation: false`). Object-level `rig.location/rotation/scale` is reset only when `include_object` or `include_root_motion` is `true`.
 
-It never touches `mesh.data.shape_keys` values or `shape_keys.animation_data`, `GazeTarget` location/action, face bone channels/constraints, or the actions in `D.actions` (so facial curves remain available to bind again). Returns:
+To isolate body and face channels when the rig active Action contains both, `reset_body` classifies every F-Curve in `rig.animation_data.action` by bone ownership (`pose.bones["<bone>"].*`): curves for bones in the face bone set (`scene["bk_face_bones"]` plus any bone whose name contains `eye`) are face channels; all other pose-bone curves and object-level curves are body/root channels. Then:
+
+- Body-only active action: `rig.animation_data.action = null` and all rig NLA tracks are muted (previous behavior).
+- Face-only active action: the action stays active (with its slot) and body bone channels are reset to rest.
+- Mixed active action: face-bone curves (data path, array index, keyframe `co`, interpolation, handle types/coordinates) are copied into a new `<oldAction>.FaceOnly` Action (`use_fake_user = true`, unique suffix if needed), which becomes the rig active action with its slot; the original Action stays in `D.actions` with `use_fake_user = true` and its NLA strip binding intact. All rig NLA tracks are muted, body bone channels reset to rest, and the current frame is re-evaluated so the face-bone curves keep playing on frame changes while the body stays at rest.
+
+It never touches `mesh.data.shape_keys` values or `shape_keys.animation_data`, `GazeTarget` location/action, face bone channels/constraints, or deletes actions. Returns:
 
 ```json
 {
@@ -85,7 +91,11 @@ It never touches `mesh.data.shape_keys` values or `shape_keys.animation_data`, `
     "shape_key_action": "Walk.Face",
     "shape_key_action_bound": true,
     "gaze_action": "Walk.Gaze",
-    "face_bones": ["eye.L", "eye.R"]
+    "face_bones": ["eye.L", "eye.R"],
+    "face_bone_curves_present": true,
+    "face_bone_action": "Walk.Body.FaceOnly",
+    "rig_action_before": "Walk.Body",
+    "rig_action_after": "Walk.Body.FaceOnly"
   }
 }
 ```
@@ -101,10 +111,11 @@ Targets meshes with shape keys (or `params.mesh`). Default shape keys are `scene
 - Sets each target shape key's `value` to `value` (default `0`).
 - Unless `keep_curves: true`, sets `shape_keys.animation_data.action = null`, clears the active slot and mutes every NLA track on `shape_keys.animation_data`, so later frames stay at `value`. Action datablocks remain in `D.actions`.
 - If `include_gaze !== false`, resolves the gaze object (`params.gaze_target`, else `scene["bk_gaze_target"]`, else the unique EMPTY whose name starts with `GazeTarget`), unbinds/mutes its animation and sets its location to `params.gaze_neutral` or the neutral default `[0, current_y, current_z]`.
+- Removes face-bone F-Curves from every rig Action that can drive this armature: the active `rig.animation_data.action`, actions referenced by rig NLA strips, and inactive `.FaceOnly` actions owned by the rig. Only curves targeting `pose.bones["<faceBone>"].*` for face bones are removed (`bag.fcurves.remove`); all body-bone and object-level curves, action datablocks and action bindings stay intact. This is what stops `gaze` `bone` mode curves (which live in the clip body action) from re-driving the eyes on later frames.
 - Resets face bone local channels (`eye.L`/`eye.R`) to rest while preserving their constraints.
-- **Never** modifies or unbinds `rig.animation_data.action`, never mutes/modifies armature NLA tracks, and never writes body bone channels.
+- **Never** unbinds or replaces `rig.animation_data.action`, never mutes/modifies armature NLA tracks, and never writes body bone channels; body curves continue to evaluate untouched.
 
-Returns `{ ok: true, changed: true, action: "reset_expression", reset_shape_keys, reset_gaze, gaze_neutral, reset_face_bones, value }`.
+Returns `{ ok: true, changed: true, action: "reset_expression", reset_shape_keys, reset_gaze, gaze_neutral, reset_face_bones, scrubbed_face_bone_curves, scrubbed_actions, value }`, where `scrubbed_actions` lists `{ action, removed }` per modified action.
 
 ### `inspect` (read-only)
 
@@ -149,10 +160,10 @@ Note: `blend` with `keyframe: false` while an active face action drives the same
 
 Parameters: `gaze?`, `mouth?` (at least one required), `mesh?`, `clip?`, `frames?`, `fps?`.
 
-- `gaze`: `target?` (default `scene["bk_gaze_target"]`, else unique EMPTY starting with `GazeTarget`), `keys: [[frame, [x,y,z]], ...]` (or scalars with `axis: "X"|"Y"|"Z"`), or `x_keys: { x: [[frame, v], ...], y: [...], z: [...] }`, `interpolation?`. Alternatively `bone: "<bone name>"` writes `rotation_euler` curves on that rig bone into the clip bone action instead of the target object.
+- `gaze`: `target?` (default `scene["bk_gaze_target"]`, else unique EMPTY starting with `GazeTarget`), `keys: [[frame, [x,y,z]], ...]` (or scalars with `axis: "X"|"Y"|"Z"`), or `x_keys: { x: [[frame, v], ...], y: [...], z: [...] }`, `interpolation?`. Alternatively `bone: "<bone name>"` writes `rotation_euler` curves on that rig bone into the clip bone action (`<clip>.Body`, e.g. `Walk.Body`) instead of the target object; because those curves share the rig Action with body curves, `reset_body`/`reset_expression` isolate them by bone ownership (see above).
 - `mouth`: `shape_key?` (default `"MouthOpen"`), `keys: [[frame, value], ...]`, `interpolation?`.
 
-Writes target-object gaze `location` curves into the matching `aux_actions` action (creating `<clip>.Gaze` and appending/updating `{ object, action }` in `scene["bk_clips"]` when absent). Writes mouth curves into the clip face action. Frames and mouth values use the same bounds as `shape_keys`. All validation happens before any write.
+Writes target-object gaze `location` curves into the matching `aux_actions` action (creating `<clip>.Gaze` and appending/updating `{ object, action }` in `scene["bk_clips"]` when absent). Writes mouth curves into the clip face action. For `gaze.bone`, writes face-bone `rotation_euler` curves into the clip bone action (reusing or creating `<clip>.Body`); `reset_body` splits any face-bone curves out of a mixed active body Action into a `<oldAction>.FaceOnly` action that keeps playing, and `reset_expression` removes face-bone curves from the active/NLA rig actions while preserving body curves. Frames and mouth values use the same bounds as `shape_keys`. All validation happens before any write.
 
 Returns `{ ok: true, changed: true, operation: "gaze_mouth", action: "gaze_mouth", gaze_action, mouth_action, mouth_shape_key, gaze_target, gaze_keys, mouth_keys, clip, activated }`.
 
@@ -199,8 +210,9 @@ Parameters: `mesh?`, `sample_frames?` (nonempty numeric list), `clip?`, `gaze_ta
 
 ## Isolation model
 
-- **Body pose vs facial state:** `capture_pose` / `apply` / `library_load` / `reset_body` only write body bone channels (and `apply` may change the armature's active action/NLA state). They never touch shape keys, `shape_keys.animation_data`, `GazeTarget`, eye-bone constraints or facial actions.
-- **Expression reset vs body:** `reset_expression` only touches shape keys, `shape_keys.animation_data`, `GazeTarget` and eye bone channels. It never touches `rig.animation_data`, armature NLA tracks, body bone channels or armature object transforms.
+- **Channel ownership:** rig Actions can contain both body and face-bone F-Curves (for example `gaze_mouth` with `gaze.bone` stores `pose.bones["eye.L"].rotation_euler` in the clip bone action alongside body curves). Every rig curve is classified by its `pose.bones["<bone>"].*` target: bones in the face bone set (`scene["bk_face_bones"]` plus names containing `eye`) are face channels; all other pose-bone curves and object-level curves are body/root channels.
+- **Body pose vs facial state:** `capture_pose` / `apply` / `library_load` / `reset_body` only write body bone channels (and `apply` may change the armature's active action/NLA state). `reset_body` never touches shape keys, `shape_keys.animation_data`, `GazeTarget`, eye-bone constraints or facial action curves; when the active rig action mixes face curves with body curves, it copies the face-bone curves into a separate `<old>.FaceOnly` Action (`use_fake_user = true`) that continues to drive the face bones while body bones are reset to rest and the original Action stays intact.
+- **Expression reset vs body:** `reset_expression` touches shape keys, `shape_keys.animation_data`, `GazeTarget`, eye-bone channels and face-bone F-Curves only. It removes face-bone curves from the rig active action, rig NLA-strip actions and inactive `.FaceOnly` actions owned by the rig, while keeping every body-bone/object curve, the active action binding and rig NLA track state intact, so body animation continues unchanged.
 - **Accepted clips:** keyframe writes reuse and update existing `bk_clips` actions and keep `use_fake_user`/binding so `bk export` immediately sees gaze, mouth, shape-key and bone tracks (verified with a 25-frame `Walk` GLB containing `GazeTarget.translation` and `SynthBody.weights`).
 
 ## Error codes
@@ -219,7 +231,7 @@ Rust-side pose library: `POSE_NOT_FOUND` (exit 3), `OUTPUT_EXISTS`, `INVALID_ARG
 - `reset_expression` with `keep_curves: true` leaves the active curve bound, so the next evaluation can restore non-zero values; the default unbinds and mutes.
 - `apply` in `keyframe` mode keys only channels present in the pose object at the current/`frame`; partial poses leave other channels untouched.
 - Curve endpoint padding uses constant first/last values (no linear extrapolation).
-- `gaze_mouth` bone mode writes plain `rotation_euler` channels on the named bone and does not special-case eye constraints; object-target mode is the intended fixture path.
+- `gaze_mouth` bone mode writes plain `rotation_euler` channels on the named bone into the clip bone action; eye `DAMPED_TRACK` constraints still override the evaluated orientation unless muted, and mixed face/body curves in one Action are isolated by the bone-ownership splitting/scrubbing described above. Repeated mixed `reset_body` calls create `.FaceOnly`, `.FaceOnly.2`, ... Actions (all `use_fake_user = true`).
 - `keyframe bones` accepts `tracks`; the alternative `pose_keys` shorthand is not implemented.
 - Non-character scenes create `<owner>.Face` / `<owner>.Body` / `<GazeTarget>.Gaze` actions on first write and do not create `bk_clips` metadata.
 - The gaze neutral reset default is `[0, current_y, current_z]`, which centers X but keeps the current Y/Z coordinates unless `gaze_neutral` is supplied.
