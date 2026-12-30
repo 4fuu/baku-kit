@@ -161,8 +161,10 @@ When a reference video is available, use it as a visual guide for hand-keyed ani
 
 ### 4H: Animation delivery and replay
 
-- [ ] Bake constraints and simulations on a copy, render a sequence and export supported clips. Distinguish editable controls, baked motion and render-only effects. Reopen the source and confirm that its controls remain editable.
-- [ ] Extend code generation only to supported material, rig and keyframe operations recorded by Baku Kit. Replay the generated script in a clean session and compare sampled poses. Report unsupported edits and skip dependent steps.
+- [x] Bake constraints and simulations on a copy, render a sequence and export supported clips. Distinguish editable controls, baked motion and render-only effects. Reopen the source and confirm that its controls remain editable.
+- [x] Extend code generation only to supported material, rig and keyframe operations recorded by Baku Kit. Replay the generated script in a clean session and compare sampled poses. Report unsupported edits and skip dependent steps.
+
+**Verified on Linux x64 with Baku 0.7.5:** The [animation package](tests/anim_delivery.py) included four CPU previews, a baked scene and sampled motion. The source file stayed byte-identical, and moving the IK target after reopening moved the hand by 0.296 m. Temporary preview lights stayed out of both scenes and the GLB. [Code generation](tests/codegen_baku.rs) reproduced 35 sampled transforms in a clean session with no measured error. Changing one key produced a maximum matrix difference of 0.274. Unsupported edits and dependent steps were reported and skipped.
 
 **Phase 4 acceptance:** Compare two walks at different speeds, replay baked cloth after reopening the scene and reimport the exported character clip. Check duration, frame rate, skeleton and sampled poses against the source. A missing track or stale simulation must block delivery.
 
