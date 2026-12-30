@@ -1,266 +1,169 @@
-"""Phase 4H animation delivery on a copy: controls preserved, manifest and sequence.
+"""Exercise animation delivery, saved simulations and source preservation on Baku 0.7.5."""
 
-Exercises `bk anim-deliver` against real Baku 0.7.5 CPU Cycles on:
-1. A character scene with IK constraints and drivers (4C controls), facial shape keys
-   (4E) and cloth simulation (4G): verifies baking happens on a copy, source `.blend`
-   SHA-256 is unchanged, source controls remain editable after reopening, the manifest
-   and GLB extras distinguish editable controls / baked motion / render-only effects,
-   the rendered sequence is non-blank and the exported GLB round-trips to sampled poses.
-2. Negative cases: missing bone action blocks delivery without publishing a directory
-   or overwriting an existing package; existing destination is refused.
-"""
-
-import hashlib
+from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
-import shutil
-import tempfile
 from tempfile import TemporaryDirectory
 
-from character_glb import srun, script_query, FIXTURE
-from physics import FLOOR, SHEET, sim
+from character_glb import FIXTURE, preflight, remove_curves, script_query, srun
+from glb_oracle import ClipSampler, load_glb
+from phase4_acceptance import check_tracks, cloth_frames
+from physics import FLOOR, SHEET, STALE, UNBAKED, sim
+from render_deliver_gates import package_hashes, png_hash, scene
 
 
-def sha256_file(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-
-def sample_hand_and_controls(session):
-    code = r'''
-const scene = C.scene;
-const rigObj = C.scene.objects.find(o => o.type === "ARMATURE");
-const out = { constraints: 0, activeUnmuted: 0, drivers: 0, fingerAngles: {}, bones: {} };
-for (const pb of rigObj.pose.bones) {
-  for (const c of pb.constraints) {
-    out.constraints++;
-    if (!c.mute && c.influence !== 0) out.activeUnmuted++;
-  }
-}
-if (rigObj.animation_data) out.drivers = rigObj.animation_data.drivers.length;
-const grip = D.objects.get("GripControl");
-if (grip) {
-  const before = [grip["grip"] || 0];
-  for (const f of ["index.L", "middle.L"]) {
-    const pb = rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get(f);
-    if (pb) out.fingerAngles[f] = Array.from(pb.matrix[0]);
-  }
-}
-for (const bn of ["hand.L", "forearm.L"]) {
-  const pb = rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get(bn);
-  if (pb) out.bones[bn] = [pb.head[0], pb.head[1], pb.head[2]];
-}
-return out;
+OPTIONS = ['--width', '64', '--height', '64', '--samples', '1', '--sequence-frames', '4']
+WRIST = '''
+    const rig = D.objects.get("SynthRig");
+    const ik = rig.pose.bones.get("forearm.L").constraints.get("HandIK");
+    const hand = rig.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L");
+    return {muted:ik.mute, tail:Array.from(hand.tail)};
 '''
-    return script_query(session, code)
+
+
+def check_source(session, root, package):
+    srun(session, 'run', FIXTURE)
+    script_query(session, '''
+        const target = D.objects.new("HandIKTarget", null);
+        target.location = [0.6, -0.35, 1.25];
+        C.scene.collection.objects.link(target);
+        const ik = D.objects.get("SynthRig").pose.bones.get("forearm.L").constraints.new("IK");
+        ik.name = "HandIK";
+        ik.target = target;
+        ik.chain_count = 2;
+    ''' + FLOOR + SHEET)
+    sim(session, 'setup', frame_end=25, colliders=[dict(object='Floor')],
+        cloth=dict(object='Sheet', pin_vertices=[0, 29], quality=5, gravity_factor=1,
+                   sewing=dict(enabled=True, force_max=50), collision=dict(use_collision=True)),
+        wind=dict(strength=25, direction=[1, 0, 0], location=[-1, 0, 1]))
+    source = root / 'source.blend'
+    srun(session, 'session', 'save', source)
+    digest = sha256(source.read_bytes()).digest()
+    wrist = script_query(session, WRIST)
+    assert not wrist['muted']
+    before = sim(session, 'verify')
+    assert before['issues'][0]['code'] == UNBAKED
+    result = srun(session, 'anim-deliver', package, '--clips', 'Walk', *OPTIONS)['data']
+    assert result['published'] and Path(result['output']) == package
+    assert sim(session, 'verify') == before
+    assert script_query(session, WRIST) == wrist
+    assert sha256(source.read_bytes()).digest() == digest
+
+    with scene('anim_reopen', source) as reopened:
+        old = script_query(reopened, WRIST)
+        assert not old['muted']
+        moved = script_query(reopened, '''
+            const target = D.objects.get("HandIKTarget");
+            target.location = [0.45, -0.15, 1.30];
+            target.update_tag();
+            C.scene.frame_set(C.scene.frame_current);
+            C.view_layer.update();
+        ''' + WRIST)
+        distance = math.dist(old['tail'], moved['tail'])
+        assert distance > .05, distance
+        print('Reopened source IK movement (m):', distance)
+
+    saved = package_hashes(package)
+    sim(session, 'bake')
+    assert sim(session, 'verify')['valid']
+    script_query(session, 'D.objects.get("Floor").location[2] += 1.25; C.view_layer.update(); return true;')
+    stale = sim(session, 'verify')
+    assert stale['issues'][0]['code'] == STALE
+    failed = root / 'stale'
+    srun(session, 'anim-deliver', failed, '--clips', 'Walk', *OPTIONS, error=STALE)
+    assert not os.path.lexists(failed) and sim(session, 'verify') == stale
+    srun(session, 'anim-deliver', package, *OPTIONS, error='OUTPUT_EXISTS')
+    assert package_hashes(package) == saved and sha256(source.read_bytes()).digest() == digest
+    return wrist['tail']
+
+
+def check_package(package, wrist):
+    manifest = json.loads((package / 'manifest.json').read_text())
+    assert manifest['schema'] == 'bk.anim-delivery/1'
+    controls = manifest['editable_controls']
+    assert {'ik_target', 'gaze_target', 'face_shape_key'} <= {c['kind'] for c in controls}
+    names = {c['name'] for c in controls}
+    assert {'HandIKTarget', 'GazeTarget'} <= names
+    assert manifest['render_only']['render_engine'] == 'CYCLES'
+    assert not names.intersection(manifest['render_only']['lighting_and_cameras'])
+    motion = manifest['baked_motion']
+    assert motion['constraint_bake_applied'] and motion['simulation_baked']
+    assert [(c['name'], c['frames']) for c in motion['clips']] == [('Walk', 25)]
+    frames = manifest['sequence']['frames']
+    assert [f['frame'] for f in frames] == [1, 9, 17, 25]
+    assert len({png_hash(package / f['path']) for f in frames}) > 1
+    doc, _ = load_glb(package / 'web/clips.glb')
+    check_tracks(doc, 25)
+    extras = doc['scenes'][doc['scene']]['extras']['bk_delivery_manifest']
+    assert extras['baked_motion']['constraint_bake_applied'] and extras['editable_controls'] == controls
+
+    with scene('anim_baked', package / 'baked/source.blend') as baked:
+        measured = cloth_frames(baked)
+        baked_wrist = script_query(baked, WRIST)
+        assert baked_wrist['muted'] and math.dist(baked_wrist['tail'], wrist) < 1e-4, baked_wrist
+    replay, = json.loads((package / 'simulation-replay.json').read_text())
+    assert replay['object'] == 'Sheet'
+    assert [f['frame'] for f in replay['frames']] == list(range(1, 26))
+    distances = [math.dist(p, q) for f, actual in zip(replay['frames'], measured, strict=True)
+                 for p, q in zip(f['vertices'], actual, strict=True)]
+    assert all(d < 1e-5 for d in distances), max(distances)
+    print('Reopened cloth: 25 frames x 50 vertices, max replay error (m):', max(distances))
+
+
+def check_import(session, root, package):
+    glb = package / 'web/clips.glb'
+    srun(session, 'import', glb)
+    bindings = '''
+        const owners = [D.objects.get("SynthRig"), D.objects.get("SynthBody").data.shape_keys, D.objects.get("GazeTarget")];
+        return {clips: JSON.parse(C.scene["bk_clips"]), bindings: owners.map(o => {
+            const ad = o.animation_data;
+            return [ad.action.name, ad.action_slot.identifier];
+        })};
+    '''
+    before = script_query(session, bindings)
+    walk, = before['clips']
+    assert walk['source_tracks'] and {'node': 'shin.L', 'path': 'rotation'} in walk['expected_tracks']
+    assert [name for name, slot in before['bindings']] == ['Walk.Body', 'Walk.Face', 'Walk.Gaze']
+    delivered = root / 'roundtrip'
+    srun(session, 'anim-deliver', delivered, '--clips', 'Walk', *OPTIONS)
+    assert script_query(session, bindings) == before
+    with scene('anim_roundtrip', delivered / 'baked/source.blend') as baked:
+        assert script_query(baked, bindings) == before
+        assert preflight(baked, 'Walk')['ok']
+    original = ClipSampler(*load_glb(glb), clip_name='Walk')
+    copy = ClipSampler(*load_glb(delivered / 'web/clips.glb'), clip_name='Walk')
+    for bone in ('foot.L', 'hand.L'):
+        errors = [math.dist(original.node_positions(i/24)[bone], copy.node_positions(i/24)[bone]) for i in range(25)]
+        assert all(d < 1e-4 for d in errors), (bone, errors)
+        print('Reimport and delivery:', bone, 'max error (m):', max(errors))
+
+    saved = package_hashes(delivered)
+    failed = root / 'invalid'
+    error = srun(session, 'anim-deliver', failed, '--clips', 'Walk,Absent', *OPTIONS, error='INVALID_CLIPS')['error']
+    assert 'Absent' in error['message'] and not os.path.lexists(failed)
+    assert remove_curves(session, 'Walk.Body', '''fc.data_path === 'pose.bones["shin.L"].rotation_quaternion' ''') == 4
+    check = preflight(session, 'Walk')
+    assert 'Walk.Body' in check['error']['message'] and 'shin.L' in check['error']['message']
+    error = srun(session, 'anim-deliver', failed, '--clips', 'Walk', *OPTIONS, error='MISSING_ANIMATION_TRACK')['error']
+    assert error['message'] == check['error']['message'] and not os.path.lexists(failed)
+    assert script_query(session, bindings) == before and preflight(session, 'Walk') == check
+    srun(session, 'anim-deliver', delivered, *OPTIONS, error='OUTPUT_EXISTS')
+    assert package_hashes(delivered) == saved
 
 
 def run():
-    with TemporaryDirectory(prefix="bk-anim-del-") as home:
-        out_root = Path(tempfile.mkdtemp(prefix="bk-anim-out-"))
-        os.environ.update(BK_HOME=home, BAKU_GPU="0", PYTHONDONTWRITEBYTECODE="1")
-        try:
-            srun("anim_src", "session", "reset")
-            srun("anim_src", "run", str(FIXTURE))
-
-            # Add IK constraint on forearm.L with an unparented target (4C-style editable control),
-            # and a driver on a finger from GripControl (another editable control).
-            script_query("anim_src", r'''
-const rigObj = D.objects.get("SynthRig");
-const tgt = D.objects.new("HandIKTarget", null);
-tgt.location = [0.6, -0.35, 1.25];
-C.scene.collection.objects.link(tgt);
-const pb = rigObj.pose.bones.get("forearm.L");
-const ik = pb.constraints.new("IK");
-ik.name = "HandIK";
-ik.target = tgt;
-ik.chain_count = 2;
-const grip = D.objects.new("GripControl", null);
-grip["grip"] = 0.4;
-C.scene.collection.objects.link(grip);
-return true;
-''')
-            srun("anim_src", "rig", "grip_driver", '{"value":0.4,"fingers":["forearm.R","hand.R"],"axis":"Z","limits_deg":[0,60]}', error=None) if False else None
-
-            # Add a cloth panel on the scene to also exercise simulation baking on the copy.
-            script_query("anim_src", FLOOR + SHEET)
-            sim("anim_src", "setup", colliders=[dict(object="Floor")],
-                cloth=dict(object="Sheet", pin_vertices=[0, 29], quality=5, gravity_factor=1,
-                           sewing=dict(enabled=True, force_max=50), collision=dict(use_collision=True)),
-                wind=dict(strength=25, direction=[1, 0, 0], location=[-1, 0, 1]))
-
-            source_blend = Path(home).parent / ("src_persist_" + os.path.basename(home) + ".blend")
-            # Keep durable source outside BK_HOME (since BK_HOME is a temp dir, still inside home parent is fine, use out_root)
-            source_blend = out_root / "source.blend"
-            srun("anim_src", "session", "save", source_blend)
-            src_hash_before = sha256_file(source_blend)
-
-            # Record finger/IK baseline on a control probe:
-            def read_wrist_and_ik():
-                return script_query("anim_src", r'''
-const rigObj = D.objects.get("SynthRig");
-const pb = rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L");
-const cons = [];
-for (const b of rigObj.pose.bones) for (const c of b.constraints) cons.push([c.type, !!c.mute]);
-return { hand: Array.from(pb.tail), constraints: cons };
-''')
-            ctrl_before = read_wrist_and_ik()
-            unmuted_before = sum(1 for _, m in ctrl_before["constraints"] if not m)
-            assert unmuted_before >= 1, ctrl_before
-
-            out_dir = out_root / "delivered"
-            res = srun(
-                "anim_src", "anim-deliver", str(out_dir),
-                "--clips", "Walk", "--sequence-frames", "4", "--width", "128", "--height", "96", "--samples", "2",
-            )["data"]
-            assert res["published"] is True and Path(res["output"]).is_dir(), res
-
-            # 1. Source .blend SHA-256 unchanged, live session controls still unmuted and editable.
-            assert sha256_file(source_blend) == src_hash_before, "source .blend file was modified!"
-
-            # Reopen source .blend in a brand-new session and verify controls remain editable.
-            srun("anim_reopen", "session", "open", source_blend)
-            ctrl_after_reopen = read_wrist_and_ik.__wrapped__() if hasattr(read_wrist_and_ik, "__wrapped__") else script_query("anim_reopen", r'''
-const rigObj = D.objects.get("SynthRig");
-const cons = [];
-for (const b of rigObj.pose.bones) for (const c of b.constraints) cons.push([c.type, !!c.mute]);
-const pb = rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L");
-return { hand: Array.from(pb.tail), constraints: cons };
-''')
-            unmuted_after = sum(1 for _, m in ctrl_after_reopen["constraints"] if not m)
-            assert unmuted_after >= 1, ("constraints lost after reopening source", ctrl_after_reopen)
-
-            # Move IK target in reopened source session: wrist tail must move in response -> controls still editable!
-            wrist_before_move = ctrl_after_reopen["hand"]
-            wrist_after_move = script_query("anim_reopen", r'''
-const tgt = D.objects.get("HandIKTarget");
-tgt.location = [tgt.location[0] - 0.15, tgt.location[1] + 0.2, tgt.location[2] + 0.05];
-tgt.update_tag();
-C.scene.frame_set(C.scene.frame_current);
-C.view_layer.update();
-const rigObj = D.objects.get("SynthRig");
-const pb = rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L");
-return Array.from(pb.tail);
-''')
-            move_dist = math.dist(wrist_before_move, wrist_after_move)
-            assert move_dist > 0.05, f"IK control did not move wrist after reopening source: dist={move_dist}"
-
-            # 2. Manifest separates editable controls, baked motion and render-only effects.
-            manifest = json.loads((out_dir / "manifest.json").read_text())
-            assert manifest["schema"] == "bk.anim-delivery/1"
-            ctrl_kinds = {c["kind"] for c in manifest["editable_controls"]}
-            assert "ik_target" in ctrl_kinds and "gaze_target" in ctrl_kinds and "face_shape_key" in ctrl_kinds, ctrl_kinds
-            ctrl_names = {c["name"] for c in manifest["editable_controls"]}
-            assert "HandIKTarget" in ctrl_names and "GazeTarget" in ctrl_names
-            bm = manifest["baked_motion"]
-            assert bm["constraint_bake_applied"] is True
-            assert bm["simulation_baked"] is True
-            assert [c["name"] for c in bm["clips"]] == ["Walk"]
-            assert bm["clips"][0]["frames"] == 25
-            assert "render_engine" in manifest["render_only"] and manifest["render_only"]["render_engine"] == "CYCLES"
-            # Editable control names must not be listed as render-only lighting/cameras.
-            assert not (ctrl_names & set(manifest["render_only"]["lighting_and_cameras"]))
-
-            # 3. Rendered sequence files exist and manifest lists 4 frames.
-            assert len(manifest["sequence"]["frames"]) == 4
-            for f in manifest["sequence"]["frames"]:
-                assert (out_dir / f["path"]).is_file()
-
-            # 4. Exported GLB has named Walk animation and bk_delivery_manifest in extras, and reimports cleanly.
-            from glb_oracle import load_glb
-            doc, _ = load_glb(out_dir / "web" / "clips.glb")
-            assert [a["name"] for a in doc["animations"]] == ["Walk"], [a["name"] for a in doc["animations"]]
-            ex = doc["scenes"][0]["extras"]
-            assert ex["bk_delivery_manifest"]["baked_motion"]["constraint_bake_applied"] is True
-            assert len(ex["bk_delivery_manifest"]["editable_controls"]) >= len(manifest["editable_controls"])
-
-            srun("anim_imp", "session", "reset")
-            srun("anim_imp", "import", out_dir / "web" / "clips.glb")
-            # Check imported rig has baked constraints disabled (no active IK constraints on baked action)
-            # Note: GLB does not export constraints anyway; verify sampled pose at frame 13 is non-rest and finite.
-            frame13_tail = script_query("anim_imp", r'''
-C.scene.frame_set(13);
-const rigObj = C.scene.objects.find(o => o.type === "ARMATURE");
-return Array.from(rigObj.evaluated_get(C.evaluated_depsgraph_get()).pose.bones.get("hand.L").tail);
-''')
-            assert all(math.isfinite(v) for v in frame13_tail)
-
-            # 5. Baked copy .blend saved inside package replays baked cloth identically after reopening.
-            bake_copy = out_dir / "baked" / "source.blend"
-            assert bake_copy.is_file()
-            replay_saved = json.loads((out_dir / "simulation-replay.json").read_text())
-            assert len(replay_saved) == 1 and len(replay_saved[0]["frames"]) == 25
-            srun("anim_baked", "session", "open", bake_copy)
-            # Reopen copy's baked cloth frame 25 and compare to saved simulation-replay.json frame 25 vertices.
-            err = script_query("anim_baked", r'''
-C.scene.frame_set(25);
-const ob = D.objects.get("Sheet");
-const ev = ob.evaluated_get(C.evaluated_depsgraph_get());
-const m = ev.to_mesh();
-const mw = ev.matrix_world;
-const vs = [];
-for (let i = 0; i < m.vertices.length; i++) {
-  const c = m.vertices[i].co;
-  vs.push([mw[0][0]*c[0]+mw[0][1]*c[1]+mw[0][2]*c[2]+mw[0][3], mw[1][0]*c[0]+mw[1][1]*c[1]+mw[1][2]*c[2]+mw[1][3], mw[2][0]*c[0]+mw[2][1]*c[1]+mw[2][2]*c[2]+mw[2][3]]);
-}
-ev.to_mesh_clear();
-return vs;
-''')
-            # Pass the recorded vertices into a check via parameters-free comparison in Python:
-            recorded = replay_saved[0]["frames"][-1]["vertices"]
-            # Read coordinates back via fs? Simpler: compare using round-trip in script with params through bk script --params.
-            import subprocess
-            proc = subprocess.run(
-                [os.environ.get("BK", "bk"), "--json", "--session", "anim_baked", "script", "-", "--params", json.dumps({"ref": recorded})],
-                input=r'''
-C.scene.frame_set(25);
-const ob = D.objects.get("Sheet");
-const ev = ob.evaluated_get(C.evaluated_depsgraph_get());
-const m = ev.to_mesh();
-const mw = ev.matrix_world;
-let maxD = 0;
-for (let i = 0; i < m.vertices.length; i++) {
-  const c = m.vertices[i].co;
-  const p = [mw[0][0]*c[0]+mw[0][1]*c[1]+mw[0][2]*c[2]+mw[0][3], mw[1][0]*c[0]+mw[1][1]*c[1]+mw[1][2]*c[2]+mw[1][3], mw[2][0]*c[0]+mw[2][1]*c[1]+mw[2][2]*c[2]+mw[2][3]];
-  const r = params.ref[i];
-  maxD = Math.max(maxD, Math.hypot(p[0]-r[0], p[1]-r[1], p[2]-r[2]));
-}
-ev.to_mesh_clear();
-return maxD;
-''',
-                text=True, capture_output=True, env=os.environ,
-            )
-            bres = json.loads(proc.stdout)
-            assert bres["ok"], bres
-            max_sim_err = bres["data"]["result"]
-            assert max_sim_err < 1e-5, f"baked cloth replay after reopen differs: {max_sim_err}"
-
-            # 6. Negative cases: existing destination refused; missing bone action refuses without publishing.
-            srun("anim_neg", "session", "reset")
-            srun("anim_neg", "run", str(FIXTURE))
-            srun("anim_neg", "anim-deliver", str(out_dir), error="OUTPUT_EXISTS")
-            assert (out_dir / "manifest.json").is_file(), "existing package was clobbered by failed run"
-
-            srun("anim_neg", "script", "-", script='D.actions.remove(D.actions.get("Walk.Body")); return true;')
-            missing_out = out_root / "should_not_exist"
-            body, rc = None, None
-            import subprocess as sp
-            p = sp.run([os.environ.get("BK", "bk"), "--json", "--session", "anim_neg", "anim-deliver", str(missing_out)], capture_output=True, text=True)
-            body = json.loads(p.stdout)
-            rc = p.returncode
-            assert rc != 0 and body["error"]["code"] in ("MISSING_ANIMATION_TRACK", "ANIM_DELIVERY_FAILED"), body
-            assert not missing_out.exists(), "failed animation delivery published an output directory"
-
-            for sess in ("anim_src", "anim_reopen", "anim_imp", "anim_baked", "anim_neg"):
-                try:
-                    srun(sess, "session", "close")
-                except Exception:
-                    pass
-            print("anim delivery tests passed (IK/still editable after reopen, source hash unchanged, sim replay err=%.2e)" % max_sim_err)
-        finally:
-            shutil.rmtree(out_root, ignore_errors=True)
+    with TemporaryDirectory() as home, TemporaryDirectory() as output:
+        os.environ.update(BK_HOME=home, BAKU_GPU='0')
+        root = Path(output)
+        package = root / 'delivered'
+        with scene('anim_src') as session:
+            wrist = check_source(session, root, package)
+        check_package(package, wrist)
+        with scene('anim_imp') as session:
+            check_import(session, root, package)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     run()

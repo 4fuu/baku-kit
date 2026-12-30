@@ -13,7 +13,9 @@ bk anim-deliver walk-package --clips Walk --sequence-frames 4
 jq '{clock, clips: [.baked_motion.clips[].name], frames: [.sequence.frames[].frame]}' walk-package/manifest.json
 ```
 
-For a single-armature character, omit `--clips` for all registered clips or pass a comma-separated list. The command filters in **scene order**. No matches gives `INVALID_CLIPS`; a partial match can succeed, so compare the published names against the request. The first selected clip sets the clock for the preview sequence and simulation bake. For [mechanical motion](modeling.md#mechanical-motion), omit `--clips`: there is one `Motion` animation. A scene without either registry fails with `ANIM_DELIVERY_NO_CLIPS`.
+For a single-armature character, omit `--clips` for all registered clips or pass a comma-separated list. The command filters in **scene order**. The first selected clip sets the clock for the preview sequence and simulation bake. For [mechanical motion](modeling.md#mechanical-motion), omit `--clips`: there is one `Motion` animation. A scene without either registry fails with `ANIM_DELIVERY_NO_CLIPS`.
+
+Every requested name must exist. For example, `--clips Walk,Absent` fails with `INVALID_CLIPS` even if `Walk` exists. Before baking, the command checks the selected clips' actions, bindings and declared tracks. If it reports `MISSING_ANIMATION_TRACK`, restore the named action, binding or curve in the source and retry. The baked scene keeps the selected `bk_clips` entries, including `source_tracks` and `expected_tracks` when present.
 
 `--sequence-frames` selects 2–16 evenly spaced samples including endpoints (default 4). Choose no more samples than clip frames to avoid duplicate rounded frame numbers. `--width` and `--height` each accept 32–1024 pixels (default 192 × 144), `--samples` accepts 1–64 (default 2). CPU Cycles uses an external view; a scene camera is unnecessary. The example produces frames 1, 9, 17 and 25.
 
@@ -23,7 +25,7 @@ Read `manifest.json` (`bk.anim-delivery/1`) alongside the files:
 - `baked_motion` lists the clips, `baked/source.blend` and `web/clips.glb`. The [GLB checks](phase4-contracts.md#character-glb-exchange) run before publication. When physics is present, `simulation-replay.json` records world vertices by object and frame. GLB tracks do not encode that point cache.
 - `render_only` describes preview settings and excluded cameras and lights. `sequence.frames` lists PNG paths, frame numbers and seconds. The command checks image dimensions and rejects uniform frames. This is a preview sequence, not a video or a render of every clip.
 
-The copy bakes supported simulations directly. It does not update `bk_sim_manifest` on the source or certify the copy with `bk sim verify`. To use `bk render` or `bk deliver` on a scene, follow the [simulation gate](#simulation-cache-gate-on-delivery) below. The [animation delivery test](../tests/anim_delivery.py) checks source file preservation, IK after reopening, cloth replay, missing actions and existing-output protection.
+`bk anim-deliver` checks the source simulation before changing the clip clock. If it reports `STALE_SIMULATION_CACHE`, run `bk sim bake` on the source and retry. An unbaked source is allowed: the command bakes supported simulations only on the copy, saves it and reopens it for `bk sim verify` before recording replay or rendering. The source remains unchanged. For `bk render` and `bk deliver`, follow the [simulation gate](#simulation-cache-gate-on-delivery) below.
 
 ## Usage
 
