@@ -106,6 +106,10 @@ def drop(session, root):
         loc = script_query(session, 'C.scene.frame_set(24); return Array.from(D.objects.get("Box").location);')
         assert sim(session, 'verify')['valid'], loc
         print('frame 24 rigid base location:', loc)
+        script_query(session, 'D.objects.get("Floor").location[2] += .3; return true;')
+        issue, = sim(session, 'verify')['issues']
+        assert issue['code'] == STALE and issue['cached_fingerprint'] != issue['expected_fingerprint']
+        assert sim(session, 'gate', purpose='delivery')['blocked']
     else:
         zs = [[p[2] for p in f['vertices']] for f in frames]
         compression = .4 - min(max(z)-min(z) for z in zs)

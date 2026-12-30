@@ -210,7 +210,7 @@ function setup() {
   C.view_layer.update();
   const {simulations,world} = inventory();
   for (const pc of [...simulations.filter(s => s.m).map(s => s.pc), world?.point_cache])
-    if (pc) assign(pc, {frame_start,frame_end}, "frame_start frame_end");
+    if (pc) assign(pc, {frame_start,frame_end,use_disk_cache:false}, "frame_start frame_end use_disk_cache");
 }
 
 function digest(input) {
@@ -248,9 +248,14 @@ function parameters({o,m,kind}) {
 }
 
 function cacheStatus(pc) {
-  // Reading PointCache.info dirties Baku's soft-body snapshot even under rollback.
+  // Only read native info on isolated copies: it dirties soft-body snapshots.
   return {is_baked:!!pc?.is_baked, is_outdated:!!pc?.is_outdated,
-    info:pc ? `Frames ${pc.frame_start}..${pc.frame_end}, step ${pc.frame_step}, ${pc.use_disk_cache ? "disk" : "memory"}` : "Missing cache"};
+    info:!pc ? "Missing cache" : action === "inspect" || action === "replay" ? pc.info : `Frames ${pc.frame_start}..${pc.frame_end}`};
+}
+
+function nativeStale(kind, outdated) {
+  // Bullet sets this flag on ordinary frame evaluation in Baku 0.7.5.
+  return kind !== "RIGIDBODY" && outdated;
 }
 
 function inputs(inv) {
@@ -292,7 +297,7 @@ function verify(data, saved) {
     const cached_fingerprint = entry?.fingerprint ?? null;
     const reasons = [];
     if (baked && (cached_fingerprint !== fingerprint || entry.kind !== kind)) reasons.push("input fingerprint changed");
-    if (baked && is_outdated) reasons.push("native cache outdated");
+    if (baked && nativeStale(kind,is_outdated)) reasons.push("native cache outdated");
     const code = reasons.length ? stale : unbaked;
     if (!baked) reasons.push("missing bake manifest entry");
     if (!is_baked) reasons.push("native cache not baked");
@@ -348,6 +353,7 @@ try {
     check(names === undefined || (Array.isArray(names) && names.length && names.every(n => simulations.some(s => s.o.name === n))), "Unknown simulation selection", "SIM_OBJECT_NOT_FOUND");
     selected = simulations.filter(s => !names || names.includes(s.o.name));
     check(selected.length && selected.every(s => s.pc), "No matching simulation caches", "NO_SIMULATION");
+    if (action !== "replay") check(selected.every(s => !s.pc.use_disk_cache), "Use sim setup to configure embedded caches before baking");
     check(scene.frame_end > scene.frame_start, "Invalid scene range", "INVALID_FRAME_RANGE");
     if ("frames" in params) check(Array.isArray(params.frames) && params.frames.length && params.frames.every(f => Number.isInteger(f) && f >= scene.frame_start && f <= scene.frame_end), "Invalid replay frames", "INVALID_FRAME_RANGE");
   } else {
@@ -378,7 +384,7 @@ if (action === "bake" || action === "bake_all") {
   const data = inputs(inventory());
   const entries = data.simulations.filter(s => (s.kind === "RIGIDBODY" && kinds.has(s.kind)) || selected.some(t => t.o.name === s.object));
   for (const s of entries) {
-    if (!s.is_baked || s.is_outdated) throw new Error(`Invalid bake for ${s.object}`);
+    if (!s.is_baked || nativeStale(s.kind,s.is_outdated)) throw new Error(`Invalid bake for ${s.object}`);
     Object.defineProperty(saved,s.object,{enumerable:true,configurable:true,value:{kind:s.kind,fingerprint:s.fingerprint,baked:true,
       ...pick(data.clock,"frame_start frame_end fps"),solver:s.kind === "RIGIDBODY" ? "BULLET" : "BLENDER"}});
   }
