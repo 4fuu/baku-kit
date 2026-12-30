@@ -119,8 +119,10 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ### 4B: Synchronized clip review
 
-- [ ] Compare the same door opening over two seconds at 24 fps and four seconds at 30 fps. Pause, scrub and step both clips together. Default to elapsed time: at one second the clips should be 50% and 25% complete. Switch to normalized progress: at 50% the clips should show one and two seconds respectively.
-- [ ] Produce side-by-side video, pose sheets and trajectories for matching parts or joints. Check that the handle follows an arc while the hinge stays fixed.
+- [x] Compare the same door opening over two seconds at 24 fps and four seconds at 30 fps. Pause, scrub and step both clips together. Default to elapsed time: at one second the clips should be 50% and 25% complete. Switch to normalized progress: at 50% the clips should show one and two seconds respectively.
+- [x] Produce side-by-side video, pose sheets and trajectories for matching parts or joints. Check that the handle follows an arc while the hinge stays fixed.
+
+**Verified on Linux x64 with Baku 0.7.5 and Chromium:** The [paired cabinet exports](tests/clips.py) reached frames 25 and 31 at one second, then frames 25 and 61 at 50% normalized progress in the [viewer](docs/review.md#compare-two-motion-clips). The [report test](tests/report.py) checked both [videos, pose sheets and trajectories](docs/clip-report.md) at 30 fps. Across 121 samples per mode, the handle traced a 95° arc of radius 0.55288 m with no measured hinge drift.
 
 ### 4C: Skeletons and controls
 
