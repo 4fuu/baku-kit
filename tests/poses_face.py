@@ -280,6 +280,105 @@ def read_eye(session, frames):
     return script_query(session, EYE_SCRIPT.replace("__FRAMES__", json.dumps(frames)))
 
 
+ORIGINAL_CURVES_SCRIPT = r"""
+const spec = __SPEC__;
+const out = {};
+for (const name of Object.keys(spec)) {
+  const act = D.actions.get(name);
+  if (!act) { out[name] = null; continue; }
+  let total = 0;
+  let eyeX = null;
+  let eyeKeyCount = null;
+  for (let li = 0; li < act.layers.length; li++) {
+    const strips = act.layers[li].strips;
+    for (let si = 0; si < strips.length; si++) {
+      const bags = strips[si].channelbags;
+      for (let bi = 0; bi < bags.length; bi++) {
+        const fcs = bags[bi].fcurves;
+        for (let ci = 0; ci < fcs.length; ci++) {
+          total++;
+          const fc = fcs[ci];
+          if (fc.data_path === 'pose.bones["eye.L"].rotation_euler' && fc.array_index === 0) {
+            eyeX = [];
+            for (let k = 0; k < spec[name].length; k++) eyeX.push(fc.evaluate(spec[name][k]));
+            eyeKeyCount = fc.keyframe_points.length;
+          }
+        }
+      }
+    }
+  }
+  out[name] = { total_curves: total, face_eye_x: eyeX, eye_key_count: eyeKeyCount };
+}
+return out;
+"""
+
+SWITCH_CLIP_SCRIPT = r"""
+const scene = C.scene;
+const clipName = __CLIP__;
+const clips = JSON.parse(scene["bk_clips"]);
+let clip = null;
+for (let i = 0; i < clips.length; i++) if (clips[i].name === clipName) clip = clips[i];
+if (!clip) throw new Error("unknown clip " + clipName);
+const rig = D.objects.get("SynthRig");
+const kd = D.objects.get("SynthBody").data.shape_keys;
+const gaze = D.objects.get("GazeTarget");
+const owners = [rig, kd, gaze];
+for (const owner of owners) {
+  if (!owner.animation_data) continue;
+  owner.animation_data.action = null;
+  for (const tr of owner.animation_data.nla_tracks) tr.mute = true;
+}
+function bind(owner, actionName) {
+  if (!actionName) return;
+  const act = D.actions.get(actionName);
+  if (!act) throw new Error("missing action " + actionName);
+  if (!owner.animation_data) owner.animation_data_create();
+  owner.animation_data.action = act;
+  if (act.slots && act.slots.length > 0) owner.animation_data.action_slot = act.slots[0];
+}
+bind(rig, clip.bone_action);
+bind(kd, clip.face_action);
+for (const aux of (clip.aux_actions || [])) {
+  const ob = D.objects.get(aux.object);
+  if (ob) bind(ob, aux.action);
+}
+scene["bk_active_clip"] = clip.name;
+scene["bk_frames"] = clip.frames;
+scene["bk_fps"] = clip.fps;
+scene["bk_clip_kind"] = "character";
+scene.render.fps = clip.fps;
+scene.render.fps_base = 1;
+scene.frame_start = 1;
+scene.frame_end = clip.frames;
+scene.frame_step = 1;
+scene.frame_set(1);
+C.view_layer.update();
+return true;
+"""
+
+
+def read_action_eye_curves(session, spec):
+    return script_query(session, ORIGINAL_CURVES_SCRIPT.replace("__SPEC__", json.dumps(spec)))
+
+
+def assert_action_curves_preserved(expected, actual):
+    assert set(expected) == set(actual)
+    for name in expected:
+        exp = expected[name]
+        got = actual[name]
+        assert exp is not None and got is not None, name
+        assert got["total_curves"] == exp["total_curves"], (name, got["total_curves"], exp["total_curves"])
+        assert got["eye_key_count"] == exp["eye_key_count"], (name, got["eye_key_count"], exp["eye_key_count"])
+        assert exp["face_eye_x"] is not None and got["face_eye_x"] is not None, name
+        assert len(got["face_eye_x"]) == len(exp["face_eye_x"]), name
+        for a, b in zip(exp["face_eye_x"], got["face_eye_x"]):
+            assert abs(a - b) < 1e-6, (name, a, b)
+
+
+def switch_clip(session, name):
+    return script_query(session, SWITCH_CLIP_SCRIPT.replace("__CLIP__", json.dumps(name)))
+
+
 def angle_rad(a, b):
     dot = max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
     return math.acos(dot)
@@ -967,11 +1066,14 @@ return true;
         for bone in body_before_expr["1"]
     )
     assert body_spread > 0.05, body_spread
+    preserved_before = read_action_eye_curves(session, {"Walk.Body": frames})
 
     re = result_of(srun(session, "pose", "reset_expression"))
     assert re["ok"] is True
-    assert re["scrubbed_face_bone_curves"] >= 3
-    assert any(a["action"] == "Walk.Body" and a["removed"] >= 3 for a in re["scrubbed_actions"])
+    assert re["face_bone_curves_present"] is True
+    assert re["rig_action_before"] == "Walk.Body"
+    assert re["rig_action_after"] == "Walk.Body.NoFace"
+    assert re["face_bone_action"] == "Walk.Body.NoFace"
     after_expr = read_eye(session, frames)
     for f in frames:
         rot = after_expr[str(f)]["eye"]["eye.L"]["rot"]
@@ -986,10 +1088,13 @@ return true;
     body_after_expr = read_body(session, frames)["frames"]
     assert max_body_delta(body_before_expr, body_after_expr) < 1e-4
     acts_after_expr = result_of(srun(session, "keyframe", "inspect"))["actions"]
-    assert acts_after_expr["Walk.Body"]["curve_count"] == 36
-    assert acts_after_expr["Walk.Body.FaceOnly"]["curve_count"] == 0
+    assert acts_after_expr["Walk.Body"]["curve_count"] == 39
+    assert acts_after_expr["Walk.Body.NoFace"]["curve_count"] == 36
+    assert acts_after_expr["Walk.Body.NoFace"]["use_fake_user"] is True
+    assert acts_after_expr["Walk.Body.FaceOnly"]["curve_count"] == 3
+    assert_action_curves_preserved(preserved_before, read_action_eye_curves(session, {"Walk.Body": frames}))
     pose_after_expr = result_of(srun(session, "pose", "inspect"))
-    assert pose_after_expr["rig_action"]["name"] == "Walk.Body"
+    assert pose_after_expr["rig_action"]["name"] == "Walk.Body.NoFace"
 
     # Save/reopen after reset_expression: eyes stay rest and body animation remains.
     expr_blend = root / "eye_reset_expression.blend"
@@ -997,7 +1102,7 @@ return true;
     srun(session, "session", "close")
     srun(session, "session", "open", str(expr_blend))
     reopen_pose = result_of(srun(session, "pose", "inspect"))
-    assert reopen_pose["rig_action"]["name"] == "Walk.Body"
+    assert reopen_pose["rig_action"]["name"] == "Walk.Body.NoFace"
     reopen_expr = read_eye(session, frames)
     for f in frames:
         rot = reopen_expr[str(f)]["eye"]["eye.L"]["rot"]
@@ -1012,8 +1117,130 @@ return true;
     reopen_body = read_body(session, frames)["frames"]
     assert max_body_delta(body_before_expr, reopen_body) < 1e-4
     reopen_acts = result_of(srun(session, "keyframe", "inspect"))["actions"]
-    assert reopen_acts["Walk.Body"]["curve_count"] == 36
-    assert reopen_acts["Walk.Body.FaceOnly"]["curve_count"] == 0
+    assert reopen_acts["Walk.Body"]["curve_count"] == 39
+    assert reopen_acts["Walk.Body.NoFace"]["curve_count"] == 36
+    assert reopen_acts["Walk.Body.FaceOnly"]["curve_count"] == 3
+    assert_action_curves_preserved(preserved_before, read_action_eye_curves(session, {"Walk.Body": frames}))
+    srun(session, "session", "close")
+
+
+def check_two_clip_eye_isolation(root):
+    session = "eyebone_wave"
+    srun(session, "session", "reset")
+    srun(session, "run", str(FIXTURE))
+    script_query(
+        session,
+        r"""
+const rig = D.objects.get("SynthRig");
+for (const bn of ["eye.L", "eye.R"]) {
+  const pb = rig.pose.bones.get(bn);
+  for (const c of pb.constraints) c.influence = 0;
+}
+C.view_layer.update();
+return true;
+""",
+    )
+    walk_frames = [1, 7, 13, 19, 25]
+    wave_frames = [1, 5, 9, 13, 17]
+    walk_expected = {f: linear_value([[1, 0.1], [25, 0.6]], f) for f in walk_frames}
+    wave_expected = {f: linear_value([[1, -0.34], [17, 0.21]], f) for f in wave_frames}
+    walk_payload = {
+        "clip": "Walk",
+        "gaze": {"bone": "eye.L", "keys": [[1, [0.1, 0, 0]], [25, [0.6, 0, 0]]]},
+    }
+    wave_payload = {
+        "clip": "Wave",
+        "gaze": {"bone": "eye.L", "keys": [[1, [-0.34, 0, 0]], [17, [0.21, 0, 0]]]},
+    }
+    gmw = result_of(srun(session, "keyframe", "gaze_mouth", json.dumps(walk_payload)))
+    assert gmw["ok"] is True and gmw["gaze_action"] == "Walk.Body"
+    gmv = result_of(srun(session, "keyframe", "gaze_mouth", json.dumps(wave_payload)))
+    assert gmv["ok"] is True and gmv["gaze_action"] == "Wave.Body" and gmv["activated"] is False
+
+    active_eye = read_eye(session, walk_frames)
+    for f, val in walk_expected.items():
+        assert abs(active_eye[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4
+    orig_before = read_action_eye_curves(session, {"Walk.Body": walk_frames, "Wave.Body": wave_frames})
+    assert orig_before["Walk.Body"]["total_curves"] == 39
+    assert orig_before["Wave.Body"]["total_curves"] == 12
+    for f, val in zip(walk_frames, orig_before["Walk.Body"]["face_eye_x"]):
+        assert abs(val - walk_expected[f]) < 1e-4
+    for f, val in zip(wave_frames, orig_before["Wave.Body"]["face_eye_x"]):
+        assert abs(val - wave_expected[f]) < 1e-4
+
+    body_before_expr = read_body(session, walk_frames)["frames"]
+    body_spread = max(
+        math.dist(body_before_expr["1"][bone]["head"], body_before_expr["13"][bone]["head"])
+        for bone in body_before_expr["1"]
+    )
+    assert body_spread > 0.05, body_spread
+
+    re = result_of(srun(session, "pose", "reset_expression"))
+    assert re["ok"] is True
+    assert re["face_bone_curves_present"] is True
+    assert re["rig_action_before"] == "Walk.Body"
+    assert re["rig_action_after"] == "Walk.Body.NoFace"
+    assert re["face_bone_action"] == "Walk.Body.NoFace"
+    after_expr = read_eye(session, walk_frames)
+    for f in walk_frames:
+        rot = after_expr[str(f)]["eye"]["eye.L"]["rot"]
+        assert all(abs(v) < 1e-5 for v in rot), (f, rot)
+    z_values = [after_expr[str(f)]["eye"]["eye.L"]["dir"][2] for f in walk_frames]
+    assert max(z_values) - min(z_values) < 1e-3, z_values
+    max_angle = max(
+        angle_rad(after_expr["1"]["eye"]["eye.L"]["dir"], after_expr[str(f)]["eye"]["eye.L"]["dir"])
+        for f in walk_frames
+    )
+    assert max_angle < 0.05, max_angle
+    body_after_expr = read_body(session, walk_frames)["frames"]
+    assert max_body_delta(body_before_expr, body_after_expr) < 1e-4
+    # Non-destructive: both clip Actions keep every curve and original eye samples.
+    orig_after = read_action_eye_curves(session, {"Walk.Body": walk_frames, "Wave.Body": wave_frames})
+    assert_action_curves_preserved(orig_before, orig_after)
+    acts_after = result_of(srun(session, "keyframe", "inspect"))["actions"]
+    assert acts_after["Walk.Body"]["curve_count"] == 39
+    assert acts_after["Wave.Body"]["curve_count"] == 12
+    assert acts_after["Walk.Body.NoFace"]["curve_count"] == 36
+    assert acts_after["Walk.Body.NoFace"]["use_fake_user"] is True
+    pose_after_expr = result_of(srun(session, "pose", "inspect"))
+    assert pose_after_expr["rig_action"]["name"] == "Walk.Body.NoFace"
+
+    # Save/reopen: active filtered copy persists, original clip actions survive intact.
+    two_blend = root / "two_clip_eye.blend"
+    srun(session, "session", "save", str(two_blend))
+    srun(session, "session", "close")
+    srun(session, "session", "open", str(two_blend))
+    pose_reopen = result_of(srun(session, "pose", "inspect"))
+    assert pose_reopen["rig_action"]["name"] == "Walk.Body.NoFace"
+    reopen_walk = read_eye(session, walk_frames)
+    for f in walk_frames:
+        rot = reopen_walk[str(f)]["eye"]["eye.L"]["rot"]
+        assert all(abs(v) < 1e-5 for v in rot), (f, rot)
+    reopen_body = read_body(session, walk_frames)["frames"]
+    assert max_body_delta(body_before_expr, reopen_body) < 1e-4
+    reopen_orig = read_action_eye_curves(session, {"Walk.Body": walk_frames, "Wave.Body": wave_frames})
+    assert_action_curves_preserved(orig_before, reopen_orig)
+    reopen_acts = result_of(srun(session, "keyframe", "inspect"))["actions"]
+    assert reopen_acts["Walk.Body"]["curve_count"] == 39
+    assert reopen_acts["Wave.Body"]["curve_count"] == 12
+
+    # Rebind Wave after reopen: its full eye animation must play (-0.34 -> 0.21).
+    switch_clip(session, "Wave")
+    wave_eye = read_eye(session, wave_frames)
+    for f, val in wave_expected.items():
+        assert abs(wave_eye[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4, (
+            f, wave_eye[str(f)]["eye"]["eye.L"]["rot"], val
+        )
+    assert abs(wave_eye["1"]["eye"]["eye.L"]["rot"][0] - (-0.34)) < 1e-4
+    assert abs(wave_eye["17"]["eye"]["eye.L"]["rot"][0] - 0.21) < 1e-4
+    wave_span = abs(angle_rad(wave_eye["1"]["eye"]["eye.L"]["dir"], wave_eye["17"]["eye"]["eye.L"]["dir"]) - 0.55)
+    assert wave_span < 1e-3, wave_span
+
+    # Rebinding the original Walk clip also restores its preserved eye animation.
+    switch_clip(session, "Walk")
+    walk_eye = read_eye(session, walk_frames)
+    for f, val in walk_expected.items():
+        assert abs(walk_eye[str(f)]["eye"]["eye.L"]["rot"][0] - val) < 1e-4
     srun(session, "session", "close")
 
 
@@ -1074,6 +1301,7 @@ def workflow(root):
     check_facial_blend_and_keyframes(root)
     check_reset_isolation(root)
     check_face_bone_gaze_isolation(root)
+    check_two_clip_eye_isolation(root)
     check_negative_inputs(root)
 
 
@@ -1083,7 +1311,7 @@ if __name__ == "__main__":
         try:
             workflow(Path(home))
         finally:
-            for sess in ("pose_main", "pose_fresh", "face_main", "iso_main", "eyebone_main", "neg_main"):
+            for sess in ("pose_main", "pose_fresh", "face_main", "iso_main", "eyebone_main", "eyebone_wave", "neg_main"):
                 try:
                     subprocess.run(
                         [os.getenv("BK", "bk"), "--json", "--session", sess, "session", "close"],

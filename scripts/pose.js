@@ -136,8 +136,8 @@ function curveBoneName(fc) {
 
 function classifyActionCurves(act, faceSet) {
   const faceEntries = [];
-  let otherCount = 0;
-  if (!act) return { faceEntries: faceEntries, faceCount: 0, otherCount: 0 };
+  const otherCurves = [];
+  if (!act) return { faceEntries: faceEntries, faceCount: 0, otherCurves: otherCurves, otherCount: 0 };
   const bags = actionBags(act);
   for (let bi = 0; bi < bags.length; bi++) {
     const fcs = bags[bi].fcurves;
@@ -147,17 +147,22 @@ function classifyActionCurves(act, faceSet) {
       if (bone !== null && faceSet.has(bone)) {
         faceEntries.push({ bag: bags[bi], fc: fc });
       } else {
-        otherCount++;
+        otherCurves.push(fc);
       }
     }
   }
-  return { faceEntries: faceEntries, faceCount: faceEntries.length, otherCount: otherCount };
+  return {
+    faceEntries: faceEntries,
+    faceCount: faceEntries.length,
+    otherCurves: otherCurves,
+    otherCount: otherCurves.length,
+  };
 }
 
-function copyFaceCurvesToNewAction(rigObj, originalAction, faceEntries) {
+function copyActionCurvesToNewAction(rigObj, originalAction, curveObjects, suffix) {
   const saved = [];
-  for (let i = 0; i < faceEntries.length; i++) {
-    const fc = faceEntries[i].fc;
+  for (let i = 0; i < curveObjects.length; i++) {
+    const fc = curveObjects[i];
     const pts = [];
     for (let j = 0; j < fc.keyframe_points.length; j++) {
       const kp = fc.keyframe_points[j];
@@ -181,7 +186,7 @@ function copyFaceCurvesToNewAction(rigObj, originalAction, faceEntries) {
     }
     saved.push({ path: fc.data_path, index: fc.array_index, pts: pts });
   }
-  const name = uniqueActionName(originalAction.name + ".FaceOnly");
+  const name = uniqueActionName(originalAction.name + suffix);
   const newAct = D.actions.new(name);
   newAct.use_fake_user = true;
   originalAction.use_fake_user = true;
@@ -213,56 +218,10 @@ function copyFaceCurvesToNewAction(rigObj, originalAction, faceEntries) {
   return newAct;
 }
 
-function scrubFaceBoneCurves(rigObj, faceSet) {
-  const result = { removed: 0, actions: [] };
-  if (!rigObj || !rigObj.animation_data) return result;
-  const ad = rigObj.animation_data;
-  const actions = [];
-  const seen = new Set();
-  function addAction(act) {
-    if (act && !seen.has(act.name)) {
-      seen.add(act.name);
-      actions.push(act);
-    }
-  }
-  addAction(ad.action);
-  for (const tr of ad.nla_tracks) {
-    for (const st of tr.strips) addAction(st.action);
-  }
-  for (const act of D.actions) {
-    if (!act || !act.name || act.name.indexOf(".FaceOnly") < 0) continue;
-    if (!act.slots) continue;
-    let ownedByRig = false;
-    for (let si = 0; si < act.slots.length; si++) {
-      const sl = act.slots[si];
-      if (!sl) continue;
-      if (sl.identifier === "OB" + rigObj.name || sl.name === rigObj.name) ownedByRig = true;
-    }
-    if (ownedByRig) addAction(act);
-  }
-  for (let ai = 0; ai < actions.length; ai++) {
-    const act = actions[ai];
-    let removedHere = 0;
-    const bags = actionBags(act);
-    for (let bi = 0; bi < bags.length; bi++) {
-      const bag = bags[bi];
-      const toRemove = [];
-      for (let ci = 0; ci < bag.fcurves.length; ci++) {
-        const fc = bag.fcurves[ci];
-        const bone = curveBoneName(fc);
-        if (bone !== null && faceSet.has(bone)) toRemove.push(fc);
-      }
-      for (let ri = 0; ri < toRemove.length; ri++) {
-        bag.fcurves.remove(toRemove[ri]);
-        removedHere++;
-      }
-    }
-    if (removedHere > 0) {
-      result.removed += removedHere;
-      result.actions.push({ action: act.name, removed: removedHere });
-    }
-  }
-  return result;
+function copyFaceCurvesToNewAction(rigObj, originalAction, faceEntries) {
+  const fcs = [];
+  for (let i = 0; i < faceEntries.length; i++) fcs.push(faceEntries[i].fc);
+  return copyActionCurvesToNewAction(rigObj, originalAction, fcs, ".FaceOnly");
 }
 
 function sceneRigs(scene) {
@@ -963,9 +922,30 @@ function resetExpression(scene) {
     resetGaze = true;
   }
   const resetFaceBones = [];
-  let scrubbedFaceCurves = { removed: 0, actions: [] };
+  let faceBoneCurvesPresent = false;
+  let isolatedFaceAction = null;
+  let rigActionBefore = null;
+  let rigActionAfter = null;
   if (rigObj) {
-    scrubbedFaceCurves = scrubFaceBoneCurves(rigObj, faceBoneSet(scene, rigObj));
+    if (rigObj.animation_data && rigObj.animation_data.action) {
+      const ad = rigObj.animation_data;
+      rigActionBefore = ad.action.name;
+      const cls = classifyActionCurves(ad.action, faceBoneSet(scene, rigObj));
+      if (cls.faceCount > 0) {
+        faceBoneCurvesPresent = true;
+        const original = ad.action;
+        original.use_fake_user = true;
+        if (cls.otherCount > 0) {
+          const bodyAct = copyActionCurvesToNewAction(rigObj, original, cls.otherCurves, ".NoFace");
+          ad.action = bodyAct;
+          if (bodyAct.slots && bodyAct.slots.length > 0) ad.action_slot = bodyAct.slots[0];
+          isolatedFaceAction = bodyAct.name;
+        } else {
+          ad.action = null;
+          isolatedFaceAction = null;
+        }
+      }
+    }
     for (const name of faceNames) {
       const pb = rigObj.pose.bones.get(name);
       if (!pb) continue;
@@ -976,8 +956,16 @@ function resetExpression(scene) {
       pb.scale = [1, 1, 1];
       resetFaceBones.push(name);
     }
+    if (rigObj.animation_data) {
+      rigActionAfter = rigObj.animation_data.action ? rigObj.animation_data.action.name : null;
+    }
   }
-  C.view_layer.update();
+  if (faceBoneCurvesPresent) {
+    scene.frame_set(scene.frame_current);
+    C.view_layer.update();
+  } else {
+    C.view_layer.update();
+  }
   return {
     ok: true,
     changed: true,
@@ -986,8 +974,10 @@ function resetExpression(scene) {
     reset_gaze: resetGaze,
     gaze_neutral: gazeNeutral,
     reset_face_bones: resetFaceBones,
-    scrubbed_face_bone_curves: scrubbedFaceCurves.removed,
-    scrubbed_actions: scrubbedFaceCurves.actions,
+    face_bone_curves_present: faceBoneCurvesPresent,
+    face_bone_action: isolatedFaceAction,
+    rig_action_before: rigActionBefore,
+    rig_action_after: rigActionAfter,
     value: resetValue,
   };
 }
