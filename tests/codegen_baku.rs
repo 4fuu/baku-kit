@@ -592,6 +592,150 @@ return {
 }
 
 #[test]
+fn real_baku_rig_keyframes_replay_and_detect_changed_curve() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let source = RecipeSession::new(dir, "source", &ba);
+    source.run(&[
+        "rig",
+        "template",
+        r#"{"name":"ArmRig","mirror":true,"mirror_axis":"X"}"#,
+    ]);
+    source.run(&["rig","template",r#"{"target":"ArmRig","mirror":false,"bones":[{"name":"look","head":[0,0,1],"tail":[0,0,1.1],"roll":0.2},{"name":"tip","head":[0,0,1.1],"tail":[0,0,1.2],"parent":"look","use_connect":true}]}"#]);
+    source.run(&["rig","edit_bones",r#"{"space":"world","renames":{"middle.R":"ring.R"},"joints":{"index.R":{"tail":[-0.97,-0.02,1.35]}},"rest_pose":{"middle.R":{"roll":0.37}}}"#]);
+    source.run(&["keyframe","bones",r#"{"rig":"baku-kit/rig/v1/ArmRig","frames":20,"fps":24,"tracks":[
+      {"bone":"upper_arm.L","channel":"rotation_euler","index":2,"keys":[[1,0],[10,0.43],[20,-0.2]]},
+      {"bone":"ring.R","channel":"location","index":1,"keys":[[1,0],[20,0.03]],"interpolation":"BEZIER"},
+      {"bone":"index.R","channel":"rotation_quaternion","index":3,"keys":[[1,0],[20,0.12]]},
+      {"bone":"hand.L","channel":"scale","keys":[[1,1],[20,1.2]]}
+    ]}"#]);
+    source.run(&[
+        "keyframe",
+        "gaze_mouth",
+        r#"{"rig":"ArmRig","gaze":{"bone":"look","keys":[[1,[0,0,0]],[20,[0.2,0.1,0.3]]]}}"#,
+    ]);
+    source.run(&[
+        "geometry",
+        "rounded_box",
+        "focus",
+        r#"{"size":[0.1,0.1,0.1]}"#,
+    ]);
+    source.run(&[
+        "keyframe",
+        "gaze_mouth",
+        r#"{"gaze":{"target":"BK_Geometry_focus_Root","keys":[[1,[0,0,0]],[20,[0.25,-0.2,0.1]]]}}"#,
+    ]);
+    let path = dir.join("rig.js");
+    let report = source.run(&["codegen", "main", "--out", path.to_str().unwrap()]);
+    assert_eq!(report["report"]["status"], "complete", "{report}");
+    let probe = write_generated(
+        dir,
+        "sample.js",
+        r#"
+const rig = D.objects.get('ArmRig');
+const samples = [1,5,10,15,20].flatMap(frame => {
+  C.scene.frame_set(frame);
+  const ev = rig.evaluated_get(C.evaluated_depsgraph_get());
+  const matrices = ['upper_arm.L','hand.L','ring.R','index.R','look','tip'].map(name => ev.matrix_world.matmul(ev.pose.bones.get(name).matrix));
+  matrices.push(D.objects.get('BK_Geometry_focus_Root').matrix_world);
+  return matrices.map(m => Array.from(m, row => Array.from(row)).flat());
+});
+C.scene.frame_set(1);
+return samples;"#,
+    );
+    let sample = |session: &RecipeSession| -> Vec<[f64; 16]> {
+        let matrices: Vec<[f64; 16]> = serde_json::from_value(
+            session.run(&["script", probe.to_str().unwrap()])["result"].take(),
+        )
+        .unwrap();
+        assert_eq!(matrices.len(), 35);
+        matrices
+    };
+    let expected = sample(&source);
+    assert!((expected[34][3] - 0.25).abs() < 1e-5);
+    for i in 0..6 {
+        assert_ne!(expected[i], expected[28 + i]);
+    }
+    drop(source);
+    let error = |name, file: &Path| {
+        let session = RecipeSession::new(dir, name, &ba);
+        assert_eq!(
+            session.run(&["run", file.to_str().unwrap()])["result"]["steps"],
+            7
+        );
+        sample(&session)
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
+    };
+    let clean = error("clean", &path);
+    let script = fs::read_to_string(path).unwrap();
+    let changed = write_generated(
+        dir,
+        "changed.js",
+        &script.replacen("[10, 0.43]", "[10, 0.73]", 1),
+    );
+    let altered = error("altered", &changed);
+    eprintln!("Maximum sampled matrix error: clean={clean}, altered={altered}");
+    assert!(clean < 1e-4 && altered > 0.1);
+}
+
+#[test]
+fn real_baku_scripted_character_cannot_supply_shape_keys_or_rig() {
+    let Some(ba) = ba_executable() else {
+        eprintln!("skipping real Baku test: ba 0.7.5 not found");
+        return;
+    };
+    let temp = TempDir::new();
+    let source = RecipeSession::new(temp.path(), "source", &ba);
+    source.run(&[
+        "run",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/synthetic-character.js"
+        ),
+    ]);
+    source.run(&[
+        "keyframe",
+        "shape_keys",
+        r#"{"mesh":"SynthBody","tracks":[{"shape_key":"Smile","keys":[[1,0],[10,0.4]]}]}"#,
+    ]);
+    source.run(&[
+        "keyframe",
+        "blend",
+        r#"{"mesh":"SynthBody","weights":{"Smile":0.3},"frame":5,"keyframe":true}"#,
+    ]);
+    source.run(&[
+        "keyframe",
+        "bones",
+        r#"{"rig":"SynthRig","tracks":[{"bone":"hips","keys":[[1,0],[10,0.1]]}]}"#,
+    ]);
+    let path = temp.path().join("nothing.js");
+    let report = source.run(&["codegen", "main", "--out", path.to_str().unwrap()]);
+    assert_eq!(report["report"]["status"], "nothing");
+    assert!(!path.exists());
+    let omitted = report["report"]["omitted"].as_array().unwrap();
+    assert_eq!(omitted.len(), 4);
+    for op in &omitted[1..] {
+        assert_eq!(op["reason_code"], "dependency_blocked");
+        assert!(op["blocked_by"]
+            .as_array()
+            .unwrap()
+            .contains(&omitted[0]["revision"]));
+    }
+    assert!(omitted[2]["blocked_by"]
+        .as_array()
+        .unwrap()
+        .contains(&omitted[1]["revision"]));
+}
+
+#[test]
 fn real_baku_imported_motion_after_native_setup_writes_no_script() {
     let Some(ba) = ba_executable() else {
         eprintln!("skipping real Baku test: ba 0.7.5 not found");
