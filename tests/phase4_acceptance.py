@@ -229,10 +229,21 @@ def check_reimport(source, imported):
         for endpoint in ('head', 'tail'):
             assert math.dist(got[endpoint], bone[endpoint]) < 1e-4, name
     original, actual = source['clips']['Walk'], imported['clips']['Walk']
-    for frame in actual:
+    max_axis = 0.0
+    for expected, frame in zip(original, actual, strict=True):
         assert frame['gazeWorld'] is not None and frame['bones'].keys() == bones.keys()
         assert frame['sk'].keys() == original[0]['sk'].keys() and frame['verts']
+        for name in bones:
+            src, got = expected['bones'][name]['axes'], frame['bones'][name]['axes']
+            assert len(src) == len(got) == 3, (frame['frame'], name)
+            for axis, (a, b) in enumerate(zip(src, got)):
+                where = (frame['frame'], name, axis)
+                assert len(a) == len(b) == 3 and all(v is not None and math.isfinite(v) for v in (*a, *b)), where
+                error = math.dist(a, b)
+                assert error < 1e-5, (where, error)
+                max_axis = max(max_axis, error)
     errors = max_pose_errors(original, actual)
+    errors['axis'] = max_axis
     # GLB splits vertices at seams. Check both directions to catch stray vertices too.
     errors['vertex'] = max(errors['vertex'], max_pose_errors(actual, original)['vertex'])
     assert max(errors.values()) < 1e-4, errors
@@ -368,6 +379,32 @@ def run():
             assert bad_clock == dict(imported, fpsBase=2)
             rejects(check_reimport, source, bad_clock)
             rejects(check_reimport, bad_clock, imported)
+
+        # Opposite twists keep the joint endpoints and descendants in place.
+        with scene('acc_twist', sources / 'imported.blend') as session:
+            changed = script_query(session, '''
+                const action = D.actions.get("Walk.Body");
+                const curves = action.layers[0].strips[0].channelbag(action.slots[0]).fcurves;
+                let count = 0;
+                for (const [name, sign] of [["root", 1], ["hips", -1]]) {
+                    const q = [Math.SQRT1_2, 0, sign * Math.SQRT1_2, 0];
+                    for (const fc of curves) {
+                        if (fc.data_path !== `pose.bones["${name}"].rotation_quaternion`) continue;
+                        fc.keyframe_points[18].co = [19, q[fc.array_index]];
+                        fc.update();
+                        count++;
+                    }
+                }
+                return count;
+            ''')
+            assert changed == 8
+            srun(session, 'session', 'save', sources / 'twisted.blend')
+        with scene('acc_twisted', sources / 'twisted.blend') as session:
+            twisted = script_query(session, SOURCE_SAMPLE_JS)
+            before = imported['clips']['Walk'][18]['bones']['root']
+            after = twisted['clips']['Walk'][18]['bones']['root']
+            assert math.isclose(math.dist(before['axes'][0], after['axes'][0]), math.sqrt(2), abs_tol=1e-5)
+            rejects(check_reimport, source, twisted)
         check_missing_channel(root, path)
         print('Phase 4 acceptance passed')
 
