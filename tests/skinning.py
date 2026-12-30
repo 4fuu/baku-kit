@@ -317,22 +317,59 @@ def kind_indices(scenario, kind=None):
     return out
 
 
+def validate_audit_scenario(sc, pose_name):
+    if not isinstance(sc, dict):
+        raise AssertionError(f"{pose_name}: audit scenario is not an object")
+    for field in ("unbound_count", "bad_influence_count", "unnormalized_count", "max_lbs_error"):
+        if field not in sc:
+            raise AssertionError(f"{pose_name}: audit scenario missing required numeric field {field}")
+        value = sc[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise AssertionError(f"{pose_name}: audit scenario field {field} is not numeric: {value!r}")
+    for field in ("unbound_vertices", "bad_influences", "unnormalized_vertices", "exceeds_influence_limit"):
+        if field not in sc or not isinstance(sc[field], list):
+            raise AssertionError(f"{pose_name}: audit scenario missing required list field {field}")
+    if sc["unbound_count"] != len(sc["unbound_vertices"]):
+        raise AssertionError(
+            f"{pose_name}: contradictory unbound_count={sc['unbound_count']} vs "
+            f"unbound_vertices={len(sc['unbound_vertices'])}"
+        )
+    if sc["bad_influence_count"] != len(sc["bad_influences"]):
+        raise AssertionError(
+            f"{pose_name}: contradictory bad_influence_count={sc['bad_influence_count']} vs "
+            f"bad_influences={len(sc['bad_influences'])}"
+        )
+    if sc["unnormalized_count"] != len(sc["unnormalized_vertices"]):
+        raise AssertionError(
+            f"{pose_name}: contradictory unnormalized_count={sc['unnormalized_count']} vs "
+            f"unnormalized_vertices={len(sc['unnormalized_vertices'])}"
+        )
+    for entry in sc["unbound_vertices"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("index"), int):
+            raise AssertionError(f"{pose_name}: malformed unbound vertex entry {entry!r}")
+    for issue in sc["bad_influences"]:
+        if not isinstance(issue, dict) or not isinstance(issue.get("index"), int) or "kind" not in issue:
+            raise AssertionError(f"{pose_name}: malformed bad influence entry {issue!r}")
+    return sc
+
+
 def assert_audit_clean(report, pose_names, max_lbs_error=1e-3):
     for pose_name in pose_names:
         sc = audit_scenario(report, pose_name)
-        if sc.get("unbound_count", 0) != 0 or sc.get("unbound_vertices"):
-            raise AssertionError(f"{pose_name}: expected no unbound vertices, got {sc.get('unbound_vertices')}")
-        if sc.get("bad_influence_count", 0) != 0 or sc.get("bad_influences"):
+        validate_audit_scenario(sc, pose_name)
+        if sc["unbound_count"] != 0 or sc["unbound_vertices"]:
+            raise AssertionError(f"{pose_name}: expected no unbound vertices, got {sc['unbound_vertices']}")
+        if sc["bad_influence_count"] != 0 or sc["bad_influences"]:
             raise AssertionError(
                 f"{pose_name}: expected no bad influences, got "
-                + ", ".join(f"{i['index']}:{i['kind']}" for i in sc.get("bad_influences", [])[:10])
+                + ", ".join(f"{i['index']}:{i['kind']}" for i in sc["bad_influences"][:10])
             )
-        if sc.get("unnormalized_count", 0) != 0 or sc.get("unnormalized_vertices"):
+        if sc["unnormalized_count"] != 0 or sc["unnormalized_vertices"]:
             raise AssertionError(f"{pose_name}: unexpected unnormalized vertices")
-        if sc.get("exceeds_influence_limit"):
+        if sc["exceeds_influence_limit"]:
             raise AssertionError(f"{pose_name}: unexpectedly exceeded influence limit")
-        if sc.get("max_lbs_error", 0.0) > max_lbs_error:
-            raise AssertionError(f"{pose_name}: max_lbs_error {sc.get('max_lbs_error')} exceeds {max_lbs_error}")
+        if sc["max_lbs_error"] > max_lbs_error:
+            raise AssertionError(f"{pose_name}: max_lbs_error {sc['max_lbs_error']} exceeds {max_lbs_error}")
     return True
 
 
@@ -342,7 +379,8 @@ def assert_audit_detects(report, pose_names, expected_unbound=None, expected_kin
     expected_kinds = expected_kinds or {}
     for pose_name in pose_names:
         sc = audit_scenario(report, pose_name)
-        unbound = {v["index"] for v in sc.get("unbound_vertices", [])}
+        validate_audit_scenario(sc, pose_name)
+        unbound = {v["index"] for v in sc["unbound_vertices"]}
         if not expected_unbound.issubset(unbound):
             raise AssertionError(f"{pose_name}: missing unbound vertices {sorted(expected_unbound - unbound)}")
         for kind, expected in expected_kinds.items():
@@ -478,6 +516,38 @@ def checker_self_tests():
     else:
         raise AssertionError("audit clean checker failed to reject a bad report")
 
+    for label, bad in (
+        ("missing all audit fields", {"scenarios": [{"pose_name": "squat"}]}),
+        ("missing bad_influence_count", {
+            "scenarios": [{
+                "pose_name": "squat", "unbound_count": 0, "unbound_vertices": [],
+                "bad_influences": [], "unnormalized_count": 0,
+                "unnormalized_vertices": [], "exceeds_influence_limit": [], "max_lbs_error": 0.0,
+            }]
+        }),
+        ("non-numeric count", {
+            "scenarios": [{
+                "pose_name": "squat", "unbound_count": "0", "unbound_vertices": [],
+                "bad_influence_count": 0, "bad_influences": [], "unnormalized_count": 0,
+                "unnormalized_vertices": [], "exceeds_influence_limit": [], "max_lbs_error": 0.0,
+            }]
+        }),
+        ("contradictory zero count with non-empty list", {
+            "scenarios": [{
+                "pose_name": "squat", "unbound_count": 0,
+                "unbound_vertices": [{"index": 1}], "bad_influence_count": 0,
+                "bad_influences": [], "unnormalized_count": 0,
+                "unnormalized_vertices": [], "exceeds_influence_limit": [], "max_lbs_error": 0.0,
+            }]
+        }),
+    ):
+        try:
+            assert_audit_clean(bad, ["squat"])
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"audit clean checker failed to reject: {label}")
+
     try:
         assert_audit_detects(
             clean_report, ["elbow_bend"], expected_unbound={3},
@@ -596,6 +666,34 @@ def workflow(root):
         assert arm_mods and arm_mods[0]["object"] == "SynthRig"
         assert body_geom["parent"] == "SynthRig"
 
+        # Strict zero cross-side limb weight for generated vertices outside the side margin.
+        assert abs(gen["side_margin"] - 0.02) < 1e-12, gen["side_margin"]
+        checked_side_vertices = 0
+        max_opposite_weight = 0.0
+        for vi, c in enumerate(body_coords):
+            if c[0] > 0.02:
+                opposite_suffix = ".R"
+            elif c[0] < -0.02:
+                opposite_suffix = ".L"
+            else:
+                continue
+            checked_side_vertices += 1
+            for gname, w in ins["weights"][vi]["groups"].items():
+                if gname.endswith(opposite_suffix) and w > max_opposite_weight:
+                    max_opposite_weight = w
+        assert checked_side_vertices > 400, checked_side_vertices
+        assert max_opposite_weight < 1e-6, ("generate cross-side leak", max_opposite_weight)
+        max_gen_sym_err = 0.0
+        for vi, c in enumerate(body_coords):
+            if c[0] <= 1e-6:
+                continue
+            ti = mirror_index(body_coords, vi)
+            expected = {map_side_name(k): v for k, v in ins["weights"][vi]["groups"].items() if v > 0}
+            actual = ins["weights"][ti]["groups"]
+            for name in set(expected) | set(actual):
+                max_gen_sym_err = max(max_gen_sym_err, abs(expected.get(name, 0.0) - actual.get(name, 0.0)))
+        assert max_gen_sym_err < 1e-5, max_gen_sym_err
+
         # --- Mirror: create asymmetric left weights, mirror to right, verify symmetry ---
         mirror_src = min(
             (i for i, c in enumerate(body_coords) if c[0] > 0.1),
@@ -608,12 +706,13 @@ def workflow(root):
                 {"vertex": mirror_src, "group": "hand.L", "weight": 0.4},
             ],
         })
-        mir = skin(S, "mirror", {"direction": "left_to_right"})
+        mir = skin(S, "mirror", {"direction": "left_to_right", "strict": True})
         assert mir["ok"] is True and mir["changed"] is True
         assert mir["direction"] == "left_to_right"
         assert mir["mirrored_vertices"] > 200
         assert mir["matched_vertices"] == mir["mirrored_vertices"]
         assert mir["unmatched_count"] == 0 and mir["unmatched_vertices"] == []
+        assert mir["collision_count"] == 0 and mir["collisions"] == []
         assert mir["max_mirror_distance"] < 1e-5, mir["max_mirror_distance"]
         ins_mir = skin(S, "inspect", {})
         assert_weights_valid(ins_mir["weights"], max_influences=4, tol=1e-4)
@@ -638,6 +737,21 @@ def workflow(root):
                 max_mirror_weight_err = max(max_mirror_weight_err, err)
         assert mirrored_pairs == 239, mirrored_pairs
         assert max_mirror_weight_err < 1e-5, max_mirror_weight_err
+        max_opposite_after_mirror = 0.0
+        for vi, c in enumerate(body_coords):
+            if c[0] > 0.02:
+                opposite_suffix = ".R"
+            elif c[0] < -0.02:
+                opposite_suffix = ".L"
+            else:
+                continue
+            for gname, w in wm[vi]["groups"].items():
+                if gname.endswith(opposite_suffix):
+                    max_opposite_after_mirror = max(max_opposite_after_mirror, w)
+        assert max_opposite_after_mirror < 1e-6, max_opposite_after_mirror
+        for rec in wm:
+            if rec["groups"]:
+                assert abs(sum(rec["groups"].values()) - 1.0) < 1e-5, rec
 
         # --- Second mesh and weight transfer ---
         shell = script_query(S, CREATE_SHELL_JS)
@@ -911,11 +1025,15 @@ def workflow(root):
         seq_after = srun(A, "history")["data"]["sequence"]
         assert seq_after == seq_before, (seq_before, seq_after)
 
-        # bone_filter generate
-        gen_f = skin(A, "generate", {"bone_filter": ["upper_arm.L", "forearm.L", "hand.L"], "max_influences": 3})
-        assert gen_f["groups_created"] == ["upper_arm.L", "forearm.L", "hand.L"], gen_f["groups_created"]
+        # bone_filter generate (both sides so the same-side filter still binds every vertex)
+        filter_bones = [
+            "upper_arm.L", "forearm.L", "hand.L",
+            "upper_arm.R", "forearm.R", "hand.R",
+        ]
+        gen_f = skin(A, "generate", {"bone_filter": filter_bones, "max_influences": 3})
+        assert gen_f["groups_created"] == filter_bones, gen_f["groups_created"]
         ins_f = skin(A, "inspect", {})
-        assert set(g["name"] for g in ins_f["vertex_groups"]) == {"upper_arm.L", "forearm.L", "hand.L"}
+        assert set(g["name"] for g in ins_f["vertex_groups"]) == set(filter_bones)
         assert_weights_valid(ins_f["weights"], max_influences=3, tol=1e-4)
 
         # regenerate full weights for group form / orphan / limit-enforce:false checks
@@ -951,6 +1069,42 @@ def workflow(root):
         assert limit_vi in {v["index"] for v in lim_aux["violations"]}
         ins_aux = skin(A, "inspect", {"indices": [limit_vi]})
         assert len([w for w in ins_aux["weights"][0]["groups"].values() if w > 1e-9]) == 5
+
+        # --- Regression: mirror many-to-one collision must never produce weight sum > 1 ---
+        script_query(
+            A,
+            'const m = D.meshes.new("TinyMesh");'
+            'm.from_pydata([[1,0,0],[1.0005,0,0],[-1,0,0]],[],[]);'
+            'const ob = D.objects.new("Tiny", m);'
+            'C.scene.collection.objects.link(ob);'
+            'return {name: ob.name, vertices: m.vertices.length};',
+        )
+        skin(A, "set_weights", {
+            "part": "Tiny", "allow_orphan_group": True,
+            "assignments": [
+                {"vertex": 0, "group": "hand.L", "weight": 1},
+                {"vertex": 1, "group": "forearm.L", "weight": 1},
+            ],
+        })
+        seq_tiny = srun(A, "history")["data"]["sequence"]
+        skin(A, "mirror", {"part": "Tiny", "strict": True}, error="MIRROR_AMBIGUOUS")
+        assert srun(A, "history")["data"]["sequence"] == seq_tiny, "rejected mirror changed history"
+        tiny_after_reject = skin(A, "inspect", {"part": "Tiny"})
+        assert tiny_after_reject["weights"][2]["groups"] == {}, tiny_after_reject["weights"][2]
+        assert tiny_after_reject["weights"][2]["weight_sum"] == 0
+
+        tiny_mirror = skin(A, "mirror", {"part": "Tiny", "strict": False})
+        assert tiny_mirror["ok"] is True and tiny_mirror["changed"] is True
+        assert tiny_mirror["matched_vertices"] == 2, tiny_mirror
+        assert tiny_mirror["mirrored_vertices"] == 1, tiny_mirror
+        assert tiny_mirror["collision_count"] == 1, tiny_mirror
+        assert tiny_mirror["collisions"] == [{"target": 2, "sources": [0, 1]}], tiny_mirror["collisions"]
+        tiny_ins = skin(A, "inspect", {"part": "Tiny"})
+        assert_weights_valid(tiny_ins["weights"], max_influences=4, tol=1e-5)
+        tiny_target = tiny_ins["weights"][2]["groups"]
+        assert abs(tiny_target.get("hand.R", 0.0) - 0.5) < 1e-5, tiny_target
+        assert abs(tiny_target.get("forearm.R", 0.0) - 0.5) < 1e-5, tiny_target
+        assert abs(sum(tiny_target.values()) - 1.0) < 1e-5, tiny_target
 
     finally:
         for sess in (S, A):
