@@ -126,12 +126,16 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ### 4C: Skeletons and controls
 
-- [ ] Build a mirrored arm rig from a template. Edit bones, joint positions, names and the rest pose. Switch between inverse and forward kinematics (IK/FK) without a jump in wrist position or orientation.
-- [ ] Add constraints and drivers. Drive two fingers from one grip control, verify their limits and reopen the scene to check that the control still works.
+- [x] Build a mirrored arm rig from a template. Edit bones, joint positions, names and the rest pose. Switch between inverse and forward kinematics (IK/FK) without a jump in wrist position or orientation.
+- [x] Add constraints and drivers. Drive two fingers from one grip control, verify their limits and reopen the scene to check that the control still works.
+
+**Verified on Linux x64 with Baku 0.7.5:** Across three [IK/FK cycles](tests/rigging.py), wrist displacement stayed below 0.1 mm and rotation error below 0.01°. Both modes reopened without measurable drift. The [grip control](docs/rigging.md) still drove both fingers to their separate limits after reopening.
 
 ### 4D: Skinning
 
-- [ ] Generate weights, mirror them and transfer them to a second mesh. Locate unbound vertices and bad influences during an elbow bend and a squat. Correct the weights manually, normalize them and verify the influence limit on each vertex.
+- [x] Generate weights, mirror them and transfer them to a second mesh. Locate unbound vertices and bad influences during an elbow bend and a squat. Correct the weights manually, normalize them and verify the influence limit on each vertex.
+
+**Verified on Linux x64 with Baku 0.7.5:** The [skinning checks](tests/skinning.py) located unbound, cross-side and over-limit vertices in both poses. After [weight correction](docs/skinning.md), all 500 vertices had at most four influences and their weight sums differed from one by less than 0.000001. Transferring to a reordered mesh preserved weights within the same tolerance.
 
 ### 4E: Body poses and facial animation
 
@@ -139,8 +143,10 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ### 4F: Clip editing and retargeting
 
-- [ ] Edit keyframes and curves, trim and loop a walk, then blend into another clip. Check the loop boundary for a pose jump and verify that root motion preserves the intended travel distance.
-- [ ] Map bones and retarget the walk to a character with different proportions. Compare both walks using 4B and measure foot sliding during ground contact.
+- [x] Edit keyframes and curves, trim and loop a walk, then blend into another clip. Check the loop boundary for a pose jump and verify that root motion preserves the intended travel distance.
+- [x] Map bones and retarget the walk to a character with different proportions. Compare both walks using 4B and measure foot sliding during ground contact.
+
+**Verified on Linux x64 with Baku 0.7.5:** The [trimmed walk](tests/clips_edit.py) traveled 1.0667 m over two cycles with less than 1 mm of pose discontinuity. Retargeting to 25% longer legs scaled root travel from 0.8 m to 1 m. The [contact check](docs/clips.md#measure-sliding-during-contact) flagged both synthetic walks for exceeding 5 cm of sliding and distinguished a planted foot from 12 cm of injected drift.
 
 When a reference video is available, use it as a visual guide for hand-keyed animation. Identify key poses and their timestamps, block out the motion, then compare the preview with the reference at matching times. For a jump, check the crouch, takeoff, apex and landing. This workflow requires no automatic motion extraction.
 
