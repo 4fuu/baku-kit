@@ -1,6 +1,29 @@
 # Delivery packages
 
-`bk deliver` freezes a scene, captures external dependencies as bytes, builds profile-specific outputs, reopens and verifies the actual files in fresh Baku sessions, gates publication on internal checks bound to the freeze and outputs, and publishes the package only to a new directory.
+Choose `bk anim-deliver` for sampled animation, a baked scene and CPU previews. Use `bk deliver` for a profile-specific package, or `bk deliver OUT --profile film` for a frozen editable source with dependencies. Both require a new output directory.
+
+## Animation packages
+
+Start from a live character scene such as the [example walk](../README.md#try-a-character-clip). Keep the editable source separately. `bk anim-deliver` takes a disposable copy of the live scene, without branch or revision selection.
+
+```sh
+bk clip inspect
+bk session save editable.blend
+bk anim-deliver walk-package --clips Walk --sequence-frames 4
+jq '{clock, clips: [.baked_motion.clips[].name], frames: [.sequence.frames[].frame]}' walk-package/manifest.json
+```
+
+For a single-armature character, omit `--clips` for all registered clips or pass a comma-separated list. The command filters in **scene order**. No matches gives `INVALID_CLIPS`; a partial match can succeed, so compare the published names against the request. The first selected clip sets the clock for the preview sequence and simulation bake. For [mechanical motion](modeling.md#mechanical-motion), omit `--clips`: there is one `Motion` animation. A scene without either registry fails with `ANIM_DELIVERY_NO_CLIPS`.
+
+`--sequence-frames` selects 2–16 evenly spaced samples including endpoints (default 4). Choose no more samples than clip frames to avoid duplicate rounded frame numbers. `--width` and `--height` each accept 32–1024 pixels (default 192 × 144), `--samples` accepts 1–64 (default 2). CPU Cycles uses an external view; a scene camera is unnecessary. The example produces frames 1, 9, 17 and 25.
+
+Read `manifest.json` (`bk.anim-delivery/1`) alongside the files:
+
+- `editable_controls` identifies source controls such as IK targets, gaze and shape keys. Edit the original `.blend`. The copy samples evaluated bone rotations and mutes pose constraints; arbitrary constrained scale or translation is not guaranteed to survive.
+- `baked_motion` lists the clips, `baked/source.blend` and `web/clips.glb`. The [GLB checks](phase4-contracts.md#character-glb-exchange) run before publication. When physics is present, `simulation-replay.json` records world vertices by object and frame. GLB tracks do not encode that point cache.
+- `render_only` describes preview settings and excluded cameras and lights. `sequence.frames` lists PNG paths, frame numbers and seconds. The command checks image dimensions and rejects uniform frames. This is a preview sequence, not a video or a render of every clip.
+
+The copy bakes supported simulations directly. It does not update `bk_sim_manifest` on the source or certify the copy with `bk sim verify`. To use `bk render` or `bk deliver` on a scene, follow the [simulation gate](#simulation-cache-gate-on-delivery) below. The [animation delivery test](../tests/anim_delivery.py) checks source file preservation, IK after reopening, cloth replay, missing actions and existing-output protection.
 
 ## Usage
 
@@ -89,26 +112,12 @@ The comparison checks the active Principled shader's unlinked values, link state
 ## Limitations
 
 - Delivery checks and packages the current scene. It does not run material or UV authoring or `bk bake`; profile-specific checks (print wall measurement, fixed product capture, game optimization) run inside their own profiles.
-- GLB and STL outputs cover static `MESH`/`EMPTY` scenes with embedded or frozen materials/images. Linked libraries, external caches, sequence/movie/UDIM images and unsupported object types are rejected rather than approximated.
+- GLB profiles run the same clip checks as `bk export` **plus** their own geometry checks. `web` and `mobile` compare raw, statically transformed GLB `POSITION` bounds with evaluated source bounds. These can differ on a skinned or morphed character. Both profiles reject the example character with `CHECKS_BLOCKED` (`web.raw_bounds_m`) even though `bk export` and `bk anim-deliver` succeed. Use [animation packages](#animation-packages) for playback. STL carries no animation.
+- Linked libraries, external caches, sequence/movie/UDIM images and unsupported object types are rejected rather than approximated.
 - Print wall thickness and game collision checks are sampled: print coverage proves a sample per non-degenerate triangle, not every surface point, and collision output is a simplified static triangle mesh candidate, not a solid, watertight, convex or rigid-body-validated proxy.
 - Product capture accepts only one visible opaque target; transparent, cutout and transmissive materials are outside its opaque comparison.
 - CPU rendering on Linux x64 with Baku 0.7.5 is the tested path; GPU rendering was not tested.
 
 ### Simulation cache gate on delivery
 
-`bk deliver` checks simulation cache readiness on the frozen `.blend` copy before building
-export or render artifacts. Every scene with active cloth, soft-body or active rigid-body
-simulation objects is evaluated through `sim.js` `gate` (`purpose: "delivery"`) and the
-independent Rust policy in `src/sim_gate.rs`:
-
-- Unbaked simulations are refused with `UNBAKED_SIMULATION` (bake first with `bk sim bake`).
-- Caches whose deterministic input fingerprint no longer matches the scene inputs
-  (collider transforms/geometry/thickness, pin weights, wind, gravity, timing, physics
-  parameters) are refused with `STALE_SIMULATION_CACHE`, even when Blender's native
-  `point_cache.is_baked` is still `true` and `is_outdated` is `false`.
-
-When blocked, delivery exits non-zero, `published` is `false`, and no final package
-directory is created (diagnostics are retained under the `.bk-delivery` failure directory).
-Animation GLBs exported through `bk deliver` (`bk_clip_kind: "character"` or mechanical
-`bk_tracks`) also run the same binary track and timing verification as `bk export`
-before publishing.
+`bk deliver` checks the frozen `.blend` before building artifacts. For cloth, soft bodies and active rigid bodies, missing bakes (`UNBAKED_SIMULATION`) or stale caches (`STALE_SIMULATION_CACHE`) stop publication. The command exits nonzero with `data.published:false` and no final package. Run `bk sim bake`, check `bk --json sim verify` for `data.valid:true`, then deliver the corrected scene or revision. Baking the live scene does not repair an older revision. See [cache fingerprints and gate policy](simulation.md#verification-and-output-policy).

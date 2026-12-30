@@ -1,8 +1,6 @@
 # Skinning (`bk skin`)
 
-`bk skin` implements Phase 4D skinning in `scripts/skin.js` for Baku 0.7.5
-(Psychoscript, no Python). It generates, mirrors, transfers, audits and corrects skin
-weights on meshes driven by a Blender armature.
+`bk skin` generates, mirrors, transfers, audits and corrects skin weights on meshes driven by a Blender armature. To inspect the [example character](../README.md#try-a-character-clip) in an open session, run `bk skin audit '{"part":"SynthBody","max_influences":4}'` and check `scenarios` for unbound vertices and bad influences.
 
 ## Command and response envelope
 
@@ -436,26 +434,15 @@ Returns `vertex_count`, `vertex_groups` (`[{name, bone, nonzero_vertices}]`, ali
 - `displacement_fold` is mathematically bounded by the triangle inequality for exact
   normalized LBS. It is a safeguard for non-LBS deformation; far-bone wrong binding is
   detected by `distant_influence` and opposite-side binding by `cross_side_influence`.
-- Read-only `inspect` and `audit` run in an isolated session copy (coordinator update
-  `71fdc45`), so they do not modify or dirty the live scene or its history. They still do
-  not write files, call `bpy.ops`, or call `ba.*`.
-- `generate`'s same-side constraint applies to bone names ending in `.L` or `.R`;
-  vertices inside the central band `|X| <= side_margin` may still receive both sides, and
-  bones without a side suffix are always eligible. The coordinator-owned
-  `tests/character_glb.py` should exercise the implemented `generate` action; this test
-  suite covers the full 4D contract including the strict cross-side zero assertion.
+- `generate`'s same-side constraint applies to bone names ending in `.L` or `.R`; vertices inside the central band `|X| <= side_margin` may still receive both sides, and bones without a side suffix are always eligible.
 
 ## Verification
 
-```bash
-. ~/.cargo/env
-export PATH=/tmp/baku-0.7.5-linux-x64/bin:/usr/bin:$PATH
-export BK=$PWD/target/debug/bk BK_BA=/usr/local/bin/ba BAKU_GPU=0 PYTHONDONTWRITEBYTECODE=1
+With [Baku 0.7.5](runtime.md) on `PATH` or `BK_BA` set, run from the repository root:
+
+```sh
 cargo build --locked
-python3 tests/skinning.py
+BK="$PWD/target/debug/bk" BAKU_GPU=0 python3 tests/skinning.py
 ```
 
-`tests/skinning.py` runs the full generate, mirror, transfer, audit, injection, repair,
-normalize, limit, GLB binary influence check, negative CLI input checks and checker
-self-tests against real Baku 0.7.5 sessions. It completes in roughly 31 seconds on a
-2-core orb and closes every named session in a `finally` block.
+The suite checks generation, mirroring, transfer, audit, injected faults, repair, normalization, limits, binary GLB influences and invalid inputs against real Baku sessions.

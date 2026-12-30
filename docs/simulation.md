@@ -48,7 +48,9 @@ Rigid bodies retain the Bullet world and use its embedded bake plus the shared i
 | Unbaked | Block `GPU`, `AUTO`, final `render` and `delivery`. Only `{"purpose":"preview","device":"CPU","allow_live_cpu":true}` permits live evaluation with a warning and `live_cpu_fallback:true`. |
 | Stale | Block every path, including live CPU preview. Run `bk sim bake` again. |
 
-Call the gate before writing output. `sim_gate::evaluate_gate_report(&report, purpose, device, allow_live_cpu)` independently checks issue codes in Rust. Treat failed checks as denials. The gate does not itself render or switch devices. `tests/physics.py` exercises the GPU policy without physical GPU hardware and renders a 64×64 Cycles CPU frame after a successful gate.
+`bk --json sim gate '{"purpose":"preview","device":"CPU","allow_live_cpu":true}'` only queries policy. Check `data.allowed`, `data.live_cpu_fallback` and any warning even on exit 0. The command does not render, change devices or grant permission to later commands. `allow_live_cpu` is a JSON field, not a `bk render` flag.
+
+`bk render` and `bk deliver` enforce the gate with live evaluation disabled. Rust independently checks the issue codes. `bk export` does not check cache readiness; [animation delivery](delivery.md#animation-packages) bakes its own copy. On a character scene, pass the active clip's `frame_end` and `fps` to `setup` and rebake after changing timing. [Physics tests](../tests/physics.py) exercised GPU policy without GPU hardware and a 64×64 CPU Cycles render after a successful gate.
 
 Invalid fields, solver combinations and groups return `INVALID_SIM`; missing mesh or selection returns `SIM_OBJECT_NOT_FOUND`; invalid pins return `INVALID_PIN_VERTICES`; bad times return `INVALID_FRAME_RANGE`; empty bake/replay targets return `NO_SIMULATION`. These errors precede edits. Unexpected bake failures throw so the transaction rolls back.
 

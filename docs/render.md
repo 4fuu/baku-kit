@@ -148,19 +148,8 @@ Rust checks with the CLI module wired (`mod studio;` plus the `studio` command):
 
 ### Simulation cache gate before rendering
 
-`bk render` checks simulation readiness on a disposable `.blend` copy of the live scene
-immediately before submitting `render.frame`. It invokes `sim.js` `gate` (`purpose: "render"`)
-with the requested render device (`CPU`, `GPU` or `AUTO`) and applies the independent Rust
-policy `src/sim_gate.rs`:
+For a **live scene** with a camera, use `bk render --path frame.png --frame 5 --engine CYCLES --device CPU`. `bk studio` takes a static GLB and cannot replay a scene's physics caches. For a sampled character sequence use [animation delivery](delivery.md#animation-packages).
 
-- **Stale caches always block** (`STALE_SIMULATION_CACHE`) on both CPU and GPU device requests
-  and never produce or overwrite a render output file.
-- **Unbaked simulations block final render** (`UNBAKED_SIMULATION`) for `CPU` and `GPU`
-  device requests; remediation reports both supported paths (`bk sim bake` to bake, or an
-  explicit CPU live-simulation preview via `bk sim` `gate` with `purpose: "preview"`,
-  `device: "CPU"`, `allow_live_cpu: true`).
-- Scenes without simulation objects are unaffected.
+Before submitting a live render, `bk render` runs the [simulation gate](simulation.md#verification-and-output-policy) on a disposable `.blend` copy, including for `--background` and `--no-start`. Unbaked (`UNBAKED_SIMULATION`) or stale (`STALE_SIMULATION_CACHE`) caches block `CPU`, `GPU` and `AUTO` requests without overwriting the image. Run `bk sim bake` and check `bk --json sim verify` for `data.valid:true`. A preview policy query does not enable live simulation in `bk render`.
 
-Platform note: GPU-device gate behavior is verified by passing `device: "GPU"` through the
-policy and CLI gate paths on a GPU-less Linux CPU environment; physical GPU hardware
-rendering is not claimed.
+[Render gate tests](../tests/render_deliver_gates.py) produced CPU Cycles images and exercised GPU request rejection on a CPU host. They did not render on a physical GPU.

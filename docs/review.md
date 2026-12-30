@@ -49,6 +49,8 @@ To exercise the full CLI workflow in a temporary workspace, run `python3 tests/w
 
 ## Compare two motion clips
 
+The paired viewer accepts [character GLBs](clips.md#retarget-without-changing-the-rest-skeleton) as well as mechanical clips. It plays the character's `bk_active_clip`, falling back to the first animation. For walks of 25 and 49 frames at 24 fps, elapsed time 1 s shows 100% and 50%. Normalized 50% shows 0.5 s and 1 s. Compare key poses with a reference video separately at matching timestamps; [hand-key the motion](clips.md#block-a-jump-from-a-visual-reference) before exporting.
+
 From the repository root, run `python3 tests/clips.py --output door-review` with the same executables and a new output directory. This builds the [cabinet](modeling.md#mechanical-motion) in two temporary sessions. Both doors open linearly from 0° to −95° without the drawer track or return stroke. Separate GLBs keep the two sets of `Door` and `Handle` parts independent.
 
 Open [the built viewer](../viewer/dist/index.html) locally and select `fast.glb` on the left and `slow.glb` on the right. To share a view on a static server, put `index.html` beside both files and open `index.html?left=fast.glb&right=slow.glb` over HTTP.

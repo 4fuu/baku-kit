@@ -63,17 +63,27 @@ The editor samples each scalar curve on the period grid, removes travel, and ave
 
 ## Retarget without changing the rest skeleton
 
-Use two sessions for two exportable characters. The source `clip_data` is the full-rate `measure` **data** object, not the whole CLI envelope. Matching fps and consecutive samples 1…N are required. Each mapped bone needs its local quaternion, location and scale. Keep `rig_location`, `shape_keys`, `aux_locations` and `hips_height` from the report.
+Use two fresh sessions for two exportable characters. The source `clip_data` is the full-rate `measure` **data** object, not the whole CLI envelope. Matching fps and consecutive samples 1…N are required. Each mapped bone needs its local quaternion, location and scale. Keep `rig_location`, `shape_keys`, `aux_locations` and `hips_height` from the report. Run this example from the repository root with `jq`:
 
 ```sh
+bk --session src session reset
+bk --session src run examples/synthetic-character.js
+bk --session src export fast.glb
+bk --session dst session reset
+bk --session dst run examples/synthetic-character.js --set leg_scale=1.25 --set name_suffix=B
 bk --json --session src clip measure '{"clip":"Walk"}' | jq '{target:"SynthRigB",name:"LongWalk",clip_data:.data}' | bk --session dst clip retarget -
 bk --session dst clip curves '{"ops":[{"op":"retime","target_frames":49}]}'
+bk --session dst clip foot_slide '{"clip":"LongWalk"}'
 bk --session dst export slow.glb
+bk --session dst session close
+bk --session src session close
 ```
+
+`LongWalk` now spans two seconds. The measurement succeeds but reports `passed:false`: the longer legs slide about 0.217 m against the default 0.05 m threshold. Review the contact intervals before using this motion.
 
 `target` is mandatory. Instead of `clip_data`, pass a distinct same-scene `source` armature plus optional `source_clip` (defaults to active). This samples the source rig and creates a new action on the target. The scene still has one clip registry and shared face/auxiliary owners; specify `mesh` for ambiguous owners. Multi-armature scene export is outside the single-character GLB contract. For cross-session input use `target_clip` to overwrite an existing clip, otherwise `name` defaults to `RetargetWalk`.
 
-`bone_map` maps source to target names, for example `{"thigh.L":"LeftLeg","shin.L":"shin.L"}`. Explicit maps are one-to-one and partial; omit the map for all matching names. Unmapped bones use rest channels. For compatible local axes, source local pose Q and parent-relative rest R give `delta = inverse(R_source) × Q_source`, already represented by Blender’s basis rotation. Write that delta on the target, yielding `Q_target = R_target × delta`. Rest lengths and hierarchy stay unchanged. Different bone rolls, IK solving, foot locking and constraint conversion require manual adjustments. The target retains its XYZ or quaternion mode so other clips keep playing.
+Pass `bone_map` inside `retarget`, for example `{"thigh.L":"LeftLeg","shin.L":"shin.L"}`. There is no separate `map_bones` action. Explicit maps are one-to-one and partial; omit the map for all matching names. Unmapped bones use rest channels. For compatible local axes, source local pose Q and parent-relative rest R give `delta = inverse(R_source) × Q_source`, already represented by Blender’s basis rotation. Write that delta on the target, yielding `Q_target = R_target × delta`. Rest lengths and hierarchy stay unchanged. Different bone rolls, IK solving, foot locking and constraint conversion require manual adjustments. The target retains its XYZ or quaternion mode so other clips keep playing.
 
 `scale_factor` defaults to target/source rest hips head height; provide a positive override if either is missing or unsuitable. It multiplies rig location, local translations and auxiliary locations. Scale channels and matching shape values copy directly. Auxiliary objects correspond by list position. The report adds the actual `bone_map,scale_factor`. Compare exports with `node viewer/scripts/clip-report.mjs fast.glb slow.glb report --part foot.L --pivot hips --mode elapsed` (install dependencies with `npm ci --prefix viewer` and set `CHROME`). Use `normalized` to compare equal phases instead of equal seconds.
 
