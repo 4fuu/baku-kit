@@ -168,6 +168,8 @@ When a reference video is available, use it as a visual guide for hand-keyed ani
 
 **Phase 4 acceptance:** Compare two walks at different speeds, replay baked cloth after reopening the scene and reimport the exported character clip. Check duration, frame rate, skeleton and sampled poses against the source. A missing track or stale simulation must block delivery.
 
+**Verified on Linux x64 with Baku 0.7.5:** The [end-to-end check](tests/phase4_acceptance.py) compared one- and two-second walks at 61 samples per synchronization mode. All 50 cloth vertices replayed without measurable drift across 25 frames after reopening. The reimported one-second clip played at 24 fps without rebinding actions. All 20 bones retained their hierarchy, and bone endpoints and skinned vertices matched the source within 0.001 mm. Missing tracks and stale caches blocked delivery without changing existing outputs.
+
 ## Phase 5: Optional generators
 
 Static generators can start once Phase 2 establishes part and script conventions. Animated characters and simulated clothing depend on Phase 4.
