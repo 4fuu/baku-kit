@@ -233,6 +233,20 @@ function geometry(o) {
     faces:Array.from(me.polygons,p => Array.from(p.vertices)), rigid:o.rigid_body && pick(o.rigid_body,rigidFields)};
 }
 
+function fieldInputs(settings) {
+  const values = {};
+  for (const {identifier:key} of settings.rna_properties) {
+    if (key === "rna_type" || !(key in settings)) continue;
+    const value = settings[key];
+    if (key === "collection" && value) {
+      values[key] = [value.name, Array.from(value.all_objects,o => o.name).sort()];
+    } else {
+      values[key] = value && typeof value === "object" ? value.name : value;
+    }
+  }
+  return values;
+}
+
 function parameters({o,m,kind}) {
   if (!m) return pick(o.rigid_body,rigidFields);
   const isCloth = kind === "CLOTH";
@@ -242,7 +256,7 @@ function parameters({o,m,kind}) {
   const settings = isCloth ? pick(s,"quality mass air_damping tension_stiffness compression_stiffness shear_stiffness bending_stiffness pin_stiffness vertex_group_mass use_sewing_springs sewing_force_max") :
     pick(s,softFields + " use_goal vertex_group_goal use_edges use_stiff_quads goal_spring goal_friction");
   const c = m.collision_settings;
-  return {...settings, weights, ...pick(m,"show_render show_viewport"), effectors:pick(s.effector_weights,"gravity wind"),
+  return {...settings, weights, ...pick(m,"show_render show_viewport"), effectors:fieldInputs(s.effector_weights),
     collision:c && pick(c,"use_collision distance_min friction collision_quality use_self_collision"),
     collection:c?.collection && [c.collection.name, Array.from(c.collection.all_objects,x => x.name).sort()]};
 }
@@ -267,8 +281,9 @@ function inputs(inv) {
       settings:o.collision && pick(o.collision,"use use_culling thickness_outer thickness_inner friction_factor damping_factor")};
   });
   const forces = inv.forces.map(o => ({object:o.name, matrix:matrix(o).map(rounded), location:Array.from(o.location,rounded),
-    ...pick(o.field,"type strength flow noise")}));
+    scale:Array.from(o.scale), ...fieldInputs(o.field)}));
   const world = inv.world && {...pick(inv.world,"enabled substeps_per_frame solver_iterations time_scale"),
+    effectors:fieldInputs(inv.world.effector_weights),
     members:inv.world.collection && Array.from(inv.world.collection.all_objects,x => x.name).sort(), bodies:inv.bodies.map(geometry)};
   const shared = digest({clock,colliders,forces,world});
   const simulations = inv.simulations.map(sim => {
