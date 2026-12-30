@@ -1053,7 +1053,7 @@ if (action === "export") {
   }
   for (let i = 0; i < sceneObjects.length; i++) {
     const ob = sceneObjects[i];
-    const allowedArmature = isCharacter && ob.type === "ARMATURE";
+    const allowedArmature = ob.type === "ARMATURE";
     if (ob.type !== "MESH" && ob.type !== "EMPTY" && !allowedArmature) {
       fail(
         "export supports only MESH and EMPTY objects in the active scene; found " +

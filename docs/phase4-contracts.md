@@ -45,7 +45,7 @@ standalone `ba script.run` against an isolated session when you do not want hist
 | `bk pose ACTION [OPTIONS]` | `scripts/pose.js` | Read-only: `inspect`, `library_list`, `library_save`. `library_save` captures via `pose.js` action `capture_pose` (read-only, expects `{ok:true, pose: {...}}` at top level of report) and writes `<library or $BK_HOME/pose-library>/<name>.pose.json` (`schema: "bk.pose/1"`). `library_load` reads that file, sets `params.pose` and runs `params.action` (default `"library_load"` in `pose.js`) inside `Scene::edit`. `overwrite: true` allows replacing an existing entry; otherwise `OUTPUT_EXISTS`. Other `pose` actions run via `Scene::edit` (`kind: "pose"`). |
 | `bk keyframe ACTION [OPTIONS]` | `scripts/keyframe.js` | Read-only: `inspect`. Others via `Scene::edit` (`kind: "keyframe"`). |
 | `bk clip ACTION [OPTIONS]` | `scripts/clip.js` | Read-only: `inspect`, `measure`, `foot_slide`. Others via `Scene::edit` (`kind: "clip"`). |
-| `bk sim ACTION [OPTIONS]` | `scripts/sim.js` | Read-only: `inspect`, `verify`. Others via `Scene::edit` (`kind: "sim"`). |
+| `bk sim ACTION [OPTIONS]` | `scripts/sim.js` | Read-only: `inspect`, `verify`, `replay`, `gate` (run under `script.run` `rollback: true`, no `bpy.ops`/`ba.*`). Others (`setup`, `bake`, `bake_all`) via `Scene::edit` (`kind: "sim"`) where `await ba.bake.physics(...)` IS allowed. |
 
 `OPTIONS` is a JSON object string, `@FILE` or `-` for stdin (`parse_json_object` handles
 all three). Passing `"action"` inside `OPTIONS` fails with `INVALID_ARGUMENT` (exit 2).
@@ -268,3 +268,15 @@ Scene properties managed by `bk` (exported in `scenes[0].extras` and checked on 
       `python3 tests/<your>.py`).
     - Always make test oracle self-checks (e.g., perturb a known GLB channel or vertex weight in memory and
       assert the check fails) in your `tests/*.py` so reviewers can verify the checker catches bad inputs.
+
+## Agreed `sim.js` `verify` and `gate` JSON shapes (4G -> coordinator gate integration)
+
+`bk sim verify` (read-only, rollback): returns
+`{ ok: true, valid: boolean, simulations: [ { object, kind, baked, fingerprint, cached_fingerprint, is_baked, is_outdated } ], issues: [ { object, kind, code: "UNBAKED_SIMULATION"|"STALE_SIMULATION_CACHE", reason, expected_fingerprint, cached_fingerprint } ], remediation: [ ... ] }`.
+
+`bk sim gate` (read-only, rollback): receives `params.purpose` (`"render"`, `"preview"` or `"delivery"`), `params.device` (`"CPU"`, `"GPU"` or `"AUTO"`, default `"CPU"`), `params.allow_live_cpu` (optional boolean, default `false`). Runs the same checks as `verify` and returns:
+- Clean baked: `{ ok: true, allowed: true, blocked: false, live_cpu_fallback: false, ... }`.
+- Stale cache (always blocked for any purpose/device): `{ ok: true, allowed: false, blocked: true, code: "STALE_SIMULATION_CACHE", issues, remediation, ... }`.
+- Unbaked simulation on GPU device (`device === "GPU"`, or `"AUTO"` with `purpose !== "preview"`), `purpose === "delivery"`, or final render: blocked with `code: "UNBAKED_SIMULATION"`, `remediation` offering both supported bake (`bk sim bake`) and an explicit CPU path (`device: "CPU"` preview with `allow_live_cpu: true` for non-final live evaluation, or baking first).
+- Unbaked simulation on `device: "CPU"` with `purpose: "preview"` and `allow_live_cpu === true`: allowed ONLY with `allowed: true, blocked: false, live_cpu_fallback: true, warning: "unbaked live CPU simulation preview; not a baked cache"` (clearly labeled, never a silent final render).
+Coordinator's render (`bk render` / `bk studio` on character/sim scenes) and delivery (`bk deliver`) gates will invoke `sim.js` action `"gate"` via a read-only `script.run` and refuse final output on `blocked: true` with `BkError::state(code, ...)` before publishing anything.

@@ -274,14 +274,17 @@ impl Model {
             Self::Material { op, .. } => op == "inspect",
             Self::Rig { action, .. } => matches!(action.as_str(), "inspect" | "measure"),
             Self::Skin { action, .. } => matches!(action.as_str(), "inspect" | "audit"),
-            Self::Pose { action, .. } => {
-                matches!(action.as_str(), "inspect" | "library_list" | "library_save")
-            }
+            Self::Pose { action, .. } => matches!(
+                action.as_str(),
+                "inspect" | "library_list" | "library_save" | "capture_pose"
+            ),
             Self::Keyframe { action, .. } => action == "inspect",
             Self::Clip { action, .. } => {
                 matches!(action.as_str(), "inspect" | "measure" | "foot_slide")
             }
-            Self::Sim { action, .. } => matches!(action.as_str(), "inspect" | "verify"),
+            Self::Sim { action, .. } => {
+                matches!(action.as_str(), "inspect" | "verify" | "replay" | "gate")
+            }
             _ => false,
         }
     }
