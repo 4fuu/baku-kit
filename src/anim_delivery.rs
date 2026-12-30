@@ -41,6 +41,31 @@ fn gate_or_state(message: impl Into<String>) -> BkError {
     BkError::state("ANIM_DELIVERY_FAILED", message)
 }
 
+fn has_preview_contrast(rgb: &image::RgbImage) -> bool {
+    let mut histograms = [[0u32; 256]; 3];
+    for pixel in rgb.pixels() {
+        for (histogram, value) in histograms.iter_mut().zip(pixel.0) {
+            histogram[value as usize] += 1;
+        }
+    }
+    // Ignore isolated hot pixels and the 0/1 dither Cycles produces even in total darkness.
+    let pixels = rgb.width() * rgb.height();
+    let trim = pixels / 1000;
+    histograms.iter().any(|histogram| {
+        let value_at = |rank| {
+            let mut count = 0;
+            histogram
+                .iter()
+                .position(|&n| {
+                    count += n;
+                    count > rank
+                })
+                .unwrap()
+        };
+        value_at(pixels - 1 - trim) - value_at(trim) >= 12
+    })
+}
+
 pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
     with_session(config, "anim-deliver", |adapter, session, meta| {
         if config.force_no_start {
@@ -192,12 +217,9 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
                     args.width, args.height
                 )));
             }
-            let rgb = img.to_rgb8();
-            let first = rgb.get_pixel(0, 0).0;
-            let diverse = rgb.pixels().any(|p| p.0 != first);
-            if !diverse {
+            if !has_preview_contrast(&img.to_rgb8()) {
                 return Err(gate_or_state(format!(
-                    "Rendered sequence frame {rel} is a uniform blank image"
+                    "Rendered sequence frame {rel} has insufficient contrast; check scene lighting and framing"
                 )));
             }
             sequence_evidence.push(json!({
@@ -591,6 +613,30 @@ if (boundsObjs.length) {
   center = [(minX+maxX)/2, (minY+maxY)/2, (minZ+maxZ)/2];
   radius = Math.max(0.5, Math.hypot(maxX-minX, maxY-minY, maxZ-minZ) * 0.75);
 }
+const viewOffset = [1.4, -2.4, 1.1];
+const location = center.map((v, i) => v + radius * viewOffset[i]);
+const previewLights = [];
+if (!Array.from(scene.objects).some(o => o.type === "LIGHT")) {
+  // Use the camera-relative SUN rig from scripts/preview.js without replacing the scene world.
+  const unit = v => v.map(c => c / Math.hypot(...v));
+  const back = unit(viewOffset);
+  const right = unit([-back[1], back[0], 0]);
+  const up = [-back[2]*right[1], back[2]*right[0], back[0]*right[1]-back[1]*right[0]];
+  for (const [role, energy, angle, x, y, z] of [
+    ["Key", 1.5, 0.05, -0.85, 1.15, 1.25],
+    ["Fill", 0.55, 0.10, 1.15, -0.15, 1.10],
+    ["Rim", 0.9, 0.04, 0.50, 0.90, -1.50],
+  ]) {
+    const direction = unit(back.map((v, i) => x*right[i] + y*up[i] + z*v));
+    const data = D.lights.new("BK_Preview_" + role, "SUN");
+    data.energy = energy;
+    data.angle = angle;
+    const light = D.objects.new(data.name, data);
+    scene.collection.objects.link(light);
+    light.rotation_euler = Vector(direction.map(v => -v)).to_track_quat("-Z", "Y").to_euler();
+    previewLights.push({name:light.name, type:data.type, energy, angle, direction});
+  }
+}
 const renderFramesList = [];
 const totalF = scene.frame_end;
 const count = reqParams.sequence_frames;
@@ -606,19 +652,24 @@ for (let i = 0; i < count; i++) {
     samples: reqParams.samples,
     engine: "CYCLES",
     device: "CPU",
-    view: { location: [center[0] + radius * 1.4, center[1] - radius * 2.4, center[2] + radius * 1.1], target: center },
+    view: { location, target: center },
     attach: "none",
   });
   renderFramesList.push({ frame: f, time: (f - 1) / scene.render.fps, path: rel });
 }
 scene.frame_set(1);
 
-// Remove cameras/lights from scene membership so glb.js static type gate passes (GLBs never include cameras/lights).
+for (const {name} of previewLights) {
+  const light = scene.objects.get(name);
+  const data = light.data;
+  D.objects.remove(light, {do_unlink:true});
+  D.lights.remove(data);
+}
 const excludedRenderObjects = [];
 for (const ob of Array.from(scene.objects)) {
   if (ob.type === "CAMERA" || ob.type === "LIGHT") {
     excludedRenderObjects.push(ob.name);
-    scene.collection.objects.unlink(ob);
+    D.objects.remove(ob, {do_unlink:true});
   }
 }
 const renderOnly = {
@@ -628,7 +679,8 @@ const renderOnly = {
   sequence_height: reqParams.height,
   sequence_samples: reqParams.samples,
   lighting_and_cameras: excludedRenderObjects,
-  note: "Render settings and cameras/lights belong only to rendered previews; they are not exported as character controls or baked actions.",
+  preview_lights: previewLights,
+  note: "Source lights and cameras stay in the baked scene. Temporary preview lights only illuminate the PNG sequence. Neither is exported as GLB nodes.",
 };
 
 return {
