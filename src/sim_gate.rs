@@ -29,12 +29,20 @@ pub fn evaluate_gate_report(
             vec!["Check bk sim verify and rebake with bk sim bake.".into()]
         },
     };
-    let invalid = || deny("INVALID_SIM_GATE", "Simulation check failed or was incomplete.");
+    let invalid = || {
+        deny(
+            "INVALID_SIM_GATE",
+            "Simulation check failed or was incomplete.",
+        )
+    };
     let Some(issues) = report["issues"].as_array() else {
         return invalid();
     };
     if issues.iter().any(|i| i["code"] == "STALE_SIMULATION_CACHE") {
-        return deny("STALE_SIMULATION_CACHE", "Simulation inputs or caches changed.");
+        return deny(
+            "STALE_SIMULATION_CACHE",
+            "Simulation inputs or caches changed.",
+        );
     }
     if report["ok"] != true || issues.iter().any(|i| i["code"] != "UNBAKED_SIMULATION") {
         return invalid();
@@ -43,7 +51,10 @@ pub fn evaluate_gate_report(
     if live && !(device == "CPU" && purpose == "preview" && allow_live_cpu) {
         return deny("UNBAKED_SIMULATION", "Simulation needs a baked cache.");
     }
-    if report["blocked"] == true || report["allowed"] == false || (!live && report["valid"] == false) {
+    if report["blocked"] == true
+        || report["allowed"] == false
+        || (!live && report["valid"] == false)
+    {
         return invalid();
     }
     SimGateDecision {
@@ -73,7 +84,13 @@ mod tests {
     #[test]
     fn unbaked_requires_explicit_cpu_preview() {
         let report = json!({"ok":true,"allowed":true,"issues":[{"code":"UNBAKED_SIMULATION"}]});
-        for (purpose, device, live) in [("preview","GPU",true),("preview","AUTO",true),("preview","CPU",false),("render","CPU",true),("delivery","CPU",true)] {
+        for (purpose, device, live) in [
+            ("preview", "GPU", true),
+            ("preview", "AUTO", true),
+            ("preview", "CPU", false),
+            ("render", "CPU", true),
+            ("delivery", "CPU", true),
+        ] {
             let d = evaluate_gate_report(&report, purpose, device, live);
             assert!(!d.allowed && !d.live_cpu_fallback);
             assert_eq!(d.code.as_deref(), Some("UNBAKED_SIMULATION"));
@@ -97,7 +114,12 @@ mod tests {
 
     #[test]
     fn failed_or_incomplete_checks_never_allow_output() {
-        for report in [json!({"ok":false,"issues":[]}),json!({"ok":true}),json!({"ok":true,"issues":[{}]}),json!({"ok":true,"blocked":true,"issues":[]})] {
+        for report in [
+            json!({"ok":false,"issues":[]}),
+            json!({"ok":true}),
+            json!({"ok":true,"issues":[{}]}),
+            json!({"ok":true,"blocked":true,"issues":[]}),
+        ] {
             assert!(!evaluate_gate_report(&report, "preview", "CPU", true).allowed);
         }
     }
