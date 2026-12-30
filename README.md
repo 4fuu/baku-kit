@@ -98,3 +98,16 @@ bk asset-copy source.glb --out "$BK_PKG/smaller.glb" \
 ## License
 
 Baku Kit is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Bundled third-party code and fonts retain their [original licenses](viewer/licenses/).
+
+### Phase 4 rigging, animation and simulation commands
+
+Phase 4 works in the same named sessions and metre scenes on the pinned Baku 0.7.5 runtime. A minimal synthetic character rig fixture for tests and hand-keyed examples lives in `examples/synthetic-character.js` (it is a test fixture, not a Phase 5 character generator).
+
+- `bk rig <action> [OPTIONS]` builds and edits armatures from mirrored templates, edits bones, joint positions, names and rest poses, switches IK/FK without wrist jumps and installs grip drivers and limits on two fingers ([docs/rigging.md](docs/rigging.md)).
+- `bk skin <action> [OPTIONS]` generates, mirrors and transfers weights, locates unbound vertices and bad influences during elbow bends and squats, and corrects, normalizes and limits influences per vertex ([docs/skinning.md](docs/skinning.md)).
+- `bk pose <action> [OPTIONS]` and `bk keyframe <action> [OPTIONS]` manage a durable pose library, blend facial shape keys and keyframe gaze and mouth movement, keeping expression and body resets isolated ([docs/poses-facial.md](docs/poses-facial.md)).
+- `bk clip <action> [OPTIONS]` edits keyframes and curves, trims and loops walks, blends clips, maps and retargets bones across proportions and measures foot sliding during ground contact; exported character clips also open in the 4B dual-clip viewer and offline clip reports ([docs/clips.md](docs/clips.md)).
+- `bk sim <action> [OPTIONS]` sets up and bakes rigid bodies, soft bodies and cloth (pin, sewing, wind and colliders), verifies simulation caches against deterministic input fingerprints and gates rendering ([docs/simulation.md](docs/simulation.md)).
+- `bk export PATH` and `bk deliver OUT` export character skeletons, skins, shape keys and named clips with binary track, skeleton and timing verification before publishing; invalid or incomplete track lists fail without overwriting good outputs.
+- `bk render` and `bk deliver` refuse unbaked or stale simulation caches (`UNBAKED_SIMULATION`, `STALE_SIMULATION_CACHE`) before producing renders or delivery packages. Stale caches never fall back silently to live simulation or old cache data.
+- `bk anim-deliver OUT [--clips NAME,...] [--sequence-frames N]` bakes constraints and simulations on a disposable copy, renders a CPU Cycles sequence, exports verified clips and writes a manifest separating editable controls, baked motion and render-only effects while leaving source controls editable on reopen.

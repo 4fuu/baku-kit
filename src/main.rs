@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+mod anim_delivery;
 pub mod asset_copy;
 mod bake_readback;
 mod codegen;
@@ -72,6 +73,8 @@ enum Command {
     Inspect,
     /// Freeze and verify a delivery package in a new directory
     Deliver(delivery::DeliverArgs),
+    /// Bake constraints and simulations on a copy, render a sequence and deliver animation clips
+    AnimDeliver(anim_delivery::AnimDeliverArgs),
     /// Bake a base color, tangent normal or self-occlusion map in a new package
     Bake(delivery::bake::BakeArgs),
     /// Serve a read-only 3D viewer on loopback, refreshing after published edits
@@ -238,6 +241,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Doctor => "doctor",
         Command::Inspect => "inspect",
         Command::Deliver(_) => "deliver",
+        Command::AnimDeliver(_) => "anim-deliver",
         Command::Bake(_) => "bake",
         Command::Viewer { .. } => "viewer",
         Command::Preview(_) => "preview",
@@ -552,6 +556,7 @@ fn dispatch(
         Command::Doctor => commands::doctor(config),
         Command::Inspect => commands::inspect(config),
         Command::Deliver(args) => delivery::run(config, args, expected),
+        Command::AnimDeliver(args) => anim_delivery::run(config, args),
         Command::Bake(args) => delivery::bake::run(config, args, expected),
         Command::Viewer { port, refresh } => live::run(config, port, refresh, json_mode),
         Command::Preview(options) => scene::review(config, None, &options),
