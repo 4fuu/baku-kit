@@ -208,6 +208,10 @@ def check_delivery(session, root):
     remove_camera(session)
     for profile in ('film', 'web'):
         deliver(session, root / f'stale-{profile}', profile, STALE)
+    options = ['--sequence-frames', '2', '--width', '64', '--height', '64', '--samples', '1']
+    stale_package = root / 'stale-animation'
+    srun(session, 'anim-deliver', stale_package, *options, error=STALE)
+    assert not os.path.lexists(stale_package)
 
     sim(session, 'bake')
     cloth_frames(session)
@@ -216,7 +220,6 @@ def check_delivery(session, root):
     remove_camera(session)
     deliver(session, root / 'rebaked-film', 'film')
     package = root / 'animation'
-    options = ['--sequence-frames', '2', '--width', '64', '--height', '64', '--samples', '1']
     published = srun(session, 'anim-deliver', package, *options)['data']
     assert published['published'] is True
     check_tracks(load_glb(package / 'web/clips.glb')[0], 25)

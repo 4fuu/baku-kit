@@ -8,6 +8,7 @@ use crate::runtime::adapter::BaAdapter;
 use crate::runtime::commands::{script_result, sync_mutation, with_session};
 use crate::runtime::protocol::{BkError, CommandResult};
 use crate::runtime::{io_error, resolve_output_path, Config};
+use crate::scene::{save_copy, sim_gate_error, with_copy, SIM_SCRIPT};
 use clap::Args;
 use serde_json::{json, Value};
 use std::fs;
@@ -34,10 +35,6 @@ pub struct AnimDeliverArgs {
     /// Cycles CPU samples per pixel (default 2)
     #[arg(long, default_value_t = 2)]
     pub samples: u32,
-}
-
-fn closed_ok(adapter: &BaAdapter, session: &str) -> Result<(), BkError> {
-    sync_mutation(adapter, session, "session.shutdown", json!({}), true).map(|_| ())
 }
 
 fn gate_or_state(message: impl Into<String>) -> BkError {
@@ -80,7 +77,7 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
             let _lock = crate::runtime::acquire_writer_lock(config, session, None)?;
             let info =
                 crate::runtime::commands::sync_read(adapter, session, "session.info", json!({}))?;
-            crate::scene::save_copy(adapter, session, &source_copy)?;
+            save_copy(adapter, session, &source_copy)?;
             info
         };
 
@@ -98,92 +95,82 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
         fs::create_dir_all(stage_root.join("web")).map_err(|e| io_error(e.to_string()))?;
         fs::create_dir_all(stage_root.join("baked")).map_err(|e| io_error(e.to_string()))?;
 
-        // Reject character scenes whose declared clip actions are missing BEFORE doing work.
-        // Run bake/render/export inside an isolated session bound to a separate runtime dir.
-        let isolated_runtime = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
-        let isolated_adapter =
-            BaAdapter::new(adapter.path.clone(), isolated_runtime.path().to_path_buf());
-        let session_name = "anim";
-        let opened = sync_mutation(
-            &isolated_adapter,
-            session_name,
-            "session.open",
-            json!({"path": source_copy}),
-            false,
-        );
-        if let Err(err) = opened {
-            let _ = sync_mutation(
-                &isolated_adapter,
-                session_name,
-                "session.shutdown",
-                json!({}),
-                true,
-            );
-            return Err(err);
-        }
         let bake_out = stage_root.join("baked").join("source.blend");
         let glb_out = stage_root.join("web").join("clips.glb");
-        let script_reply = sync_mutation(
-            &isolated_adapter,
-            session_name,
-            "script.run",
-            json!({
-                "code": BAKE_AND_RENDER_JS,
-                "root": stage_root,
-                "timeout_ms": 600_000,
-                "params": {
-                    "sequence_frames": args.sequence_frames,
-                    "width": args.width,
-                    "height": args.height,
-                    "samples": args.samples,
-                    "clips": args.clips,
-                    "bake_blend": bake_out,
-                    "render_root": stage_root,
-                    "glb_path": glb_out,
-                }
-            }),
-            true,
-        );
-        let bake_report = match script_reply.and_then(script_result) {
-            Ok(value) => value,
-            Err(err) => {
-                let _ = closed_ok(&isolated_adapter, session_name);
-                return Err(err);
+        let script = |copy: &BaAdapter, session: &str, code: &str, params: Value| {
+            let result = script_result(sync_mutation(
+                copy,
+                session,
+                "script.run",
+                json!({"code": code, "root": stage_root, "timeout_ms": 600_000, "params": params}),
+                true,
+            )?)?;
+            if result["ok"] == false {
+                let err = &result["error"];
+                return Err(BkError::state(
+                    err["code"].as_str().unwrap_or("ANIM_DELIVERY_FAILED"),
+                    err["message"]
+                        .as_str()
+                        .unwrap_or("Animation delivery failed"),
+                ));
             }
+            Ok(result)
         };
-        if bake_report["ok"] == false {
-            let _ = closed_ok(&isolated_adapter, session_name);
-            let err = &bake_report["error"];
-            let code = err["code"].as_str().unwrap_or("ANIM_DELIVERY_FAILED");
-            return Err(BkError::state(
-                code,
-                err["message"]
-                    .as_str()
-                    .unwrap_or("Animation delivery failed"),
-            ));
-        }
-        let glb_reply = sync_mutation(
-            &isolated_adapter,
-            session_name,
-            "script.run",
-            json!({
-                "code": GLB_SCRIPT,
-                "params": {"action": "export", "path": glb_out}
-            }),
-            true,
-        );
-        let close_res = closed_ok(&isolated_adapter, session_name);
-        let mut export_report = script_result(glb_reply?)?;
-        close_res?;
+        let verify = |copy: &BaAdapter, session: &str, allow_unbaked: bool| {
+            let report = script(copy, session, SIM_SCRIPT, json!({"action":"verify"}))?;
+            let gate = crate::sim_gate::evaluate_gate_report(&report, "delivery", "CPU", false);
+            let can_bake = allow_unbaked && gate.code.as_deref() == Some("UNBAKED_SIMULATION");
+            if !gate.allowed && !can_bake {
+                return Err(sim_gate_error(&gate));
+            }
+            report["simulations"]
+                .as_array()
+                .map(|sims| sims.iter().map(|s| s["object"].clone()).collect::<Vec<_>>())
+                .ok_or_else(|| gate_or_state("Missing simulation inventory"))
+        };
 
-        let mut report = bake_report;
+        let (bake, objects) = with_copy(adapter, &source_copy, |copy, session| {
+            let objects = verify(copy, session, true)?;
+            let bake = script(copy, session, BAKE_JS, json!({"clips":args.clips}))?;
+            if !objects.is_empty() {
+                script(copy, session, SIM_SCRIPT, json!({"action":"bake_all"}))?;
+            }
+            save_copy(copy, session, &bake_out)?;
+            Ok((bake, objects))
+        })?;
+
+        let (report, mut export_report) = with_copy(adapter, &bake_out, |copy, session| {
+            if verify(copy, session, false)? != objects {
+                return Err(gate_or_state(
+                    "Simulation inventory changed after reopening",
+                ));
+            }
+            let report = script(
+                copy,
+                session,
+                RENDER_JS,
+                json!({
+                    "sequence_frames": args.sequence_frames, "width": args.width,
+                    "height": args.height, "samples": args.samples,
+                    "render_root": stage_root, "objects": objects,
+                }),
+            )?;
+            let export = script(
+                copy,
+                session,
+                GLB_SCRIPT,
+                json!({"action":"export", "path":glb_out}),
+            )?;
+            Ok((report, export))
+        })?;
+
         // Verify rendered PNG sequence independently with the image crate.
         let frames = report["sequence_frames_list"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
+            .filter(|frames| frames.len() == args.sequence_frames as usize)
+            .ok_or_else(|| gate_or_state("Incomplete rendered sequence"))?;
         let mut sequence_evidence = Vec::new();
-        for entry in &frames {
+        for entry in frames {
             let rel = entry["path"].as_str().unwrap_or_default().to_owned();
             let full = stage_root.join(&rel);
             let img = image::open(&full).map_err(|e| {
@@ -220,7 +207,6 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
             return Err(gate_or_state("Character/motion GLB was not produced"));
         }
         crate::scene::finish_export_glb(&glb_out, &mut export_report)?;
-        report["export_parts"] = export_report["parts"].clone();
 
         let manifest = json!({
             "schema": "bk.anim-delivery/1",
@@ -236,14 +222,14 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
                 "frames": report["active_frames"],
                 "duration": report["active_duration"],
             },
-            "editable_controls": report["editable_controls"],
+            "editable_controls": bake["editable_controls"],
             "baked_motion": {
-                "clips": report["baked_clips"],
-                "constraint_bake_applied": report["constraint_bake_applied"],
-                "simulation_baked": report["simulation_baked"],
+                "clips": bake["baked_clips"],
+                "constraint_bake_applied": bake["constraint_bake_applied"],
+                "simulation_baked": !objects.is_empty(),
                 "baked_blend": "baked/source.blend",
                 "glb": "web/clips.glb",
-                "simulation_replay_file": if report["simulation_object_count"].as_u64().unwrap_or(0) > 0 {
+                "simulation_replay_file": if !objects.is_empty() {
                     json!("simulation-replay.json")
                 } else {
                     Value::Null
@@ -315,7 +301,7 @@ pub fn run(config: &Config, args: AnimDeliverArgs) -> CommandResult {
     })
 }
 
-const BAKE_AND_RENDER_JS: &str = r#"
+const BAKE_JS: &str = r#"
 "use strict";
 const scene = C.scene;
 const reqParams = params;
@@ -627,21 +613,19 @@ if (isCharacter) {
   }
 }
 
-// Bake physics simulations on this copy (if any).
-const hasCloth = Array.from(scene.objects).some(o => Array.from(o.modifiers).some(m => m.type === "CLOTH" && m.show_viewport));
-const hasSoft = Array.from(scene.objects).some(o => Array.from(o.modifiers).some(m => m.type === "SOFT_BODY" && m.show_viewport));
-const hasRigid = Array.from(scene.objects).some(o => o.rigid_body && o.rigid_body.type === "ACTIVE");
+scene.frame_set(scene.frame_start);
+return {ok:true, editable_controls:editableControls, baked_clips:bakedClips, constraint_bake_applied:constraintBakeApplied};
+"#;
+
+const RENDER_JS: &str = r#"
+"use strict";
+const scene = C.scene;
+const reqParams = params;
 const fs1 = scene.frame_start, fe1 = scene.frame_end;
-let simBaked = false;
-if (hasCloth) { await ba.bake.physics({ kind: "CLOTH", frame_start: fs1, frame_end: fe1, solver: "BLENDER", overwrite: true }); simBaked = true; }
-if (hasSoft) { await ba.bake.physics({ kind: "SOFT_BODY", frame_start: fs1, frame_end: fe1, solver: "BLENDER", overwrite: true }); simBaked = true; }
-if (hasRigid) { await ba.bake.physics({ kind: "RIGIDBODY", frame_start: fs1, frame_end: fe1, solver: "BULLET", overwrite: true, to_keyframes: false }); simBaked = true; }
 
 const simReplay = [];
-const simObjects = Array.from(scene.objects).filter(o =>
-  Array.from(o.modifiers).some(m => (m.type === "CLOTH" || m.type === "SOFT_BODY") && m.show_viewport) ||
-  (o.rigid_body && o.rigid_body.type === "ACTIVE"));
-for (const ob of simObjects) {
+for (const name of reqParams.objects) {
+  const ob = scene.objects.get(name);
   const framesData = [];
   for (let f = fs1; f <= fe1; f++) {
     scene.frame_set(f);
@@ -706,9 +690,6 @@ for (let i = 0; i < count; i++) {
 }
 scene.frame_set(1);
 
-// Save baked copy .blend inside package before stripping cameras/lights from the GLB export copy.
-await ba.session.save({ path: String(reqParams.bake_blend), copy: true });
-
 // Remove cameras/lights from scene membership so glb.js static type gate passes (GLBs never include cameras/lights).
 const excludedRenderObjects = [];
 for (const ob of Array.from(scene.objects)) {
@@ -730,11 +711,6 @@ const renderOnly = {
 return {
   ok: true,
   changed: true,
-  editable_controls: editableControls,
-  baked_clips: bakedClips,
-  constraint_bake_applied: constraintBakeApplied,
-  simulation_baked: simBaked,
-  simulation_object_count: simObjects.length,
   simulation_replay: simReplay.map(r => ({ object: r.object, frames: r.frames.length })),
   simulation_replay_full: simReplay.length ? simReplay : null,
   render_only: renderOnly,
@@ -743,6 +719,5 @@ return {
   active_clip: scene["bk_active_clip"] || "Motion",
   active_frames: scene["bk_frames"] || totalF,
   active_duration: ((scene["bk_frames"] || totalF) - 1) / (scene["bk_fps"] || scene.render.fps),
-  glb_path: String(reqParams.glb_path),
 };
 "#;
