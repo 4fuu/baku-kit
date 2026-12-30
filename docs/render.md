@@ -145,3 +145,22 @@ Rust checks with the CLI module wired (`mod studio;` plus the `studio` command):
 - HDRI is merged only as the world background environment; it does not replace or participate in the three-point/studio light rig.
 - The fixed product evidence API (`render_product`, `bk.studio/1`, material A/B and masks) is unchanged and documented separately in [studio.md](studio.md). General renders do not create the product material-comparison files.
 - Raw GLB strictness matches the product capture: unsupported or mutated sources fail rather than being repaired.
+
+### Simulation cache gate before rendering
+
+`bk render` checks simulation readiness on a disposable `.blend` copy of the live scene
+immediately before submitting `render.frame`. It invokes `sim.js` `gate` (`purpose: "render"`)
+with the requested render device (`CPU`, `GPU` or `AUTO`) and applies the independent Rust
+policy `src/sim_gate.rs`:
+
+- **Stale caches always block** (`STALE_SIMULATION_CACHE`) on both CPU and GPU device requests
+  and never produce or overwrite a render output file.
+- **Unbaked simulations block final render** (`UNBAKED_SIMULATION`) for `CPU` and `GPU`
+  device requests; remediation reports both supported paths (`bk sim bake` to bake, or an
+  explicit CPU live-simulation preview via `bk sim` `gate` with `purpose: "preview"`,
+  `device: "CPU"`, `allow_live_cpu: true`).
+- Scenes without simulation objects are unaffected.
+
+Platform note: GPU-device gate behavior is verified by passing `device: "GPU"` through the
+policy and CLI gate paths on a GPU-less Linux CPU environment; physical GPU hardware
+rendering is not claimed.

@@ -862,13 +862,14 @@ fn export_glb(adapter_path: &Path, work_blend: &Path, out: &Path) -> Result<Valu
     }
     with_isolated(adapter_path, |isolated| {
         open_blend(isolated, work_blend)?;
-        let report = run_script(
+        let mut report = run_script(
             isolated,
             "x",
             GLB_SCRIPT,
             json!({ "action": "export", "path": out }),
             true,
         )?;
+        crate::scene::finish_export_glb(out, &mut report)?;
         if report["action"] != "export" {
             return Err(BkError::state(
                 "GLB_EXPORT_FAILED",
@@ -917,13 +918,7 @@ fn export_stl(adapter_path: &Path, work_blend: &Path, out: &Path) -> Result<Valu
 fn readback_glb(adapter_path: &Path, glb: &Path) -> Result<(Value, Value, Value), BkError> {
     with_isolated(adapter_path, |isolated| {
         start_fresh(isolated)?;
-        let import = run_script(
-            isolated,
-            "x",
-            GLB_SCRIPT,
-            json!({ "action": "import", "path": glb }),
-            true,
-        )?;
+        let import = crate::scene::run_glb_import(isolated, "x", glb, Value::Null)?;
         let geometry = scene_inspection(isolated, "x")?;
         let inventory = delivery_action(isolated, "x", json!({ "action": "inspect" }), false)?;
         Ok((import, geometry, inventory))
@@ -3943,6 +3938,16 @@ fn deliver_stage(
             "FREEZE_VERIFY_FAILED",
             "Freeze manifest on disk differs from the returned manifest",
         ));
+    }
+    let gate_decision = crate::scene::run_sim_gate_on_blend(
+        &adapter,
+        &freeze.source_blend,
+        "delivery",
+        "CPU",
+        false,
+    )?;
+    if !gate_decision.allowed {
+        return Err(crate::scene::sim_gate_error(&gate_decision));
     }
     let (freeze_manifest_sha256, freeze_manifest_bytes) = sha256::hash_file(&freeze.manifest_path)
         .map_err(|err| io_error(format!("Could not hash freeze manifest: {err}")))?;

@@ -93,3 +93,22 @@ The comparison checks the active Principled shader's unlinked values, link state
 - Print wall thickness and game collision checks are sampled: print coverage proves a sample per non-degenerate triangle, not every surface point, and collision output is a simplified static triangle mesh candidate, not a solid, watertight, convex or rigid-body-validated proxy.
 - Product capture accepts only one visible opaque target; transparent, cutout and transmissive materials are outside its opaque comparison.
 - CPU rendering on Linux x64 with Baku 0.7.5 is the tested path; GPU rendering was not tested.
+
+### Simulation cache gate on delivery
+
+`bk deliver` checks simulation cache readiness on the frozen `.blend` copy before building
+export or render artifacts. Every scene with active cloth, soft-body or active rigid-body
+simulation objects is evaluated through `sim.js` `gate` (`purpose: "delivery"`) and the
+independent Rust policy in `src/sim_gate.rs`:
+
+- Unbaked simulations are refused with `UNBAKED_SIMULATION` (bake first with `bk sim bake`).
+- Caches whose deterministic input fingerprint no longer matches the scene inputs
+  (collider transforms/geometry/thickness, pin weights, wind, gravity, timing, physics
+  parameters) are refused with `STALE_SIMULATION_CACHE`, even when Blender's native
+  `point_cache.is_baked` is still `true` and `is_outdated` is `false`.
+
+When blocked, delivery exits non-zero, `published` is `false`, and no final package
+directory is created (diagnostics are retained under the `.bk-delivery` failure directory).
+Animation GLBs exported through `bk deliver` (`bk_clip_kind: "character"` or mechanical
+`bk_tracks`) also run the same binary track and timing verification as `bk export`
+before publishing.

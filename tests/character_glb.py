@@ -168,7 +168,8 @@ def workflow(root):
     ri = srun("char_src", "rig", "inspect")["data"]
     assert any(a["bones"] and len(a["bones"]) == 20 for a in ri["armatures"])
     seq_before_read = srun("char_src", "history")["data"]["sequence"]
-    srun("char_src", "skin", "generate", "{}", error="NOT_IMPLEMENTED")
+    insp_skin = srun("char_src", "skin", "inspect", "{}")["data"]
+    assert insp_skin.get("ok", True)
     assert srun("char_src", "history")["data"]["sequence"] == seq_before_read
 
     glb_path = root / "character.glb"

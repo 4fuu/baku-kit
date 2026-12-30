@@ -12,6 +12,7 @@ mod live;
 mod modeling;
 mod runtime;
 mod scene;
+pub mod sim_gate;
 pub mod studio;
 mod viewer;
 
