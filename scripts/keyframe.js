@@ -544,6 +544,14 @@ function finalizeBinding(owner, actionObj, shouldActivate, snap, info, activateF
   }
   if (info.isCharacter) {
     ensureMutedStrip(owner, actionObj, info.name, activateFrames || info.frames);
+    const tracks = info.clip.source_tracks ??= [];
+    const declared = new Set(tracks.filter(t => t.action === actionObj.name).map(t => t.data_path + ":" + t.array_index));
+    for (const { data_path, array_index } of actionCurves(actionObj)) {
+      if (!declared.has(data_path + ":" + array_index)) {
+        tracks.push({ action: actionObj.name, data_path, array_index });
+      }
+    }
+    persistClips();
   }
 }
 
@@ -655,10 +663,7 @@ function doShapeKeys() {
     const plan = planClipAction(info, "face_action", kd, ".Face");
     const actionObj = materializeAction(plan);
     faceActionName = actionObj.name;
-    if (info.isCharacter) {
-      info.clip.face_action = plan.name;
-      persistClips();
-    }
+    if (info.isCharacter) info.clip.face_action = plan.name;
     const snap = captureActive(kd);
     const ad = ensureAnimData(kd);
     ad.action = actionObj;
@@ -776,10 +781,7 @@ function doBlend() {
     const plan = planClipAction(info, "face_action", kd, ".Face");
     const actionObj = materializeAction(plan);
     faceActionName = actionObj.name;
-    if (info.isCharacter) {
-      info.clip.face_action = plan.name;
-      persistClips();
-    }
+    if (info.isCharacter) info.clip.face_action = plan.name;
     const snap = captureActive(kd);
     const ad = ensureAnimData(kd);
     ad.action = actionObj;
@@ -1025,7 +1027,6 @@ function doGazeMouth() {
         } else {
           clip.aux_actions.push({ object: target.name, action: gPlan.name });
         }
-        persistClips();
       }
       const shouldActivate = !info.isCharacter || info.isActive;
       const snap = captureActive(target);
@@ -1057,10 +1058,7 @@ function doGazeMouth() {
       const actionObj = materializeAction(bPlan);
       gazeActionName = actionObj.name;
       gazeTargetName = plan.gaze.tracks.length ? plan.gaze.tracks[0].bone : null;
-      if (info.isCharacter) {
-        info.clip.bone_action = bPlan.name;
-        persistClips();
-      }
+      if (info.isCharacter) info.clip.bone_action = bPlan.name;
       const shouldActivate = !info.isCharacter || info.isActive;
       const snap = captureActive(rigObj);
       const ad = ensureAnimData(rigObj);
@@ -1088,10 +1086,7 @@ function doGazeMouth() {
     const actionObj = materializeAction(mPlan);
     mouthActionName = actionObj.name;
     mouthShapeKey = spec.shape_key;
-    if (info.isCharacter) {
-      info.clip.face_action = mPlan.name;
-      persistClips();
-    }
+    if (info.isCharacter) info.clip.face_action = mPlan.name;
     const shouldActivate = !info.isCharacter || info.isActive;
     const snap = captureActive(kd);
     const ad = ensureAnimData(kd);
@@ -1178,10 +1173,7 @@ function doBones() {
   applyClipClock(info);
   const plan = planClipAction(info, "bone_action", rigObj, ".Body");
   const actionObj = materializeAction(plan);
-  if (info.isCharacter) {
-    info.clip.bone_action = plan.name;
-    persistClips();
-  }
+  if (info.isCharacter) info.clip.bone_action = plan.name;
   const shouldActivate = !info.isCharacter || info.isActive;
   const snap = captureActive(rigObj);
   const ad = ensureAnimData(rigObj);

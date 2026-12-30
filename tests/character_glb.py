@@ -146,6 +146,80 @@ def oracle_self_test():
     assert abs(r[0][0] - 0.0) < 1e-6 and abs(r[1][0] - 1.0) < 1e-6, r
 
 
+def preflight(session, *clips):
+    params = json.dumps({"action": "validate_tracks", "clips": clips or None})
+    return srun(session, "script", REPO / "scripts/glb.js", "--params", params)["data"]["result"]
+
+
+def reject_export(session, dest, *details):
+    before = dest.read_bytes()
+    check = preflight(session)
+    assert not check["ok"] and check["error"]["code"] == "MISSING_ANIMATION_TRACK", check
+    error = srun(session, "export", dest, error="SCRIPT_ERROR")["error"]
+    for message in (check["error"]["message"], error["message"]):
+        assert all(detail in message for detail in details), message
+    assert dest.read_bytes() == before
+
+
+def remove_curves(session, action, condition):
+    return script_query(session, f'''
+        const a = D.actions.get({json.dumps(action)});
+        const curves = a.layers[0].strips[0].channelbag(a.slots[0]).fcurves;
+        const n = curves.length;
+        for (const fc of Array.from(curves).reverse()) if ({condition}) curves.remove(fc);
+        return n - curves.length;
+    ''')
+
+
+def source_track_checks(root, dest):
+    session = "char_src"
+    for role in ("Face", "Body", "Gaze"):
+        name = "Walk." + role
+        script_query(session, f'D.actions.get("{name}").name = "Moved"; return true;')
+        reject_export(session, dest, name, "missing")
+        if role == "Face":
+            with TemporaryDirectory() as out:
+                package = Path(out) / "web"
+                err = srun(session, "deliver", package, "--profile", "web", error="SCRIPT_ERROR")["error"]
+                assert name in err["message"] and "missing" in err["message"] and not package.exists(), err
+        script_query(session, f'D.actions.get("Moved").name = "{name}"; return true;')
+
+    script_query(session, '''const ad = D.objects.get("SynthBody").data.shape_keys.animation_data;
+        ad.action = null; ad.nla_tracks.remove(ad.nla_tracks.get("Wave")); return true;''')
+    reject_export(session, dest, "Wave.Face", "not bound")
+    for name, condition, detail in (
+        ("Walk.Body", 'fc.data_path.includes("shin.L") && fc.array_index === 0', "shin.L"),
+        ("Walk.Gaze", 'fc.array_index === 1', "location[1]"),
+        ("Walk.Face", 'fc.data_path.includes("Smile")', "Smile"),
+    ):
+        srun(session, "session", "open", root / "src.blend")
+        assert remove_curves(session, name, condition) == 1
+        reject_export(session, dest, name, detail)
+
+    # Adding a morph cannot erase the old declaration for the missing Smile curve.
+    blink = json.dumps({"clip": "Walk", "tracks": [{"shape_key": "Blink", "keys": [[7, .8]]}]})
+    srun(session, "sync")
+    srun(session, "keyframe", "shape_keys", blink)
+    reject_export(session, dest, "Walk.Face", "Smile")
+    srun(session, "session", "open", root / "src.blend")
+    srun(session, "sync")
+    srun(session, "keyframe", "shape_keys", blink)
+    srun(session, "export", root / "blink.glb")
+    assert remove_curves(session, "Walk.Face", 'fc.data_path.includes("Blink")') == 1
+    reject_export(session, dest, "Walk.Face", "Blink")
+    srun(session, "session", "open", root / "src.blend")
+    srun(session, "sync")
+    srun(session, "clip", "curves", json.dumps({"clip": "Walk", "target_name": "Sparse", "ops": [
+        {"space": "bone", "name": "head", "channel": "rotation_euler", "index": 2, "op": "set_keys", "keys": [[8, .2]]}
+    ]}))
+    srun(session, "export", root / "sparse.glb")
+    assert remove_curves(session, "Sparse.Body", 'fc.data_path.includes("head")') == 1
+    reject_export(session, dest, "Sparse.Body", "head")
+    srun(session, "session", "open", root / "src.blend")
+    assert remove_curves(session, "Walk.Face", "true") == 2
+    reject_export(session, dest, "Walk.Face", "empty")
+
+
 def workflow(root):
     oracle_self_test()
     # Source session: fixture, source reopen check, export.
@@ -210,6 +284,7 @@ def workflow(root):
     srun("char_src", "export", glb_path, error="SCRIPT_ERROR")
     assert glb_path.read_bytes() == good_bytes
     srun("char_src", "script", "-", script="C.scene.render.fps = 24; return true;")
+    source_track_checks(root, glb_path)
 
     # Positive reimport into a clean named session, save/close/reopen and compare all frames.
     srun("char_imp", "session", "reset")
@@ -221,7 +296,13 @@ def workflow(root):
     srun("char_imp", "session", "open", root / "imported.blend")
     imp_sampled = script_query("char_imp", SOURCE_SAMPLE_JS)
     assert imp_sampled["fps"] == 24, imp_sampled["fps"]
+    roundtrip = root / "roundtrip.glb"
+    srun("char_imp", "export", roundtrip)
     for cn in ("Walk", "Wave"):
+        sampler = ClipSampler(*load_glb(roundtrip), clip_name=cn)
+        for i, frame in enumerate(src_after_open["clips"][cn]):
+            foot = blender_vec_to_gltf(frame["bones"]["foot.L"]["head"])
+            assert math.dist(sampler.node_positions(i / 24)["foot.L"], foot) < 1e-4, (cn, i)
         errs = max_pose_errors(src_after_open["clips"][cn], imp_sampled["clips"][cn])
         assert errs["bone"] < 1e-4, ("reimport bone mismatch", cn, errs)
         assert errs["vertex"] < 1e-4, ("reimport vertex mismatch", cn, errs)
@@ -235,6 +316,14 @@ def workflow(root):
         assert got["parent"] == meta["parent"], (bn, got["parent"], meta["parent"])
         assert math.dist(got["head"], meta["head"]) < 1e-4, (bn, got["head"], meta["head"])
         assert abs(got["length"] - meta["length"]) < 1e-4, (bn, got["length"], meta["length"])
+
+    assert remove_curves("char_imp", "Walk.Body", '''fc.data_path === 'pose.bones["shin.L"].rotation_quaternion' ''') == 4
+    assert preflight("char_imp", "Wave")["ok"]
+    reject_export("char_imp", roundtrip, "Walk.Body", "shin.L")
+    # Older imported scenes have only the public node/path contract.
+    script_query("char_imp", '''const clips = JSON.parse(C.scene["bk_clips"]);
+        delete clips[0].source_tracks; C.scene["bk_clips"] = JSON.stringify(clips); return true;''')
+    reject_export("char_imp", roundtrip, "shin.L.rotation")
 
     # Known-bad character GLBs must be rejected on import with INVALID_CHARACTER_CLIP and no scene/history change.
     def expect_bad_import(mutate, label):
@@ -287,12 +376,6 @@ def workflow(root):
     expect_bad_import(corrupt_time, "corrupt_time_grid")
     expect_bad_import(drop_weights_channel, "missing_weights_track")
 
-    for sess in ("char_src", "char_imp", "char_neg"):
-        try:
-            srun(sess, "session", "close")
-        except Exception:
-            pass
-
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="bk-char-glb-") as home:
@@ -300,4 +383,5 @@ if __name__ == "__main__":
         try:
             workflow(Path(home))
         finally:
-            subprocess.run([os.getenv("BK", "bk"), "session", "close"], capture_output=True)
+            for session in ("char_src", "char_imp", "char_neg"):
+                subprocess.run([os.getenv("BK", "bk"), "--session", session, "session", "close"], capture_output=True)

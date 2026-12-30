@@ -390,6 +390,13 @@ const clips = [buildWalk(), buildWave()];
 
 // Park every clip action into a muted NLA track for durable storage and library lookup.
 for (const c of clips) {
+  c.source_tracks = [];
+  for (const name of [c.bone_action, c.face_action, c.aux_actions[0].action]) {
+    const act = D.actions.get(name);
+    for (const fc of act.layers[0].strips[0].channelbag(act.slots[0]).fcurves) {
+      c.source_tracks.push({ action: name, data_path: fc.data_path, array_index: fc.array_index });
+    }
+  }
   const adR = rig.animation_data;
   const tb = adR.nla_tracks.new();
   tb.name = c.name;
