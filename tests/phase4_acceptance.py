@@ -75,13 +75,19 @@ def check_clock(samples, frames):
     return fps, duration
 
 
-def sample_walk(session, path, frames):
-    samples = script_query(session, SOURCE_SAMPLE_JS)
+def check_source_walk(samples, frames):
     check_clock(samples, frames)
     walk = samples['clips']['Walk']
-    for f, mouth, x in [(walk[0], .05, -.14), (walk[frames // 2], .6, .14), (walk[-1], .05, -.14)]:
+    for f, y, mouth, x in [(walk[0], 0, .05, -.14), (walk[frames // 2], -.4, .6, .14), (walk[-1], -.8, .05, -.14)]:
+        assert abs(f['bones']['root']['head'][1] - y) < 1e-5
         assert abs(f['sk']['MouthOpen'] - mouth) < 1e-5
         assert math.dist(f['gazeWorld'], [x, -.8, 1.55]) < 1e-5
+
+
+def sample_walk(session, path, frames):
+    samples = script_query(session, SOURCE_SAMPLE_JS)
+    check_source_walk(samples, frames)
+    walk = samples['clips']['Walk']
     report = clip('foot_slide', session)
     check_slide(report, walk)
     rejects(check_slide, dict(report, passed=True), walk)
@@ -250,6 +256,60 @@ def check_reimport(source, imported):
     print(f'Reimport: {duration:g} s, {fps:g} fps, 25 frames, 20 bones; max errors', errors)
 
 
+def check_broken_playback(sources, source):
+    probe = '''
+        const scene = C.scene, frame = scene.frame_current;
+        const rig = D.objects.get('SynthRig'), gaze = D.objects.get('GazeTarget');
+        const owners = [rig, D.objects.get('SynthBody').data.shape_keys, gaze];
+        const bindings = owners.map(owner => {
+            const ad = owner.animation_data;
+            return {action: ad.action?.name ?? null, slot: ad.action_slot?.identifier ?? null,
+                    blend: ad.action_blend_type, tracks: Array.from(ad.nla_tracks, t => [t.name, t.mute])};
+        });
+        const rootY = [], gazeX = [];
+        for (const f of [1, 13, 25]) {
+            scene.frame_set(f);
+            C.view_layer.update();
+            const dg = C.evaluated_depsgraph_get();
+            rootY.push(rig.evaluated_get(dg).matrix_world[1][3]);
+            gazeX.push(gaze.evaluated_get(dg).matrix_world[0][3]);
+        }
+        scene.frame_set(frame);
+        C.view_layer.update();
+        return {frame, bindings, rootY, gazeX};
+    '''
+    for kind, change in [
+        ('body', "D.objects.get('SynthRig').animation_data.action = null;"),
+        ('slot', "D.objects.get('SynthRig').animation_data.action_slot = null;"),
+        ('add', '''const ad = D.objects.get('GazeTarget').animation_data;
+                   ad.action_blend_type = 'ADD'; ad.nla_tracks.get('Walk').mute = false;'''),
+    ]:
+        for original in ('walk', 'imported'):
+            path = sources / f'{original}-{kind}.blend'
+            with scene('acc_break', sources / f'{original}.blend') as session:
+                script_query(session, change + ' return true;')
+                srun(session, 'session', 'save', path)
+            with scene('acc_broken', path) as session:
+                before = script_query(session, probe)
+                body, face, gaze = before['bindings']
+                if kind == 'add':
+                    assert all(b['action'] and b['slot'] for b in (body, face, gaze))
+                    assert gaze['blend'] == 'ADD' and ['Walk', False] in gaze['tracks']
+                    assert math.dist(before['gazeX'], [-.28, .28, -.28]) < 1e-5, before
+                else:
+                    assert body['action'] == ('Walk.Body' if kind == 'slot' else None) and body['slot'] is None
+                    assert math.dist(before['rootY'], [0, 0, 0]) < 1e-5, before
+                bad = script_query(session, SOURCE_SAMPLE_JS)
+                anchors = bad['clips']['Walk'][::12]
+                assert math.dist([f['bones']['root']['head'][1] for f in anchors], before['rootY']) < 1e-5
+                assert math.dist([f['gazeWorld'][0] for f in anchors], before['gazeX']) < 1e-5
+                assert script_query(session, probe) == before
+                if original == 'walk':
+                    rejects(check_source_walk, bad, 25)
+                else:
+                    rejects(check_reimport, source, bad)
+
+
 def check_missing_channel(root, path):
     doc, binary = load_glb(path)
     check_tracks(doc, 25)
@@ -405,6 +465,7 @@ def run():
             after = twisted['clips']['Walk'][18]['bones']['root']
             assert math.isclose(math.dist(before['axes'][0], after['axes'][0]), math.sqrt(2), abs_tol=1e-5)
             rejects(check_reimport, source, twisted)
+        check_broken_playback(sources, source)
         check_missing_channel(root, path)
         print('Phase 4 acceptance passed')
 

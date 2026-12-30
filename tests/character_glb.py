@@ -19,11 +19,13 @@ from workflow import run
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "examples" / "synthetic-character.js"
 
-SOURCE_SAMPLE_JS = r'''
+_SAMPLE_FRAMES_JS = r'''
 const scene = C.scene;
+const clips = JSON.parse(scene["bk_clips"]);
 const rig = C.scene.objects.find(o => o.type === "ARMATURE");
 const body = C.scene.objects.find(o => o.type === "MESH" && o.data.shape_keys);
-const gaze = D.objects.get(JSON.parse(scene["bk_clips"])[0].aux_actions[0].object);
+const kd = body.data.shape_keys;
+const gaze = D.objects.get(clips[0].aux_actions[0].object);
 const origFrame = scene.frame_current;
 const out = {
   fps: scene.render.fps, fpsBase: scene.render.fps_base,
@@ -41,19 +43,7 @@ function mulPoint(m, v) {
     m[2][0]*v[0] + m[2][1]*v[1] + m[2][2]*v[2] + m[2][3],
   ];
 }
-for (const c of JSON.parse(scene["bk_clips"])) {
-  for (const ad of [rig.animation_data, body.data.shape_keys.animation_data, gaze && gaze.animation_data]) {
-    if (!ad) continue;
-    ad.action = null;
-    for (const tr of ad.nla_tracks) tr.mute = true;
-  }
-  const ba = c.bone_action ? D.actions.get(c.bone_action) : null;
-  const fa = c.face_action ? D.actions.get(c.face_action) : null;
-  const ga = (c.aux_actions && c.aux_actions.length) ? D.actions.get(c.aux_actions[0].action) : null;
-  if (ba) { rig.animation_data.action = ba; rig.animation_data.action_slot = ba.slots[0]; }
-  const kd = body.data.shape_keys;
-  if (fa) { kd.animation_data.action = fa; kd.animation_data.action_slot = fa.slots[0]; }
-  if (ga && gaze) { gaze.animation_data.action = ga; gaze.animation_data.action_slot = ga.slots[0]; }
+function sampleFrames(c) {
   const frames = [];
   for (let f = 1; f <= c.frames; f++) {
     scene.frame_set(f);
@@ -85,6 +75,37 @@ for (const c of JSON.parse(scene["bk_clips"])) {
     frames.push({ frame: f, bones: bonesWorld, verts, sk, gazeWorld: gloc });
   }
   out.clips[c.name] = frames;
+}
+'''
+
+SOURCE_SAMPLE_JS = _SAMPLE_FRAMES_JS + r'''
+if (clips.length !== 1 || clips[0].name !== "Walk" || scene["bk_active_clip"] !== "Walk") {
+  throw new Error("Expected Walk as the only registered and active clip");
+}
+try {
+  sampleFrames(clips[0]);
+} finally {
+  scene.frame_set(origFrame);
+  C.view_layer.update();
+}
+return out;
+'''
+
+MULTI_CLIP_SAMPLE_JS = _SAMPLE_FRAMES_JS + r'''
+if (clips.length < 2) throw new Error("Clip switching requires multiple clips");
+for (const c of clips) {
+  for (const ad of [rig.animation_data, kd.animation_data, gaze && gaze.animation_data]) {
+    if (!ad) continue;
+    ad.action = null;
+    for (const tr of ad.nla_tracks) tr.mute = true;
+  }
+  const ba = c.bone_action ? D.actions.get(c.bone_action) : null;
+  const fa = c.face_action ? D.actions.get(c.face_action) : null;
+  const ga = (c.aux_actions && c.aux_actions.length) ? D.actions.get(c.aux_actions[0].action) : null;
+  if (ba) { rig.animation_data.action = ba; rig.animation_data.action_slot = ba.slots[0]; }
+  if (fa) { kd.animation_data.action = fa; kd.animation_data.action_slot = fa.slots[0]; }
+  if (ga && gaze) { gaze.animation_data.action = ga; gaze.animation_data.action_slot = ga.slots[0]; }
+  sampleFrames(c);
 }
 scene.frame_set(origFrame);
 C.view_layer.update();
@@ -237,11 +258,11 @@ def workflow(root):
     assert built["bones"] == 20 and built["vertices"] > 400, built
     assert len(built["face_shape_keys"]) == 3
 
-    src_before_save = script_query("char_src", SOURCE_SAMPLE_JS)
+    src_before_save = script_query("char_src", MULTI_CLIP_SAMPLE_JS)
     srun("char_src", "session", "save", root / "src.blend")
     srun("char_src", "session", "close")
     srun("char_src", "session", "open", root / "src.blend")
-    src_after_open = script_query("char_src", SOURCE_SAMPLE_JS)
+    src_after_open = script_query("char_src", MULTI_CLIP_SAMPLE_JS)
     assert src_after_open["fps"] == 24 and src_after_open["frameStart"] == 1 and src_after_open["frameEnd"] == 25
     for cn in ("Walk", "Wave"):
         errs = max_pose_errors(src_before_save["clips"][cn], src_after_open["clips"][cn])
@@ -303,7 +324,7 @@ def workflow(root):
     srun("char_imp", "session", "save", root / "imported.blend")
     srun("char_imp", "session", "close")
     srun("char_imp", "session", "open", root / "imported.blend")
-    imp_sampled = script_query("char_imp", SOURCE_SAMPLE_JS)
+    imp_sampled = script_query("char_imp", MULTI_CLIP_SAMPLE_JS)
     assert imp_sampled["fps"] == 24, imp_sampled["fps"]
     roundtrip = root / "roundtrip.glb"
     srun("char_imp", "export", roundtrip)
