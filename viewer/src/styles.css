@@ -743,6 +743,119 @@ kbd {
 }
 
 /* Comparison and reference layers */
+.clip-link,
+#return-viewer {
+  display: block;
+  color: var(--blue);
+  font-weight: 600;
+}
+.clip-link {
+  margin-bottom: var(--gutter);
+}
+#app[data-mode='clips'] :is(.topbar, .tool-rail, .inspector, .stage-top, .stage-bottom) {
+  display: none;
+}
+#app[data-mode='clips'] .workspace {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+#app[data-mode='clips'] .stage {
+  --dock: 0px;
+  --bar: 64px;
+}
+#clip-header,
+#clip-sources > div,
+#clip-sources label {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-width: 0;
+}
+#clip-header,
+#clip-sources {
+  padding: 0 var(--gutter);
+  height: var(--bar);
+  border-bottom: var(--line);
+  background: white;
+}
+#clip-header .mode-switch {
+  margin-left: auto;
+}
+#clip-header [aria-pressed='true'] {
+  background: white;
+  color: var(--blue);
+  box-shadow: var(--shadow);
+}
+#clip-sources {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: calc(2 * var(--gutter));
+}
+#clip-sources > div {
+  justify-content: space-between;
+}
+#clip-sources label {
+  position: relative;
+  gap: 8px;
+  font-weight: 600;
+  height: 34px;
+  color: var(--blue);
+}
+#clip-sources label:hover,
+#clip-sources label:focus-within {
+  background: var(--info);
+  outline: 2px solid var(--brand);
+}
+#clip-sources label span + span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-decoration: underline;
+}
+#clip-sources input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+#clip-sources output {
+  width: auto;
+  text-align: left;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#app[data-mode='clips'] .canvas-host::after {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * var(--bar)) auto 0 50%;
+  border-left: var(--line);
+  pointer-events: none;
+}
+#app[data-mode='clips'] .stage-state {
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+#app[data-mode='clips'][data-model-state='error'] .stage-state {
+  color: var(--red);
+}
+@media (max-width: 800px) {
+  #clip-sources > div {
+    display: grid;
+    gap: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #clip-sources output {
+    font-size: clamp(9px, 2.45vw, 12px);
+    white-space: normal;
+  }
+  #clip-header {
+    gap: 6px;
+  }
+  #return-viewer:not([hidden]) + h1 {
+    display: none;
+  }
+}
 #review-content {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

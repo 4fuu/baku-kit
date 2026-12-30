@@ -341,7 +341,7 @@ export class SceneView {
   };
 
   private pickPart(clientX: number, clientY: number): string | null {
-    if (!this.modelRoot) {
+    if (!this.modelRoot || this.clips) {
       return null;
     }
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -371,6 +371,15 @@ export class SceneView {
     return this.timeline?.state ?? null;
   }
 
+  get clips() {
+    return this.timeline?.comparison ?? null;
+  }
+
+  setNormalized(normalized: boolean): void {
+    this.timeline?.setNormalized(normalized);
+    this.refreshPose();
+  }
+
   togglePlayback(): void {
     if (!this.timeline) return;
     this.timeline.toggle(performance.now());
@@ -385,8 +394,12 @@ export class SceneView {
 
   private refreshPose(): void {
     if (!this.modelRoot || !this.modelInfo) return;
-    updatePoseBounds(this.modelRoot, this.modelInfo, this.partByObject);
-    this.refreshHelpers();
+    if (this.clips) {
+      this.invalidate();
+    } else {
+      updatePoseBounds(this.modelRoot, this.modelInfo, this.partByObject);
+      this.refreshHelpers();
+    }
     this.callbacks.onPose?.();
   }
 
@@ -399,6 +412,23 @@ export class SceneView {
     const controlsMoved = this.controls.update();
     if (this.needsRender || controlsMoved) {
       this.needsRender = false;
+      if (this.clips && this.modelRoot) {
+        const [left, right] = this.modelRoot.children;
+        const width = this.host.clientWidth / 2;
+        const height = this.host.clientHeight;
+        this.renderer.setScissorTest(true);
+        for (const x of [0, width]) {
+          left!.visible = x === 0;
+          right!.visible = x !== 0;
+          this.renderer.setViewport(x, 0, width, height);
+          this.renderer.setScissor(x, 0, width, height);
+          this.renderer.render(this.scene, this.camera);
+        }
+        left!.visible = true;
+        this.renderer.setScissorTest(false);
+        this.renderer.setViewport(0, 0, width * 2, height);
+        return;
+      }
       this.updateDimensionLabels();
       this.renderer.render(this.scene, this.camera);
     }
@@ -413,7 +443,7 @@ export class SceneView {
     const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height, false);
-    const aspect = width / height;
+    const aspect = width / height / (this.clips ? 2 : 1);
 
     this.perspectiveCamera.aspect = aspect;
     this.perspectiveCamera.updateProjectionMatrix();
@@ -511,6 +541,19 @@ export class SceneView {
     this.refreshHelpers();
     this.invalidate();
     return this.modelInfo;
+  }
+
+  setClips(left: { root: THREE.Object3D; timeline: Timeline }, right: { root: THREE.Object3D; timeline: Timeline }): void {
+    this.setDimensionsEnabled(false);
+    const pair = new THREE.Group().add(left.root, right.root);
+    const info = this.setModel(pair, null, null);
+    this.timeline = Timeline.pair(left.timeline, right.timeline);
+    this.timeline.seek(this.timeline.frames);
+    info.box.expandByObject(pair, true);
+    this.timeline.seek(1);
+    this.callbacks.onPose?.();
+    this.resize();
+    this.fitAll('iso');
   }
 
   clearModel(): void {
@@ -794,6 +837,9 @@ export class SceneView {
   }
 
   fitAll(preset?: ViewPreset): void {
+    if (this.clips && this.modelRoot && this.modelInfo) {
+      this.modelInfo.box.expandByObject(this.modelRoot, true);
+    }
     if (!this.modelInfo || this.modelInfo.box.isEmpty()) {
       return;
     }

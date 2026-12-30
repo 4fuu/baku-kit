@@ -5,6 +5,7 @@ export class Timeline {
   private readonly action;
   private startMs: number | null = null;
   private frame = 1;
+  private follower?: { timeline: Timeline; side: 'left' | 'right'; normalized: boolean };
 
   private constructor(root: Object3D, clip: AnimationClip, readonly fps: number, readonly frames: number) {
     this.mixer = new AnimationMixer(root);
@@ -20,6 +21,38 @@ export class Timeline {
     const frames = Number.isSafeInteger(bk_frames) && bk_frames > 0
       ? bk_frames : Math.round(clip.duration * fps) + 1;
     return frames > 1 ? new Timeline(root, clip, fps, frames) : null;
+  }
+
+  static pair(left: Timeline, right: Timeline): Timeline {
+    const leftLeads = left.duration >= right.duration;
+    const clock = leftLeads ? left : right;
+    clock.follower = { timeline: leftLeads ? right : left, side: leftLeads ? 'right' : 'left', normalized: false };
+    return clock;
+  }
+
+  private get duration() {
+    return (this.frames - 1) / this.fps;
+  }
+
+  private get position() {
+    const time = (this.frame - 1) / this.fps;
+    return { time, frame: Math.floor(this.frame + 1e-9), frames: this.frames, fps: this.fps, progress: time / this.duration };
+  }
+
+  get comparison() {
+    if (!this.follower) return null;
+    const { side, timeline, normalized } = this.follower;
+    return {
+      mode: normalized ? 'normalized' : 'elapsed',
+      left: side === 'left' ? timeline.position : this.position,
+      right: side === 'right' ? timeline.position : this.position,
+    };
+  }
+
+  setNormalized(normalized: boolean): void {
+    if (!this.follower) return;
+    this.follower.normalized = normalized;
+    this.seek(this.frame);
   }
 
   get state() {
@@ -51,11 +84,17 @@ export class Timeline {
   private sample(frame: number): void {
     this.frame = frame;
     if (frame === this.frames) this.startMs = null;
-    this.action.time = this.state.time;
+    this.action.time = frame === this.frames ? this.action.getClip().duration : this.state.time;
     this.mixer.update(0);
+    if (this.follower) {
+      const { timeline, normalized } = this.follower;
+      const time = normalized ? this.position.progress * timeline.duration : this.state.time;
+      timeline.seek(time >= timeline.duration ? timeline.frames : 1 + time * timeline.fps);
+    }
   }
 
   dispose(): void {
+    this.follower?.timeline.dispose();
     this.mixer.stopAllAction();
     this.mixer.uncacheRoot(this.mixer.getRoot());
   }
