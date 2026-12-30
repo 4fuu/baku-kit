@@ -17,8 +17,9 @@ from physics import FLOOR, SHEET, STALE, UNBAKED, sim
 
 def cli_result(session, *args):
     import subprocess
+    extra = ["--no-start"] if os.environ.pop("_GATE_TEST_NO_START", "") else []
     proc = subprocess.run(
-        [os.environ.get("BK", "bk"), "--json", "--session", session, *args],
+        [os.environ.get("BK", "bk"), "--json", "--session", session, *extra, *args],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -140,6 +141,39 @@ return true;
         assert drc_st != 0 and d_st["error"]["code"] == STALE, d_st
         assert not pkg_stale.exists() and d_st["data"]["published"] is False
 
+        # Verify `--no-start` cannot bypass the stale render or delivery gates on a live session.
+        sentinel_ns = root / "sentinel_no_start.png"
+        sentinel_ns.write_bytes(b"KEEP_ME_NO_START")
+        import hashlib
+        sha_ns_before = hashlib.sha256(sentinel_ns.read_bytes()).hexdigest()
+        os.environ["_GATE_TEST_NO_START"] = "1"
+        r_ns, rc_ns = cli_result(
+            "gate_cloth", "render", "--path", str(sentinel_ns),
+            "--device", "CPU", "--engine", "CYCLES", "--width", "64", "--height", "64", "--samples", "1",
+        )
+        os.environ.pop("_GATE_TEST_NO_START", None)
+        assert rc_ns != 0 and r_ns["error"]["code"] == STALE, ("--no-start bypassed stale render gate", r_ns)
+        assert hashlib.sha256(sentinel_ns.read_bytes()).hexdigest() == sha_ns_before
+
+        # Unbaked + --no-start must also block on CPU and GPU device requests.
+        srun("gate_unbaked_ns", "session", "reset")
+        script_query("gate_unbaked_ns", (FLOOR + SHEET).replace("return true;", "return true;"))
+        sim("gate_unbaked_ns", "setup", colliders=[dict(object="Floor")],
+            cloth=dict(object="Sheet", pin_vertices=[0, 29], quality=5, gravity_factor=1))
+        for dev in ("CPU", "GPU"):
+            os.environ["_GATE_TEST_NO_START"] = "1"
+            r_u, rc_u = cli_result(
+                "gate_unbaked_ns", "render", "--path", str(root / f"unbaked_ns_{dev}.png"),
+                "--device", dev, "--engine", "CYCLES", "--width", "64", "--height", "64", "--samples", "1",
+            )
+            os.environ.pop("_GATE_TEST_NO_START", None)
+            assert rc_u != 0 and r_u["error"]["code"] == UNBAKED, ("unbaked --no-start", dev, r_u)
+            assert not (root / f"unbaked_ns_{dev}.png").exists()
+        # `deliver --profile web` blocked too, not only film.
+        d_web, drc_web = cli_result("gate_unbaked_ns", "deliver", str(deliver_root / "unbaked_web_pkg"), "--profile", "web")
+        assert drc_web != 0 and d_web["error"]["code"] == UNBAKED and not (deliver_root / "unbaked_web_pkg").exists()
+        srun("gate_unbaked_ns", "session", "close")
+
         # Rebake clears stale state and re-allows render.
         sim("gate_cloth", "bake")
         assert sim("gate_cloth", "verify")["valid"]
@@ -150,7 +184,7 @@ return true;
         assert rc_re == 0 and r_re["ok"], r_re
         srun("gate_cloth", "session", "close")
 
-        print("render/deliver gate checks passed (static pass, unbaked block, bake pass, stale block incl. overwrite protection, rebake pass)")
+        print("render/deliver gate checks passed (static pass, unbaked block, --no-start unbaked/stale block, GPU/web block, overwrite protection, rebake pass)")
 
 
 if __name__ == "__main__":

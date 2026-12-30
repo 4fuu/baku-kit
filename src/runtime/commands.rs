@@ -1035,15 +1035,13 @@ pub fn render(config: &Config, command: RenderCmd) -> CommandResult {
 
         let submission = {
             let _lock = acquire_writer_lock(config, session, None)?;
-            if !config.force_no_start {
-                let temp = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
-                let blend = temp.path().join("render_scene.blend");
-                crate::scene::save_copy(adapter, session, &blend)?;
-                let decision =
-                    crate::scene::run_sim_gate_on_blend(adapter, &blend, "render", &device, false)?;
-                if !decision.allowed {
-                    return Err(crate::scene::sim_gate_error(&decision));
-                }
+            let temp = tempfile::tempdir().map_err(|e| io_error(e.to_string()))?;
+            let blend = temp.path().join("render_scene.blend");
+            crate::scene::save_copy(adapter, session, &blend)?;
+            let decision =
+                crate::scene::run_sim_gate_on_blend(adapter, &blend, "render", &device, false)?;
+            if !decision.allowed {
+                return Err(crate::scene::sim_gate_error(&decision));
             }
             ba_call(
                 adapter,
