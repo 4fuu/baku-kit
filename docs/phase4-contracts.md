@@ -48,7 +48,9 @@ Moving a collider can leave cloth marked `is_baked:true,is_outdated:false`. Conv
 
 `bk render` checks a disposable copy before submitting the live job. `bk deliver` checks the frozen source before building artifacts. Both use [the gate report](../scripts/sim.js) and [Rust policy](../src/sim_gate.rs), with live evaluation disabled. Stale caches take priority over unbaked ones. An explicit live CPU preview policy query renders nothing. GPU requests exercised the gate on a CPU host; only CPU Cycles rendering was tested.
 
-`bk export` checks clip data, not simulation readiness. `bk anim-deliver` bakes on its own copy rather than repairing the source cache. The `web` and `mobile` profiles of `bk deliver` also compare static vertex bounds against evaluated geometry and can block a valid character clip. See [delivery limits](delivery.md#animation-packages).
+`bk anim-deliver` rejects stale source caches and checks the selected character tracks before baking. It can bake an unbaked simulation on the copy. It then reopens `baked/source.blend` and verifies the caches before rendering. The [delivery test](../tests/anim_delivery.py) compares the replay with the reopened scene and checks that the original controls still work.
+
+`bk export` checks clip data, not simulation readiness. The `web` and `mobile` profiles of `bk deliver` also compare static vertex bounds against evaluated geometry and can block a valid character clip. See [delivery limits](delivery.md#animation-packages).
 
 ## Baku 0.7.5 scripting constraints
 
