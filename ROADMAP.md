@@ -111,21 +111,48 @@ Keep the script as the source of truth after export. Never overwrite hand edits 
 
 ## Phase 4: Rigging, animation and physics
 
+### 4A: Mechanical motion
+
+- [x] Animate a [cabinet](examples/cabinet.js) with [keyed hinges and rails](examples/cabinet-motion.json). Keep the hinge pivot fixed, enforce travel limits and make handles follow their parents. Play, pause, scrub and step through the clip in the viewer.
+
+**Verified on Linux x64 with Baku 0.7.5:** In the [cabinet walkthrough](docs/modeling.md#mechanical-motion), the door opened 95° and the drawer extended 32 cm at frame 49. The editable source and reimported GLB matched at seven sampled frames across three seconds (frames 1–73 at 24 fps). The [motion regression test](tests/motion.py) covers the export and reimport workflow.
+
+### 4B: Synchronized clip review
+
+- [ ] Compare the same door opening over two seconds at 24 fps and four seconds at 30 fps. Pause, scrub and step both clips together. Default to elapsed time: at one second the clips should be 50% and 25% complete. Switch to normalized progress: at 50% the clips should show one and two seconds respectively.
+- [ ] Produce side-by-side video, pose sheets and trajectories for matching parts or joints. Check that the handle follows an arc while the hinge stays fixed.
+
+### 4C: Skeletons and controls
+
+- [ ] Build a mirrored arm rig from a template. Edit bones, joint positions, names and the rest pose. Switch between inverse and forward kinematics (IK/FK) without a jump in wrist position or orientation.
+- [ ] Add constraints and drivers. Drive two fingers from one grip control, verify their limits and reopen the scene to check that the control still works.
+
+### 4D: Skinning
+
+- [ ] Generate weights, mirror them and transfer them to a second mesh. Locate unbound vertices and bad influences during an elbow bend and a squat. Correct the weights manually, normalize them and verify the influence limit on each vertex.
+
+### 4E: Body poses and facial animation
+
+- [ ] Save and reuse body poses from a pose library. Blend facial shape keys and keyframe gaze and mouth movement. Reset the expression without changing the body pose, then reset the body without losing the facial animation.
+
+### 4F: Clip editing and retargeting
+
+- [ ] Edit keyframes and curves, trim and loop a walk, then blend into another clip. Check the loop boundary for a pose jump and verify that root motion preserves the intended travel distance.
+- [ ] Map bones and retarget the walk to a character with different proportions. Compare both walks using 4B and measure foot sliding during ground contact.
+
 When a reference video is available, use it as a visual guide for hand-keyed animation. Identify key poses and their timestamps, block out the motion, then compare the preview with the reference at matching times. For a jump, check the crouch, takeoff, apex and landing. This workflow requires no automatic motion extraction.
 
-| Area | Planned capabilities | Acceptance example |
-| --- | --- | --- |
-| Mechanical motion | Pivots, parenting, rails, limits, constraints and drivers | A cabinet handle follows the door while its hinge stays fixed and respects its limits. |
-| Skeletons | Bone and joint editing, mirrored naming, rest poses, rig templates and IK/FK switching | The wrist follows its target without a pose jump when controls switch. |
-| Skinning | Automatic weights, manual correction, normalization, influence limits, mirroring, transfer and unbound vertex detection | Elbow bends and squats expose incorrect weights by location. |
-| Poses and faces | Pose libraries, shape keys, expression blending, gaze and mouth keyframes | Facial and body poses can be layered and reset independently. |
-| Motion | Frame rates, keyframes, curves, trimming, loops, blending, root motion, bone mapping and retargeting | Transfer a walk between characters of different proportions and check foot sliding. |
-| Physics | Rigid and soft bodies, colliders, cloth pins and seams, gravity, wind, caches and baking | Changing a collider invalidates the cache. Rebaking restores frame-by-frame review. |
-| Delivery | Timeline playback, pose sheets, sequence renders, constraint and simulation baking, clip export | Reopen the source and inspect exported duration, frame rate, skeleton and sampled poses. |
+### 4G: Physics and simulation caches
 
-Compare clips at different frame rates and durations. Default to elapsed time to preserve speed differences. Offer normalized progress to compare equivalent poses. Support synchronized pause, scrubbing and stepping, side-by-side video, pose sheets and trajectories for matching joints.
+- [ ] Test rigid and soft bodies against a collider under gravity. Pin and seam cloth, add wind and bake the result. Change the collider and verify that the old cache is rejected. Rebake, reopen and replay the cloth frame by frame.
+- [ ] Detect unbaked simulations before GPU rendering and offer a supported bake or CPU path. Verify that a stale cache cannot silently produce a final render.
 
-Distinguish editable controls, baked motion and render-only effects. Check for unbaked simulations before GPU rendering and offer a supported bake or CPU path. Extend code generation only to supported material, rig and keyframe operations recorded by Baku Kit.
+### 4H: Animation delivery and replay
+
+- [ ] Bake constraints and simulations on a copy, render a sequence and export supported clips. Distinguish editable controls, baked motion and render-only effects. Reopen the source and confirm that its controls remain editable.
+- [ ] Extend code generation only to supported material, rig and keyframe operations recorded by Baku Kit. Replay the generated script in a clean session and compare sampled poses. Report unsupported edits and skip dependent steps.
+
+**Phase 4 acceptance:** Compare two walks at different speeds, replay baked cloth after reopening the scene and reimport the exported character clip. Check duration, frame rate, skeleton and sampled poses against the source. A missing track or stale simulation must block delivery.
 
 ## Phase 5: Optional generators
 
