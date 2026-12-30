@@ -41,6 +41,15 @@
       </div>
     </header>
 
+    <header id="clip-header" hidden>
+      <a href="?" id="return-viewer">Baku Kit Viewer</a>
+      <h1>Clip review</h1>
+      <div class="mode-switch" role="group" aria-label="Synchronization">
+        <button class="mode-btn" id="elapsed" aria-pressed="true" title="Pause here and match seconds. The shorter clip holds its final pose.">Elapsed</button>
+        <button class="mode-btn" id="normalized" aria-pressed="false" title="Pause here and match each clip’s percentage at the current slider position.">Normalized</button>
+      </div>
+      <button class="btn" id="clip-fit" data-icon="fit" title="Fit both clips" aria-label="Fit both clips"></button>
+    </header>
     <main class="workspace">
       <nav class="tool-rail" aria-label="Viewport tools">
         <div class="rail-group">
@@ -67,6 +76,16 @@
 
       <section class="stage-column" aria-label="3D review viewport">
         <div class="stage" id="stage" data-mode="model">
+          <div id="clip-sources" hidden>
+            <div>
+              <label><span class="variant-tag">A</span><span id="left-name">Choose left GLB</span><input type="file" accept=".glb" id="left-file" aria-label="Choose left GLB"></label>
+              <output id="left-readout"></output>
+            </div>
+            <div>
+              <label><span class="variant-tag variant-tag--b">B</span><span id="right-name">Choose right GLB</span><input type="file" accept=".glb" id="right-file" aria-label="Choose right GLB"></label>
+              <output id="right-readout"></output>
+            </div>
+          </div>
           <div class="canvas-host" id="canvas-host"></div>
           <div class="overlay-layer" id="overlay-layer" aria-hidden="true" hidden>
             <img id="overlay-image" alt="" draggable="false" decoding="async">
@@ -216,6 +235,7 @@
           </section>
 
           <section class="panel" id="panel-review" role="tabpanel" aria-labelledby="tab-review" hidden>
+            <a class="clip-link" href="?clips">Compare two animated GLBs</a>
             <div id="review-content"></div>
           </section>
         </div>

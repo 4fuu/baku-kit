@@ -4,6 +4,17 @@ Phase 1 browser client for reviewing Baku Kit scenes. It is a single TypeScript 
 
 This directory contains the browser client only. The Rust host and server are separate concerns.
 
+## Compare two animations
+
+Open `dist/index.html` directly and choose a GLB on each side. Files stay in the browser. From the hosted viewer, choose **Review → Compare two animated GLBs** (`?clips`). To preload a pair over HTTP, put the files beside the HTML and open `index.html?left=fast.glb&right=slow.glb`. Each name must start with an ASCII letter, digit, `_` or `-`, may also contain dots, and must end in `.glb`. Clip review skips manifest polling.
+
+Use self-contained [Baku mechanical exports](../docs/modeling.md#mechanical-motion) with one `Motion` animation. Each rotation or translation track must target a node in the scene and span zero to `(bk_frames - 1) / bk_fps` seconds using the scene extras. Missing clocks, dropped channels and inconsistent track times stop playback.
+
+Drag or zoom either side to move the shared camera. Play, pause, scrub and step control both clips. The longer clip sets the slider range, playback duration and step size (one of its frames; left wins ties). The other mixer interpolates at the mapped time. Each readout shows seconds, the one-based frame at or immediately before that time, and progress. Scrubbing, stepping and switching modes pause playback. Switching keeps the slider position. Play at the end restarts both clips.
+
+- **Elapsed** matches seconds and holds the shorter clip at its last pose. With 49 frames at 24 fps and 121 at 30 fps, slider frame 31 shows one second on each side: 50% and 25%.
+- **Normalized** matches progress. At slider frame 61 both clips are halfway through: one second on the left and two on the right.
+
 ## Embedding contract
 
 Serve `dist/index.html` as the response for the viewer route. The client resolves `manifest.json` relative to `document.baseURI`, so serving the page at `/` makes it read `/manifest.json`, while serving it at `/viewer/index.html` makes it read `/viewer/manifest.json`. It never writes to the server.

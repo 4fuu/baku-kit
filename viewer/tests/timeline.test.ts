@@ -1,12 +1,57 @@
 import { describe, expect, it } from 'vitest';
 import { AnimationClip, BoxGeometry, Group, Mesh, VectorKeyframeTrack } from 'three';
 import { Timeline } from '../src/timeline';
+import { clipNames } from '../src/motion';
 import { buildModelIndex, updatePoseBounds } from '../src/model-index';
 
 describe('mechanical playback', () => {
   const clip = new AnimationClip('Lift', 2, [
     new VectorKeyframeTrack('Arm.position', [0, 2], [0, 1, 0, 0, 5, 0]),
   ]);
+
+  it.each([true, false])('drives both mixers from the longer clip (fast on left: %s)', fastLeft => {
+    const fast = new Group();
+    const slow = new Group();
+    fast.name = slow.name = 'Arm';
+    fast.userData = { bk_fps: 24, bk_frames: 49 };
+    slow.userData = { bk_fps: 30, bk_frames: 121 };
+    const a = Timeline.create(fast, clip)!;
+    const b = Timeline.create(slow, new AnimationClip('Slow', 4, [
+      new VectorKeyframeTrack('Arm.position', [0, 4], [0, 1, 0, 0, 5, 0]),
+    ]))!;
+    const clock = fastLeft ? Timeline.pair(a, b) : Timeline.pair(b, a);
+    const side = fastLeft ? 'left' : 'right';
+    clock.toggle(100);
+    clock.tick(1100);
+    expect(clock.comparison?.[side]).toMatchObject({ frame: 25, time: 1, progress: 0.5 });
+    expect(clock.comparison?.[fastLeft ? 'right' : 'left']).toMatchObject({ frame: 31, time: 1, progress: 0.25 });
+    expect([fast.position.y, slow.position.y]).toEqual([3, 2]);
+    clock.tick(3100);
+    expect([fast.position.y, slow.position.y]).toEqual([5, 4]);
+    clock.setNormalized(true);
+    expect(clock.state).toMatchObject({ playing: false, frame: 91 });
+    expect(fast.position.y).toBe(4);
+    clock.seek(61);
+    expect(clock.comparison?.[side]).toMatchObject({ frame: 25, time: 1, progress: 0.5 });
+    expect([fast.position.y, slow.position.y]).toEqual([3, 3]);
+    clock.seek(62);
+    expect(clock.comparison?.[side].frame).toBe(25);
+    expect(fast.position.y).toBeCloseTo(3 + 1 / 30);
+    clock.seek(122);
+    expect([fast.position.y, slow.position.y]).toEqual([5, 5]);
+    clock.toggle(5000);
+    expect([fast.position.y, slow.position.y]).toEqual([1, 1]);
+    clock.dispose();
+    expect([fast.position.y, slow.position.y]).toEqual([0, 0]);
+  });
+
+  it('accepts only two unambiguous sibling GLB names', () => {
+    expect(clipNames(new URLSearchParams('left=a-1.glb&right=b_2.GLB'))).toEqual(['a-1.glb', 'b_2.GLB']);
+    for (const name of ['../a.glb', '%2fa.glb', 'a%5Cb.glb', 'https://example.org/a.glb', 'a.glb&left=b.glb', 'a.png', '']) {
+      expect(() => clipNames(new URLSearchParams(`left=${name}&right=b.glb`))).toThrow();
+    }
+    expect(() => clipNames(new URLSearchParams('left=a.glb'))).toThrow();
+  });
 
   it('samples one-based frames, holds the end pose, and restarts without wrapping on seek', () => {
     const arm = new Group();

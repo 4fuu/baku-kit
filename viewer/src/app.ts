@@ -12,6 +12,7 @@ import {
 } from './format';
 import { iconMarkup, icons, logoMarkup, type IconName } from './icons';
 import { LatestLoad } from './latest-load';
+import { clipNames, loadMotion } from './motion';
 import {
   comparisonSignature,
   manifestSignature,
@@ -52,6 +53,7 @@ type BlockingState = 'connecting' | 'reconnect' | 'loading' | 'empty' | 'manifes
 
 export interface ViewerSnapshot {
   playback: SceneView['playback'];
+  clips: SceneView['clips'];
   version: string;
   manifestUrl: string;
   connection: ConnectionState;
@@ -65,7 +67,7 @@ export interface ViewerSnapshot {
   glb: string | null;
   manifestError: string | null;
   comparison: ResolvedComparison | null;
-  mode: 'model' | 'compare';
+  mode: 'model' | 'compare' | 'clips';
   inspectorTab: InspectorTab;
   compareTab: CompareTab;
   referenceOverlay: boolean;
@@ -311,8 +313,85 @@ export class ViewerApp {
       backoffMs: [1000, 2000, 4000, 6000],
     });
 
-    this.renderAll();
-    this.poller.start();
+    const params = new URLSearchParams(location.search);
+    if (location.protocol === 'file:' || params.has('clips') || params.has('left') || params.has('right')) {
+      this.openClips(params);
+    } else {
+      this.renderAll();
+      this.poller.start();
+    }
+  }
+
+  private openClips(params: URLSearchParams): void {
+    document.title = 'Clip review · Baku Kit Viewer';
+    $id('app').dataset.mode = 'clips';
+    $id('clip-header').hidden = $id('clip-sources').hidden = false;
+    $id('return-viewer').hidden = location.protocol === 'file:';
+    this.connection = 'online';
+    this.dimensionsEnabled = false;
+    const state = $id('stage-state');
+    state.setAttribute('role', 'status');
+    const sources: Partial<Record<'left' | 'right', string | File>> = {};
+    let request: AbortController | undefined;
+    const show = (phase: ModelPhase, text: string) => {
+      this.modelPhase = phase;
+      $id('app').dataset.modelState = phase;
+      $id('app').dataset.status = this.getPrimaryStatus();
+      state.hidden = phase === 'ready';
+      state.textContent = text;
+      for (const id of ['elapsed', 'normalized', 'clip-fit']) $id<HTMLButtonElement>(id).disabled = !state.hidden;
+      this.renderTimeline();
+    };
+    const load = async () => {
+      request?.abort();
+      request = new AbortController();
+      const { signal } = request;
+      this.view.clearModel();
+      for (const side of ['left', 'right'] as const) {
+        const source = sources[side];
+        if (source) $id(`${side}-name`).textContent = typeof source === 'string' ? source : source.name;
+        $id(`${side}-readout`).textContent = '';
+      }
+      if (!sources.left || !sources.right) {
+        show('none', 'Choose a Baku Motion GLB for each side to begin.');
+        return;
+      }
+      show('loading', 'Loading both clips…');
+      const results = await Promise.allSettled([loadMotion(sources.left, signal), loadMotion(sources.right, signal)]);
+      const [left, right] = results;
+      if (!signal.aborted && left.status === 'fulfilled' && right.status === 'fulfilled') {
+        this.view.setClips(left.value, right.value);
+        show('ready', '');
+        return;
+      }
+      for (const [i, result] of results.entries()) {
+        if (result.status === 'fulfilled') {
+          result.value.timeline.dispose();
+          disposeObject3D(result.value.root);
+        } else if (!signal.aborted) {
+          show('error', `${i === 0 ? 'Left' : 'Right'} clip: ${errorMessage(result.reason)}`);
+        }
+      }
+    };
+    for (const side of ['left', 'right'] as const) {
+      const input = $id<HTMLInputElement>(`${side}-file`);
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        sources[side] = file;
+        input.value = '';
+        void load();
+      };
+    }
+    $id('elapsed').onclick = () => this.view.setNormalized(false);
+    $id('normalized').onclick = () => this.view.setNormalized(true);
+    $id('clip-fit').onclick = () => this.view.fitAll('iso');
+    try {
+      if (params.has('left') || params.has('right')) [sources.left, sources.right] = clipNames(params);
+      void load();
+    } catch (error) {
+      show('error', errorMessage(error));
+    }
   }
 
   private bindEvents(): void {
@@ -1081,6 +1160,9 @@ export class ViewerApp {
   // ---------------------------------------------------------------------------
 
   private getPrimaryStatus(): PrimaryStatus {
+    if (!$id('clip-header').hidden) {
+      return this.modelPhase === 'ready' ? 'live' : this.modelPhase === 'none' ? 'empty' : this.modelPhase;
+    }
     return derivePrimaryStatus({
       connection: this.connection,
       manifest: this.manifest,
@@ -1292,6 +1374,18 @@ export class ViewerApp {
     $id<HTMLButtonElement>('first-frame').disabled = $id<HTMLButtonElement>('previous-frame').disabled = frame === 1;
     $id<HTMLButtonElement>('last-frame').disabled = $id<HTMLButtonElement>('next-frame').disabled = frame === frames;
     const readout = $id('frame-readout');
+    const clips = this.view.clips;
+    if (clips) {
+      for (const side of ['left', 'right'] as const) {
+        const clip = clips[side];
+        const percent = Number((clip.progress * 100).toFixed(2));
+        $id(`${side}-readout`).textContent = `${clip.time.toFixed(3)} s · ${clip.frame} / ${clip.frames} · ${percent}%`;
+        $id(`${side}-name`).title = `${clip.fps} fps`;
+      }
+      for (const mode of ['elapsed', 'normalized']) $id(mode).setAttribute('aria-pressed', String(clips.mode === mode));
+      readout.textContent = `Step: 1/${fps} s · ${frames} frames`;
+      return;
+    }
     readout.textContent = `${time.toFixed(3)} s · ${frame} / ${frames}`;
     readout.title = `${fps} fps`;
     readout.style.minWidth = `${((frames - 1) / fps).toFixed(3).length + 2 * String(frames).length + 8}ch`;
@@ -1951,6 +2045,7 @@ export class ViewerApp {
     const activeStatus = this.getPrimaryStatus();
     return {
       playback: this.view.playback,
+      clips: this.view.clips,
       version: this.version,
       manifestUrl: this.manifestUrl,
       connection: this.connection,
@@ -1964,7 +2059,7 @@ export class ViewerApp {
       glb: this.manifest?.glb ?? null,
       manifestError: this.manifest?.error ?? null,
       comparison: this.comparison ? { ...this.comparison } : null,
-      mode: this.compareMode ? 'compare' : 'model',
+      mode: !$id('clip-header').hidden ? 'clips' : this.compareMode ? 'compare' : 'model',
       inspectorTab: this.inspectorTab,
       compareTab: this.compareTab,
       referenceOverlay: this.referenceOverlay && !this.compareMode,
@@ -1978,7 +2073,7 @@ export class ViewerApp {
         readyRevision: this.modelReady?.revision ?? null,
         targetUrl: this.loadTarget?.url ?? null,
         targetRevision: this.loadTarget?.revision ?? null,
-        error: this.loadError?.message ?? null,
+        error: activeStatus === 'error' && !$id('clip-header').hidden ? $id('stage-state').textContent : this.loadError?.message ?? null,
         errorUrl: this.loadError?.url ?? null,
         progress: this.loadProgress,
       },
