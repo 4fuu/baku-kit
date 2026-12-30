@@ -12,7 +12,7 @@ import {
 } from './format';
 import { iconMarkup, icons, logoMarkup, type IconName } from './icons';
 import { LatestLoad } from './latest-load';
-import { clipNames, loadMotion } from './motion';
+import { clipNames, loadReviewClip } from './motion';
 import {
   comparisonSignature,
   manifestSignature,
@@ -357,7 +357,7 @@ export class ViewerApp {
         return;
       }
       show('loading', 'Loading both clips…');
-      const results = await Promise.allSettled([loadMotion(sources.left, signal), loadMotion(sources.right, signal)]);
+      const results = await Promise.allSettled([loadReviewClip(sources.left, signal), loadReviewClip(sources.right, signal)]);
       const [left, right] = results;
       if (!signal.aborted && left.status === 'fulfilled' && right.status === 'fulfilled') {
         this.view.setClips(left.value, right.value);

@@ -23,6 +23,12 @@ const PICKING: &str = include_str!("../scripts/picking.js");
 const UV: &str = include_str!("../scripts/uv.js");
 const VALIDATION: &str = include_str!("../scripts/validation.js");
 const MATERIAL: &str = include_str!("../scripts/material.js");
+const RIG_JS: &str = include_str!("../scripts/rig.js");
+const SKIN_JS: &str = include_str!("../scripts/skin.js");
+const POSE_JS: &str = include_str!("../scripts/pose.js");
+const KEYFRAME_JS: &str = include_str!("../scripts/keyframe.js");
+const CLIP_JS: &str = include_str!("../scripts/clip.js");
+const SIM_JS: &str = include_str!("../scripts/sim.js");
 
 #[derive(Debug, Subcommand)]
 pub enum Model {
@@ -51,6 +57,54 @@ pub enum Model {
     Motion {
         /// JSON object with fps, frames and tracks, @FILE or - for stdin
         clip: String,
+    },
+    /// Build, edit and control skeletons (IK/FK, constraints, drivers, limits)
+    Rig {
+        /// Rig action (for example template, edit_bones, ik_fk, grip_driver, inspect)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Generate, mirror, transfer, audit and correct skin weights
+    Skin {
+        /// Skin action (for example generate, mirror, transfer, audit, set_weights, normalize, limit)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Save, load and apply body poses or reset body/expression state
+    Pose {
+        /// Pose action (library_save, library_list, library_load, apply, reset_body, reset_expression, inspect)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Keyframe bones or facial shape keys and blend facial shape keys
+    Keyframe {
+        /// Keyframe action (bones, shape_keys, blend, gaze_mouth, inspect)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Edit and retarget motion clips (curves, trim, loop, blend, retarget, foot-slide)
+    Clip {
+        /// Clip action (inspect, measure, foot_slide, curves, trim, loop, blend, retarget, map_bones)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
+    },
+    /// Configure, bake, replay and verify rigid, soft-body and cloth simulations
+    Sim {
+        /// Simulation action (setup, bake, bake_all, inspect, verify, replay, gate)
+        action: String,
+        /// JSON object with action options, @FILE or - for stdin
+        #[arg(default_value = "{}")]
+        options: String,
     },
     /// Generate a procedural geometry part with stable names and IDs
     #[command(
@@ -218,6 +272,16 @@ impl Model {
             Self::Parts { op, part, .. } => op == "library" && part == "list",
             Self::Uv { op, .. } => op == "report",
             Self::Material { op, .. } => op == "inspect",
+            Self::Rig { action, .. } => matches!(action.as_str(), "inspect" | "measure"),
+            Self::Skin { action, .. } => matches!(action.as_str(), "inspect" | "audit"),
+            Self::Pose { action, .. } => {
+                matches!(action.as_str(), "inspect" | "library_list" | "library_save")
+            }
+            Self::Keyframe { action, .. } => action == "inspect",
+            Self::Clip { action, .. } => {
+                matches!(action.as_str(), "inspect" | "measure" | "foot_slide")
+            }
+            Self::Sim { action, .. } => matches!(action.as_str(), "inspect" | "verify"),
             _ => false,
         }
     }
@@ -227,6 +291,12 @@ impl Model {
             Self::Chair { .. } => "chair",
             Self::Backrest { .. } => "backrest",
             Self::Motion { .. } => "motion",
+            Self::Rig { .. } => "rig",
+            Self::Skin { .. } => "skin",
+            Self::Pose { .. } => "pose",
+            Self::Keyframe { .. } => "keyframe",
+            Self::Clip { .. } => "clip",
+            Self::Sim { .. } => "sim",
             Self::Geometry { .. } => "geometry",
             Self::Parts { .. } => "parts",
             Self::Pattern { .. } => "pattern",
@@ -876,6 +946,9 @@ fn motion_timing(path: &Path) -> Option<Value> {
     let len = u32::from_le_bytes(header[12..16].try_into().ok()?);
     let doc: Document = serde_json::from_reader(BufReader::new(file.take(len.into()))).ok()?;
     let extras = &doc.scenes.get(doc.scene)?["extras"];
+    if extras.get("bk_clip_kind").and_then(Value::as_str) == Some("character") {
+        return None;
+    }
     let fps = extras.get("bk_fps")?;
     let frames = extras.get("bk_frames")?;
     Some(json!({"fps": fps, "frames": frames}))
@@ -895,6 +968,102 @@ fn part_params(kind: &str, op: &str, part: &str, options: Option<&str>) -> Resul
     params["op"] = json!(op);
     params["part"] = json!(part);
     Ok(params)
+}
+
+fn phase4_params(kind: &str, action: &str, options: &str) -> Result<Value, BkError> {
+    let mut params = parse_json_object(options, &format!("{kind} options"), &mut false)?;
+    if params.get("action").is_some() {
+        return Err(BkError::usage(
+            "INVALID_ARGUMENT",
+            "Pass action as the positional argument only",
+        ));
+    }
+    params["action"] = json!(action);
+    Ok(params)
+}
+
+fn valid_pose_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn pose_library_dir(config: &Config, params: &Value) -> Result<PathBuf, BkError> {
+    let dir = match params.get("library").and_then(Value::as_str) {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(BkError::usage(
+                    "INVALID_PATH",
+                    "library directory must be nonempty",
+                ));
+            }
+            PathBuf::from(raw)
+        }
+        None => config.home.join("pose-library"),
+    };
+    resolve_output_path(config, &dir)
+}
+
+fn pose_library_file(config: &Config, params: &Value, name: &str) -> Result<PathBuf, BkError> {
+    if !valid_pose_name(name) {
+        return Err(BkError::usage(
+            "INVALID_ARGUMENT",
+            format!("Pose name {name:?} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"),
+        ));
+    }
+    let dir = pose_library_dir(config, params)?;
+    let file = dir.join(format!("{name}.pose.json"));
+    if let Ok(meta) = fs::symlink_metadata(&file) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(BkError::usage(
+                "INVALID_PATH",
+                format!("Refusing non-regular pose library file {}", file.display()),
+            ));
+        }
+    }
+    resolve_output_path(config, &file)
+}
+
+fn write_pose_library_entry(
+    config: &Config,
+    params: &Value,
+    name: &str,
+    pose: Value,
+) -> Result<PathBuf, BkError> {
+    let file = pose_library_file(config, params, name)?;
+    let dir = file.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir)
+        .map_err(|e| io_error(format!("Could not create pose library: {e}")))?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)
+        .map_err(|e| io_error(format!("Could not stage pose file: {e}")))?;
+    let payload = json!({"schema": "bk.pose/1", "name": name, "pose": pose});
+    serde_json::to_writer(&mut temp, &payload)
+        .map_err(|e| io_error(format!("Could not serialize pose: {e}")))?;
+    let overwrite = params
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if overwrite {
+        temp.persist(&file)
+    } else {
+        temp.persist_noclobber(&file)
+    }
+    .map_err(|e| {
+        if !overwrite && e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            BkError::usage(
+                "OUTPUT_EXISTS",
+                format!(
+                    "Pose library entry {name:?} already exists; pass overwrite=true to replace it"
+                ),
+            )
+        } else {
+            io_error(format!("Could not publish pose library entry: {}", e.error))
+        }
+    })?;
+    Ok(file)
 }
 
 fn validate_codegen_output(config: &Config, path: &Path) -> Result<PathBuf, BkError> {
@@ -1412,6 +1581,23 @@ impl Scene<'_> {
         Ok(report)
     }
 
+    fn read_report_rollback(
+        &self,
+        code: &str,
+        params: Value,
+        sequence: u64,
+    ) -> Result<Value, BkError> {
+        let mut report = script_result(sync_read(
+            self.adapter,
+            self.session,
+            "script.run",
+            json!({"code": code, "params": params, "rollback": true}),
+        )?)?;
+        check_script_report(&report, "INVALID_PARAMS", "Scene query failed")?;
+        report["sequence"] = json!(sequence);
+        Ok(report)
+    }
+
     fn apply(&self, command: Model, expected: Option<u64>) -> Result<Value, BkError> {
         let mut head = self.store.head()?;
         if expected.is_some_and(|n| n != head.sequence) {
@@ -1614,6 +1800,7 @@ impl Scene<'_> {
             )
         };
         let kind = command.name();
+        let phase4_read_only = command.is_read_only();
         let labels = |spec: &str| parse_json_object(spec, "labels", &mut false);
         let glb = include_str!("../scripts/glb.js");
         match command {
@@ -1698,6 +1885,131 @@ impl Scene<'_> {
                     params,
                 )
             }
+            Model::Rig { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                if phase4_read_only {
+                    self.read_report_rollback(RIG_JS, params, head.sequence)
+                } else {
+                    self.edit(&baseline(&head)?, kind, RIG_JS, params)
+                }
+            }
+            Model::Skin { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                if phase4_read_only {
+                    self.read_report_rollback(SKIN_JS, params, head.sequence)
+                } else {
+                    self.edit(&baseline(&head)?, kind, SKIN_JS, params)
+                }
+            }
+            Model::Pose { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                match action.as_str() {
+                    "library_list" => {
+                        let dir = pose_library_dir(self.config, &params)?;
+                        let mut names = Vec::new();
+                        if dir.is_dir() {
+                            for entry in fs::read_dir(&dir).map_err(|e| {
+                                io_error(format!("Could not list pose library: {e}"))
+                            })? {
+                                let entry = entry
+                                    .map_err(|e| io_error(format!("Pose library read: {e}")))?;
+                                let fname = entry.file_name().to_string_lossy().into_owned();
+                                if let Some(base) = fname.strip_suffix(".pose.json") {
+                                    if valid_pose_name(base) && entry.path().is_file() {
+                                        names.push(base.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        names.sort();
+                        Ok(
+                            json!({"ok": true, "action": "library_list", "library": dir.display().to_string(), "poses": names, "sequence": head.sequence}),
+                        )
+                    }
+                    "library_save" => {
+                        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                        pose_library_file(self.config, &params, name)?;
+                        let mut capture = params.clone();
+                        capture["action"] = json!("capture_pose");
+                        let report = self.read_report_rollback(POSE_JS, capture, head.sequence)?;
+                        let pose = report.get("pose").cloned().ok_or_else(|| {
+                            BkError::state(
+                                "INVALID_POSE",
+                                "Pose capture script did not return a pose object",
+                            )
+                        })?;
+                        let path = write_pose_library_entry(self.config, &params, name, pose)?;
+                        Ok(json!({
+                            "ok": true, "action": "library_save", "name": name,
+                            "library": pose_library_dir(self.config, &params)?.display().to_string(),
+                            "path": path.display().to_string(), "saved": true,
+                            "sequence": head.sequence,
+                        }))
+                    }
+                    "library_load" => {
+                        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                        let path = pose_library_file(self.config, &params, name)?;
+                        let bytes = fs::read(&path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::NotFound {
+                                BkError::new(
+                                    "POSE_NOT_FOUND",
+                                    format!("Pose library entry {name:?} does not exist"),
+                                    EXIT_NOT_FOUND,
+                                )
+                            } else {
+                                io_error(format!("Could not read pose library entry: {e}"))
+                            }
+                        })?;
+                        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                            BkError::state(
+                                "INVALID_POSE",
+                                format!("Corrupt pose library file {}: {e}", path.display()),
+                            )
+                        })?;
+                        let pose = doc.get("pose").cloned().unwrap_or(doc);
+                        if !pose.is_object() {
+                            return Err(BkError::state(
+                                "INVALID_POSE",
+                                format!("Pose library entry {name:?} has no pose object"),
+                            ));
+                        }
+                        let mut apply_params = params.clone();
+                        apply_params["pose"] = pose;
+                        self.edit(&baseline(&head)?, kind, POSE_JS, apply_params)
+                    }
+                    _ => {
+                        if phase4_read_only {
+                            self.read_report_rollback(POSE_JS, params, head.sequence)
+                        } else {
+                            self.edit(&baseline(&head)?, kind, POSE_JS, params)
+                        }
+                    }
+                }
+            }
+            Model::Keyframe { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                if phase4_read_only {
+                    self.read_report_rollback(KEYFRAME_JS, params, head.sequence)
+                } else {
+                    self.edit(&baseline(&head)?, kind, KEYFRAME_JS, params)
+                }
+            }
+            Model::Clip { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                if phase4_read_only {
+                    self.read_report_rollback(CLIP_JS, params, head.sequence)
+                } else {
+                    self.edit(&baseline(&head)?, kind, CLIP_JS, params)
+                }
+            }
+            Model::Sim { action, options } => {
+                let params = phase4_params(kind, &action, &options)?;
+                if phase4_read_only {
+                    self.read_report_rollback(SIM_JS, params, head.sequence)
+                } else {
+                    self.edit(&baseline(&head)?, kind, SIM_JS, params)
+                }
+            }
             Model::Geometry { op, part, options } => {
                 let params = part_params(kind, &op, &part, Some(&options))?;
                 self.edit(&baseline(&head)?, kind, GEOMETRY, params)
@@ -1744,6 +2056,19 @@ impl Scene<'_> {
                     return Err(BkError::usage("INVALID_PATH", "Expected a .glb file"));
                 }
                 let labels = spec.as_deref().map(labels).transpose()?;
+                if let Some(prepared) = crate::scene::prepare_character_import(&path)? {
+                    let import_path = prepared.import_path.display().to_string();
+                    let params = json!({
+                        "action": "import",
+                        "path": path,
+                        "import_path": import_path,
+                        "character": prepared.params.clone(),
+                        "labels": labels,
+                    });
+                    let outcome = self.edit(&baseline(&head)?, kind, glb, params);
+                    drop(prepared);
+                    return outcome;
+                }
                 let mut params = json!({"action":"import","path":path,"labels":labels});
                 if let Some(timing) = motion_timing(&path) {
                     params["timing"] = timing;

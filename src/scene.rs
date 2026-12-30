@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 
 mod animation;
 
+pub(crate) use animation::CharacterImport;
+
+pub(crate) fn prepare_character_import(path: &Path) -> Result<Option<CharacterImport>, BkError> {
+    animation::prepare_character_import(path)
+}
+
 const GLB: &str = include_str!("../scripts/glb.js");
 
 fn snapshot_index(store: &HistoryStore) -> Result<Map<String, Value>, BkError> {
@@ -184,6 +190,9 @@ pub(crate) fn export_copy(
     }
     if let Some(motion) = report.as_object_mut().unwrap().remove("motion") {
         animation::finish(&output, motion)?;
+    } else if let Some(character) = report.as_object_mut().unwrap().remove("character") {
+        animation::finish_character(&output, character)?;
+        animation::verify_character_file(&output)?;
     }
     std::fs::rename(output, dest)
         .map_err(|e| io_error(format!("Could not publish {}: {e}", dest.display())))?;

@@ -1,5 +1,5 @@
 import * as T from 'three';
-import { loadMotion } from '../src/motion.ts';
+import { loadReviewClip } from '../src/motion.ts';
 
 const sides = ['left', 'right'];
 const colors = ['#12688a', '#ad4526'];
@@ -8,7 +8,8 @@ let clips, report, renderer;
 
 async function load(input, { part, pivot }) {
   const file = new File([Uint8Array.from(atob(input), c => c.charCodeAt(0))], 'clip.glb');
-  const { parser, root: scene, timeline } = await loadMotion(file, new AbortController().signal);
+  const { parser, root: scene, timeline } = await loadReviewClip(file, new AbortController().signal);
+  const isCharacter = scene.userData.bk_clip_kind === 'character';
   const { fps, frames } = timeline;
   const duration = (frames - 1) / fps;
   const nodes = new Map();
@@ -22,8 +23,8 @@ async function load(input, { part, pivot }) {
     return hits[0][1];
   }
   const object = match(part), rig = match(pivot);
-  if (object === rig || !rig.getObjectById(object.id) ||
-      !parser.json.animations[0].channels.some(({ target }) => nodes.get(target.node) === rig)) {
+  const animatedRig = isCharacter || parser.json.animations[0].channels.some(({ target }) => nodes.get(target.node) === rig);
+  if (object === rig || !rig.getObjectById(object.id) || !animatedRig) {
     throw new Error(`${part} must be under the animated controller ${pivot}`);
   }
 
@@ -35,7 +36,7 @@ async function load(input, { part, pivot }) {
     mesh.geometry.computeBoundingBox();
     local.union(mesh.geometry.boundingBox.clone().applyMatrix4(inverse.clone().multiply(mesh.matrixWorld)));
   });
-  if (local.isEmpty()) throw new Error(`No geometry for ${part}`);
+  if (local.isEmpty() && !isCharacter) throw new Error(`No geometry for ${part}`);
   const center = local.getCenter(new T.Vector3());
   const key = new T.DirectionalLight(0xfff2dd, 2.5);
   key.position.set(3, 5, 4);
@@ -62,7 +63,7 @@ const video = canvas(1200, 500), poses = canvas(900, 1875), trajectories = canva
 export async function prepare(inputs, options) {
   clips = await Promise.all(inputs.map(input => load(input, options)));
   for (const key of ['object', 'rig']) {
-    if (clips[0][key].userData.bk_id !== clips[1][key].userData.bk_id) {
+    if (clips[0][key].name !== clips[1][key].name || (clips[0][key].userData.bk_id !== undefined && clips[0][key].userData.bk_id !== clips[1][key].userData.bk_id)) {
       throw new Error(`Mismatched bk_id for ${clips[0][key].name}`);
     }
   }

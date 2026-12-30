@@ -55,24 +55,133 @@ function motionTimeline({ scene, animations, parser }: GLTF): Timeline {
 }
 
 export async function loadMotion(source: string | File, signal: AbortSignal) {
-  let buffer: ArrayBuffer;
-  if (typeof source === 'string') {
-    const response = await fetch(source, { signal, redirect: 'error', mode: 'same-origin' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    buffer = await response.arrayBuffer();
-  } else {
-    buffer = await source.arrayBuffer();
-  }
-  if (buffer.byteLength < 20 || new DataView(buffer).getUint32(0) !== 0x676c5446) throw new Error('Expected a binary GLB.');
-  const manager = new LoadingManager().setURLModifier(url => {
-    if (/^(blob|data):/.test(url)) return url;
-    throw new Error('Motion GLBs must be self-contained.');
-  });
-  const gltf = await new GLTFLoader(manager).parseAsync(buffer, '');
+  const buffer = await readBuffer(source, signal);
+  const { gltf } = await parseGlb(buffer);
   try {
     return { root: gltf.scene, timeline: motionTimeline(gltf), parser: gltf.parser };
   } catch (error) {
     disposeObject3D(gltf.scene);
     throw error;
   }
+}
+
+async function readBuffer(source: string | File, signal: AbortSignal): Promise<ArrayBuffer> {
+  if (typeof source === 'string') {
+    const response = await fetch(source, { signal, redirect: 'error', mode: 'same-origin' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.arrayBuffer();
+  }
+  return source.arrayBuffer();
+}
+
+function glbJson(buffer: ArrayBuffer): Record<string, any> {
+  if (buffer.byteLength < 20 || new DataView(buffer).getUint32(0) !== 0x676c5446) throw new Error('Expected a binary GLB.');
+  const view = new DataView(buffer);
+  const jsonLen = view.getUint32(12, true);
+  if (view.getUint32(16, true) !== 0x4e4f534a || 20 + jsonLen > buffer.byteLength) throw new Error('Invalid GLB JSON chunk.');
+  return JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLen)));
+}
+
+async function parseGlb(buffer: ArrayBuffer): Promise<{ gltf: GLTF; json: Record<string, any> }> {
+  const json = glbJson(buffer);
+  if (buffer.byteLength < 20 || new DataView(buffer).getUint32(0) !== 0x676c5446) throw new Error('Expected a binary GLB.');
+  const manager = new LoadingManager().setURLModifier(url => {
+    if (/^(blob|data):/.test(url)) return url;
+    throw new Error('Motion GLBs must be self-contained.');
+  });
+  const gltf = await new GLTFLoader(manager).parseAsync(buffer, '');
+  return { gltf, json };
+}
+
+const PROPERTY_FOR_PATH: Record<string, string> = {
+  rotation: 'quaternion',
+  translation: 'position',
+  scale: 'scale',
+  weights: 'morphTargetInfluences',
+};
+
+export async function loadCharacterMotion(source: string | File, signal: AbortSignal) {
+  const buffer = await readBuffer(source, signal);
+  const { gltf, json } = await parseGlb(buffer);
+  try {
+    const scene = gltf.scene;
+    const userData = scene.userData;
+    if (userData.bk_clip_kind !== 'character') throw new Error('Expected scene extras bk_clip_kind "character".');
+    const animations = gltf.animations ?? [];
+    const jsonAnimations = json.animations ?? [];
+    if (!animations.length || animations.length !== jsonAnimations.length) throw new Error('Character GLB has no animations or animation list mismatch.');
+    const metaList = Array.isArray(userData.bk_clips) ? userData.bk_clips : [];
+    const activeName = typeof userData.bk_active_clip === 'string' ? userData.bk_active_clip : undefined;
+    let clipIndex = activeName ? animations.findIndex(a => a.name === activeName) : -1;
+    if (clipIndex < 0) clipIndex = 0;
+    const clip = animations[clipIndex]!;
+    const meta = metaList.find((m: any) => m?.name === clip.name) ?? (metaList.length === 1 ? metaList[0] : undefined);
+    const fps = Number.isSafeInteger(meta?.fps) ? meta.fps : userData.bk_fps;
+    const frames = Number.isSafeInteger(meta?.frames) ? meta.frames : (clipIndex === 0 ? userData.bk_frames : undefined);
+    if (!Number.isSafeInteger(fps) || fps <= 0 || !Number.isSafeInteger(frames) || frames < 2) {
+      throw new Error('Missing or invalid character clock (bk_fps, bk_frames or clip frames).');
+    }
+    const channels = jsonAnimations[clipIndex]?.channels;
+    if (!Array.isArray(channels) || !channels.length || !clip.tracks.length) throw new Error('Character clip has no channels.');
+
+    // Map GLTF node index -> Three Object3D so target matching never relies on sanitized name strings.
+    const nodeObjects = new Map<number, Object3D>();
+    scene.traverse(object => {
+      const idx = (gltf.parser.associations.get(object) as { nodes?: number } | undefined)?.nodes;
+      if (idx !== undefined) nodeObjects.set(idx, object);
+    });
+    for (const ch of channels) {
+      const targetNode = ch.target?.node;
+      const path = ch.target?.path;
+      if (!Number.isInteger(targetNode) || !nodeObjects.has(targetNode) || !PROPERTY_FOR_PATH[path]) {
+        throw new Error(`Invalid or unbound character channel target: ${JSON.stringify(ch.target)}`);
+      }
+    }
+
+    const duration = (frames - 1) / fps;
+    for (const track of clip.tracks) {
+      const { times, values } = track;
+      if (times.length < 2 || values.length % times.length !== 0 || !values.every(Number.isFinite)) {
+        throw new Error(`Invalid character track values: ${track.name}`);
+      }
+      if (times[0] !== 0 || Math.abs(times[times.length - 1]! - duration) > duration * 1e-5 + 1e-5) {
+        throw new Error(`Character track ${track.name} must span 0 to ${duration.toFixed(4)} seconds.`);
+      }
+      for (let j = 1; j < times.length; j++) {
+        if (!(times[j]! > times[j - 1]!)) throw new Error(`Non-increasing key times on ${track.name}`);
+      }
+    }
+
+    // Reject character GLBs whose declared expected tracks are missing from the loaded animation.
+    const expected: { node: string; path: string }[] = Array.isArray(meta?.expected_tracks) ? meta.expected_tracks : [];
+    for (const item of expected) {
+      const expectedProperty = PROPERTY_FOR_PATH[item.path];
+      const idx = (json.nodes ?? []).findIndex((n: any) => n?.name === item.node);
+      const object = idx >= 0 ? nodeObjects.get(idx) : undefined;
+      const found = object && clip.tracks.some(track => {
+        const parsed = PropertyBinding.parseTrackName(track.name);
+        const target = PropertyBinding.findNode(scene, parsed.nodeName);
+        return target === object && parsed.propertyName === expectedProperty;
+      });
+      if (!found) throw new Error(`Missing character track: ${item.node}.${item.path}`);
+    }
+
+    userData.bk_fps = fps;
+    userData.bk_frames = frames;
+    const timeline = Timeline.create(scene, clip);
+    if (!timeline) throw new Error('Could not create character timeline.');
+    return { root: scene, timeline, parser: gltf.parser, clipName: clip.name };
+  } catch (error) {
+    disposeObject3D(gltf.scene);
+    throw error;
+  }
+}
+
+export async function loadReviewClip(source: string | File, signal: AbortSignal) {
+  const buffer = await readBuffer(source, signal);
+  const doc = glbJson(buffer);
+  const scene = doc.scenes?.[doc.scene ?? 0];
+  const file = source instanceof File ? new File([buffer], source.name) : new File([buffer], source);
+  if (scene?.extras?.bk_clip_kind === 'character') return loadCharacterMotion(file, signal);
+  return loadMotion(file, signal);
 }
