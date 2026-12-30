@@ -46,3 +46,19 @@ The browser polls for published files once a second. **Refresh after edit** refl
 If an edit committed but its preview failed, the viewer keeps the last good frame. Run `bk viewer --refresh` without repeating the edit. If the live scene differs from history after a native script, external `ba` edit, reset, open or snapshot restore, inspect it before running `bk sync` to keep that state. For a pending request, follow `bk history` and the reconciliation instructions instead. External `ba` writes bypass the CLI lock, so finish them before running `bk` commands.
 
 To exercise the full CLI workflow in a temporary workspace, run `python3 tests/workflow.py` with `bk` and Baku 0.7.5 on `PATH`, or set `BK` and `BK_BA` to the executables.
+
+## Compare two motion clips
+
+From the repository root, run `python3 tests/clips.py --output door-review` with the same executables and a new output directory. This builds the [cabinet](modeling.md#mechanical-motion) in two temporary sessions. Both doors open linearly from 0° to −95° without the drawer track or return stroke. Separate GLBs keep the two sets of `Door` and `Handle` parts independent.
+
+Open [the built viewer](../viewer/dist/index.html) locally and select `fast.glb` on the left and `slow.glb` on the right. To share a view on a static server, put `index.html` beside both files and open `index.html?left=fast.glb&right=slow.glb` over HTTP.
+
+Frame 1 starts at zero seconds. Subtract one from the last frame and divide by the frame rate: 49 frames at 24 fps span two seconds, and 121 frames at 30 fps span four. Pause and scrub to these positions:
+
+| Clock and slider position | Fast door | Slow door |
+| --- | --- | --- |
+| Elapsed (default), 1 s | Frame 25, 1 s, 50% | Frame 31, 1 s, 25% |
+| Elapsed, 3 s | Frame 49, 2 s, held open | Frame 91, 3 s, 75% |
+| Normalized, 50% | Frame 25, 1 s, 50% | Frame 61, 2 s, 50% |
+
+Switching clocks pauses playback and keeps the slider position. One step moves one frame on the longer clip's timeline. Use elapsed time to check speed and normalized progress to compare poses. For a [video, pose sheet and trajectories](clip-report.md), track the center of the handle mesh: its object origin sits on the hinge and does not travel with the brass pull.

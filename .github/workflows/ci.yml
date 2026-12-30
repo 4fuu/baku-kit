@@ -58,13 +58,23 @@ jobs:
           "$bin/ba" --version
           echo "$bin" >> "$GITHUB_PATH"
           echo "BK_BA=$bin/ba" >> "$GITHUB_ENV"
-      - name: Install ImageMagick and software Vulkan for mesh remeshing
+      - name: Install ImageMagick, FFmpeg and software Vulkan
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y imagemagick libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y imagemagick ffmpeg libvulkan1 mesa-vulkan-drivers
       - run: cargo test --locked
       - run: python3 tests/workflow.py
       - run: python3 tests/motion.py
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: viewer/package-lock.json
+      - name: Compare cabinet clips in elapsed and normalized time
+        run: |
+          npm ci --prefix viewer
+          python3 tests/clips.py --output "$RUNNER_TEMP/clips"
+          CHROME=$(command -v google-chrome) python3 tests/report.py "$RUNNER_TEMP/clips/fast.glb" "$RUNNER_TEMP/clips/slow.glb"
       - run: python3 tests/modeling.py
       - run: python3 tests/surfaces.py
       - name: Run Baku script suites
