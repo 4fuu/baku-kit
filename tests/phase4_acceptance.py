@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from character_glb import (FIXTURE, REPO, SOURCE_SAMPLE_JS, max_pose_errors, script_query,
                            srun, write_glb_with_doc)
 from clips_edit import check_contact, clip, excursion, rejects
-from glb_oracle import ClipSampler, load_glb
+from glb_oracle import ClipSampler, blender_vec_to_gltf, load_glb, read_accessor
 from physics import STALE, sim
 from render_deliver_gates import (add_camera, add_cloth, deliver, package_hashes, png_hash,
                                   remove_camera, render, scene)
@@ -64,12 +64,21 @@ def check_tracks(doc, frames):
     assert declared <= actual, declared - actual
 
 
+def check_clock(samples, frames):
+    assert samples['mapOld'] == samples['mapNew'] and samples['frameStep'] == 1
+    assert (samples['frameStart'], samples['frameEnd']) == (1, frames)
+    fps = samples['fps'] / samples['fpsBase']
+    duration = (samples['frameEnd'] - samples['frameStart']) / fps
+    assert samples['fpsBase'] == 1 and (fps, duration) == (24, (frames - 1) / 24), (fps, duration)
+    assert list(samples['clips']) == ['Walk']
+    assert [f['frame'] for f in samples['clips']['Walk']] == list(range(1, frames + 1))
+    return fps, duration
+
+
 def sample_walk(session, path, frames):
     samples = script_query(session, SOURCE_SAMPLE_JS)
-    assert (samples['fps'], samples['frameStart'], samples['frameEnd']) == (24, 1, frames)
-    assert list(samples['clips']) == ['Walk']
+    check_clock(samples, frames)
     walk = samples['clips']['Walk']
-    assert [f['frame'] for f in walk] == list(range(1, frames + 1))
     for f, mouth, x in [(walk[0], .05, -.14), (walk[frames // 2], .6, .14), (walk[-1], .05, -.14)]:
         assert abs(f['sk']['MouthOpen'] - mouth) < 1e-5
         assert math.dist(f['gazeWorld'], [x, -.8, 1.55]) < 1e-5
@@ -82,9 +91,7 @@ def sample_walk(session, path, frames):
     rejects(check_slide, bad, walk)
     print(path.name, 'max slide (m)', report['max_slide_m'], 'passed', report['passed'])
     srun(session, 'export', path)
-    doc, binary = load_glb(path)
-    check_tracks(doc, frames)
-    return samples, ClipSampler(doc, binary, clip_name='Walk')
+    return samples
 
 
 def check_report(data, mode, fast, slow):
@@ -103,11 +110,70 @@ def check_report(data, mode, fast, slow):
         assert abs(math.dist(data['samples'][0][side]['center'], data['samples'][-1][side]['center']) - .8) < 1e-5
 
 
-def compare(root, fast, slow):
-    for i in range(25):
-        a, b = fast.node_positions(i / 24), slow.node_positions(2 * i / 24)
-        for name in ('hips', 'foot.L', 'foot.R', 'GazeTarget'):
-            assert math.dist(a[name], b[name]) < 1e-5, (i, name)
+def check_poses(sampler, source):
+    walk = source['clips']['Walk']
+    for index in {s['input'] for s in sampler.anim['samplers']}:
+        times = read_accessor(sampler.doc, sampler.bin, index)
+        assert len(times) == len(walk)
+        for i, t in enumerate(times):
+            assert abs(t - i / 24) < 1e-6, (index, i, t)
+
+    bones = source['bonesMeta']
+    assert len(bones) == 20
+    indices = sampler.node_index_by_name
+    body, = indices['SynthBody']
+    mesh = sampler.doc['meshes'][sampler.doc['nodes'][body]['mesh']]
+    targets = mesh['extras']['targetNames']
+    poses = []
+    for i, frame in enumerate(walk):
+        world, weights = sampler.evaluate(i / 24)
+        assert frame['bones'].keys() == bones.keys()
+        pose = {}
+        for name, bone in frame['bones'].items():
+            node, = indices[name]
+            columns = list(zip(*world[node][:3]))
+            for actual, expected in zip(columns, [*bone['axes'], bone['head']], strict=True):
+                error = math.dist(actual, blender_vec_to_gltf(expected))
+                assert error < 1e-5, (len(walk), i, name, error)
+            pose[name] = columns
+        gaze, = indices['GazeTarget']
+        point = [row[3] for row in world[gaze][:3]]
+        assert math.dist(point, blender_vec_to_gltf(frame['gazeWorld'])) < 1e-5, i
+        assert math.dist(weights[body], [frame['sk'][key] for key in targets]) < 1e-5, i
+        pose['GazeTarget'] = [point]
+        poses.append(pose)
+    return poses
+
+
+def check_walks(fast, slow, source, retimed):
+    left, right = check_poses(fast, source), check_poses(slow, retimed)
+    for i, (a, b) in enumerate(zip(left, right[::2], strict=True)):
+        assert a.keys() == b.keys()
+        for name in a:
+            assert all(math.dist(x, y) < 1e-5 for x, y in zip(a[name], b[name])), (i, name)
+
+
+def wrong_arm(path, sampler, frames):
+    doc = deepcopy(sampler.doc)
+    rotations = {doc['nodes'][c['target']['node']]['name']: c for c in doc['animations'][0]['channels']
+                 if c['target']['path'] == 'rotation'}
+    rotations['upper_arm.L']['sampler'] = rotations['upper_arm.R']['sampler']
+    write_glb_with_doc(path, doc, sampler.bin)
+    bad = ClipSampler(*load_glb(path), clip_name='Walk')
+    check_tracks(bad.doc, frames)
+    return bad
+
+
+def compare(root, source, retimed):
+    fast = ClipSampler(*load_glb(root / 'fast.glb'), clip_name='Walk')
+    slow = ClipSampler(*load_glb(root / 'slow.glb'), clip_name='Walk')
+    check_tracks(fast.doc, 25)
+    check_tracks(slow.doc, 49)
+    check_walks(fast, slow, source, retimed)
+    bad_slow = wrong_arm(root / 'wrong-slow.glb', slow, 49)
+    bad_fast = wrong_arm(root / 'wrong-fast.glb', fast, 25)
+    rejects(check_walks, fast, bad_slow, source, retimed)
+    rejects(check_walks, bad_fast, bad_slow, source, retimed)
     for mode in ('elapsed', 'normalized'):
         out = root / mode
         subprocess.run(['node', REPO / 'viewer/scripts/clip-report.mjs', root / 'fast.glb', root / 'slow.glb',
@@ -153,8 +219,8 @@ def cloth_frames(session):
 
 
 def check_reimport(source, imported):
-    assert (imported['fps'], imported['frameStart'], imported['frameEnd']) == (24, 1, 25)
-    assert imported['clips'].keys() == source['clips'].keys()
+    fps, duration = check_clock(source, 25)
+    assert check_clock(imported, 25) == (fps, duration)
     bones = source['bonesMeta']
     assert len(bones) == 20 and imported['bonesMeta'].keys() == bones.keys()
     for name, bone in bones.items():
@@ -170,7 +236,7 @@ def check_reimport(source, imported):
     # GLB splits vertices at seams. Check both directions to catch stray vertices too.
     errors['vertex'] = max(errors['vertex'], max_pose_errors(actual, original)['vertex'])
     assert max(errors.values()) < 1e-4, errors
-    print('Reimport: 1 s, 24 fps, 25 frames, 20 bones; max errors', errors)
+    print(f'Reimport: {duration:g} s, {fps:g} fps, 25 frames, 20 bones; max errors', errors)
 
 
 def check_missing_channel(root, path):
@@ -269,7 +335,7 @@ def run():
                 C.scene['bk_clips'] = JSON.stringify(clips.filter(c => c.name === 'Walk'));
                 return true;
             ''')
-            source, fast = sample_walk(session, root / 'fast.glb', 25)
+            source = sample_walk(session, root / 'fast.glb', 25)
             srun(session, 'session', 'save', sources / 'walk.blend')
             add_cloth(session, 25)
             sim(session, 'bake')
@@ -279,8 +345,8 @@ def run():
         with scene('acc_slow', sources / 'walk.blend') as session:
             retimed = clip('curves', session, ops=[dict(op='retime', target_frames=49)])
             assert retimed['duration'] == 2
-            _, slow = sample_walk(session, root / 'slow.glb', 49)
-        compare(root, fast, slow)
+            slow_source = sample_walk(session, root / 'slow.glb', 49)
+        compare(root, source, slow_source)
 
         path = root / 'character.glb'
         with scene('acc_reopen', sources / 'baked.blend') as session:
@@ -295,7 +361,13 @@ def run():
             srun(session, 'import', path)
             srun(session, 'session', 'save', sources / 'imported.blend')
         with scene('acc_readback', sources / 'imported.blend') as session:
-            check_reimport(source, script_query(session, SOURCE_SAMPLE_JS))
+            imported = script_query(session, SOURCE_SAMPLE_JS)
+            check_reimport(source, imported)
+            script_query(session, 'C.scene.render.fps_base = 2; return true;')
+            bad_clock = script_query(session, SOURCE_SAMPLE_JS)
+            assert bad_clock == dict(imported, fpsBase=2)
+            rejects(check_reimport, source, bad_clock)
+            rejects(check_reimport, bad_clock, imported)
         check_missing_channel(root, path)
         print('Phase 4 acceptance passed')
 

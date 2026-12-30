@@ -25,7 +25,12 @@ const rig = C.scene.objects.find(o => o.type === "ARMATURE");
 const body = C.scene.objects.find(o => o.type === "MESH" && o.data.shape_keys);
 const gaze = D.objects.get(JSON.parse(scene["bk_clips"])[0].aux_actions[0].object);
 const origFrame = scene.frame_current;
-const out = { fps: scene.render.fps, frameStart: scene.frame_start, frameEnd: scene.frame_end, clips: {}, bonesMeta: {} };
+const out = {
+  fps: scene.render.fps, fpsBase: scene.render.fps_base,
+  mapOld: scene.render.frame_map_old, mapNew: scene.render.frame_map_new,
+  frameStart: scene.frame_start, frameEnd: scene.frame_end, frameStep: scene.frame_step,
+  clips: {}, bonesMeta: {}
+};
 for (const b of rig.data.bones) {
   out.bonesMeta[b.name] = { parent: b.parent ? b.parent.name : null, head: Array.from(b.head_local), tail: Array.from(b.tail_local), length: b.length };
 }
@@ -58,7 +63,11 @@ for (const c of JSON.parse(scene["bk_clips"])) {
     const bonesWorld = {};
     for (const b of rig.data.bones) {
       const pb = rEv.pose.bones.get(b.name);
-      bonesWorld[b.name] = { head: mulPoint(rwm, Array.from(pb.head)), tail: mulPoint(rwm, Array.from(pb.tail)) };
+      const world = rwm.matmul(pb.matrix);
+      bonesWorld[b.name] = {
+        head: mulPoint(rwm, Array.from(pb.head)), tail: mulPoint(rwm, Array.from(pb.tail)),
+        axes: [0, 1, 2].map(c => [world[0][c], world[1][c], world[2][c]])
+      };
     }
     const ev = body.evaluated_get(dg);
     const m = ev.to_mesh();
